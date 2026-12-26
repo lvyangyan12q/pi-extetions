@@ -1,0 +1,439 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_CONFIG, mergeConfig, type ShellGuardConfig } from "../config.ts";
+import { registerShellGuard } from "../index.ts";
+import { inspectShellCommand, resolveDefaultTimeout } from "../scope-guard.ts";
+
+describe("scope-guard: unbounded scan detection", () => {
+  it("blocks the original find / incident command", () => {
+    const res = inspectShellCommand(
+      "bash",
+      "find / -name 'model-service-feign-spring-boot-starter*.jar'",
+      DEFAULT_CONFIG,
+    );
+    assert.equal(res.action, "block");
+    if (res.action === "block") {
+      assert.equal(res.rule, "unbounded-find");
+      assert.equal(res.matchedTarget, "/");
+    }
+  });
+
+  it("blocks Git Bash drive roots, Windows drive roots, home roots, and du even with -s/--max-depth", () => {
+    const cases = [
+      "find /c -name '*.jar'",
+      "find /d/ -name '*.xml'",
+      "find C:\\ -name '*.jar'",
+      "find ~ -name '*.jar'",
+      "find $HOME -type f",
+      "grep -rn 'secret' /",
+      "grep -R foo /c",
+      "rg 'pattern' /",
+      "ls -lR /",
+      "du /",
+      "du /c",
+      "du -sh /",
+      "du --max-depth=1 /c",
+      "du -d 1 /d",
+      "tree /",
+    ];
+    for (const cmd of cases) {
+      const res = inspectShellCommand("bash", cmd, DEFAULT_CONFIG);
+      assert.equal(res.action, "block", `expected block for: ${cmd}`);
+    }
+  });
+
+  it("blocks rg --files targeting drive or filesystem roots", () => {
+    const cases = [
+      "rg --files /c",
+      'rg --files -g "*.java" D:/',
+      "rg --files /",
+    ];
+    for (const cmd of cases) {
+      const res = inspectShellCommand("bash", cmd, DEFAULT_CONFIG);
+      assert.equal(res.action, "block", `expected block for: ${cmd}`);
+    }
+    assert.equal(inspectShellCommand("bash", "rg --files src/", DEFAULT_CONFIG).action, "allow");
+    assert.equal(inspectShellCommand("bash", "rg --files --max-depth 2 /c", DEFAULT_CONFIG).action, "allow");
+  });
+
+  it("blocks cd-to-root, drive-root initialCwd, and lexically normalized root paths", () => {
+    assert.equal(inspectShellCommand("bash", "cd / && find . -name '*.jar'", DEFAULT_CONFIG).action, "block");
+    assert.equal(inspectShellCommand("bash", "cd /d; grep -rn foo .", DEFAULT_CONFIG).action, "block");
+    assert.equal(inspectShellCommand("powershell", "cd C:\\; Get-ChildItem -Recurse", DEFAULT_CONFIG).action, "block");
+
+    // Lexical normalization: /c/., /c/foo/.., D:\.
+    assert.equal(inspectShellCommand("bash", "find /c/. -name '*.jar'", DEFAULT_CONFIG).action, "block");
+    assert.equal(inspectShellCommand("bash", "find /c/sub/.. -name '*.jar'", DEFAULT_CONFIG).action, "block");
+    assert.equal(inspectShellCommand("bash", "find D:\\. -name '*.jar'", DEFAULT_CONFIG).action, "block");
+
+    // Initial cwd is drive root D:\
+    assert.equal(inspectShellCommand("bash", "find .", DEFAULT_CONFIG, "D:\\").action, "block");
+    assert.equal(inspectShellCommand("bash", "rg --files", DEFAULT_CONFIG, "D:\\").action, "block");
+    assert.equal(inspectShellCommand("powershell", "Get-ChildItem -Recurse", DEFAULT_CONFIG, "D:\\").action, "block");
+
+    // Parent traversal reaching drive root from D:\work
+    assert.equal(inspectShellCommand("bash", "cd .. && find .", DEFAULT_CONFIG, "D:\\work").action, "block");
+
+    // Normal project cwd stays allowed
+    assert.equal(inspectShellCommand("bash", "find .", DEFAULT_CONFIG, "E:\\work\\projects\\dcom").action, "allow");
+    assert.equal(inspectShellCommand("bash", "rg --files", DEFAULT_CONFIG, "E:\\work\\projects\\dcom").action, "allow");
+  });
+
+  it("blocks PowerShell quoted drive roots, unbounded -Depth, and external rg calls", () => {
+    const cases = [
+      "Get-ChildItem C:\\ -Recurse -Filter *.jar",
+      'Get-ChildItem "C:\\" -Recurse',
+      'Get-ChildItem -Path "D:\\" -Recurse',
+      "Get-ChildItem C:\\ -Depth 9",
+      'Get-ChildItem "C:\\" -Depth 9',
+      "gci -Path D:\\ -r",
+      "dir C:/ -Recurse",
+      "rg foo C:\\",
+      'rg --files "D:\\"',
+      'du -sh "C:\\"',
+    ];
+    for (const cmd of cases) {
+      const res = inspectShellCommand("powershell", cmd, DEFAULT_CONFIG);
+      assert.equal(res.action, "block", `expected block for PowerShell: ${cmd}`);
+    }
+  });
+
+  it("allows scoped scans, bounded depth scans, quoted text, and heredoc / here-string bodies", () => {
+    const allowedBash = [
+      "find src -name '*.java'",
+      "find . -name 'pom.xml'",
+      "find D:/Maven/repo -name 'model-service*.jar'",
+      "find / -maxdepth 2 -name 'foo'",
+      "grep -rn 'OrderService' src/",
+      "grep 'foo' /etc/hosts",
+      "rg --max-depth 2 'foo' /",
+      "du -sh src/",
+      "tree -L 2 /",
+      'echo "find / -name foo"',
+      "git commit -m 'fix find / hang'",
+      "cd E:/work/projects/dcom && find . -name '*.java'",
+      "cat <<'EOF'\n示例文档：不要运行 find / -name '*.jar' 或 du -sh /\nEOF\necho ok",
+      "cat <<-END\n\tfind / -name '*.jar'\n\tEND",
+    ];
+    for (const cmd of allowedBash) {
+      const res = inspectShellCommand("bash", cmd, DEFAULT_CONFIG, "E:\\work\\projects\\dcom");
+      assert.equal(res.action, "allow", `expected allow for: ${cmd}`);
+    }
+
+    // Real command after a closed heredoc is still blocked
+    const afterHeredoc = inspectShellCommand(
+      "bash",
+      "cat <<'EOF'\nhello\nEOF\nfind / -name '*.jar'",
+      DEFAULT_CONFIG,
+      "E:\\work\\projects\\dcom",
+    );
+    assert.equal(afterHeredoc.action, "block");
+
+    const allowedPs = [
+      "Get-ChildItem .\\src -Recurse",
+      "Get-ChildItem C:\\ -Recurse -Depth 2",
+      "Get-ChildItem C:\\ -Depth 2",
+      "Get-ChildItem D:\\Maven\\repo -Recurse -Filter *.jar",
+      'Write-Output "Get-ChildItem C:\\ -Recurse"',
+      '$doc = @"\nGet-ChildItem C:\\ -Recurse\nfind / -name foo\n"@\nWrite-Output $doc',
+    ];
+    for (const cmd of allowedPs) {
+      const res = inspectShellCommand("powershell", cmd, DEFAULT_CONFIG, "E:\\work\\projects\\dcom");
+      assert.equal(res.action, "allow", `expected allow for PowerShell: ${cmd}`);
+    }
+  });
+
+  it("uses the final rg depth, including compact -dN, and respects the configured limit", () => {
+    const config = mergeConfig({ scopeGuard: { maxAllowedFindDepth: 2 } });
+    for (const depth of ["-d2", "-d 2", "--max-depth=2", "-d4 -d2"]) {
+      assert.equal(inspectShellCommand("bash", `rg --files ${depth} /c`, config).action, "allow", depth);
+    }
+    for (const depth of ["-d3", "-d2 --max-depth 4", "--max-depth=1 -d4"]) {
+      assert.equal(inspectShellCommand("bash", `rg --files ${depth} /c`, config).action, "block", depth);
+    }
+  });
+
+  it("recognizes the actual home directory as a target or cwd, but allows children and explicit exceptions", () => {
+    const home = homedir();
+    const gitHome = home.replace(/\\/g, "/").replace(/^([A-Za-z]):\//, (_, drive) => `/${drive.toLowerCase()}/`);
+    assert.equal(inspectShellCommand("bash", "find .", DEFAULT_CONFIG, home).action, "block");
+    assert.equal(inspectShellCommand("powershell", "Get-ChildItem -Recurse", DEFAULT_CONFIG, home).action, "block");
+    assert.equal(inspectShellCommand("bash", `rg --files "${gitHome}"`, DEFAULT_CONFIG).action, "block");
+    assert.equal(inspectShellCommand("powershell", `gci "${home}" -Recurse`, DEFAULT_CONFIG).action, "block");
+    assert.equal(inspectShellCommand("bash", "find ./src", DEFAULT_CONFIG, home).action, "allow");
+    const config = mergeConfig({ scopeGuard: { allowRoots: [home] } });
+    assert.equal(inspectShellCommand("bash", "find .", config, home).action, "allow");
+  });
+
+  it("keeps scans and builds after Bash here-strings visible", () => {
+    const prefix = 'cat <<< "find /"\n';
+    assert.equal(inspectShellCommand("bash", prefix, DEFAULT_CONFIG).action, "allow");
+    assert.equal(inspectShellCommand("bash", prefix + "find /", DEFAULT_CONFIG).action, "block");
+    assert.equal(resolveDefaultTimeout("bash", prefix + "mvn test", DEFAULT_CONFIG).timeoutSeconds, 600);
+  });
+
+  it("ignores PowerShell here-string text but checks commands following the closing marker", () => {
+    for (const quote of ["'", '"']) {
+      const doc = `$doc = @${quote}\r\nGet-ChildItem C:\\ -Recurse\r\n${quote}@`;
+      assert.equal(inspectShellCommand("powershell", doc, DEFAULT_CONFIG).action, "allow");
+      for (const separator of ["\r\n", "; "]) {
+        const scan = doc + separator + "Get-ChildItem C:\\ -Recurse";
+        assert.equal(inspectShellCommand("powershell", scan, DEFAULT_CONFIG).action, "block");
+      }
+      const build = doc + "\n& .\\.specify\\scripts\\mvn-local.ps1 test";
+      assert.equal(resolveDefaultTimeout("powershell", build, DEFAULT_CONFIG).timeoutSeconds, 600);
+    }
+  });
+
+  it("respects allowRoots and mode=off configuration", () => {
+    const withAllow = mergeConfig({ scopeGuard: { allowRoots: ["/d"] } });
+    assert.equal(inspectShellCommand("bash", "find /d -name '*.jar'", withAllow).action, "allow");
+    assert.equal(inspectShellCommand("bash", "find /c -name '*.jar'", withAllow).action, "block");
+
+    const disabled = mergeConfig({ scopeGuard: { mode: "off" } });
+    assert.equal(inspectShellCommand("bash", "find / -name '*.jar'", disabled).action, "allow");
+  });
+});
+
+describe("timeout policy & config bounds", () => {
+  it("enforces user maxSeconds as a ceiling over tier defaults", () => {
+    const cfg = mergeConfig({ timeouts: { maxSeconds: 120 } });
+    assert.equal(cfg.timeouts.maxSeconds, 120);
+    assert.equal(cfg.timeouts.buildSeconds, 120);
+    assert.equal(cfg.timeouts.defaultSeconds, 60);
+    assert.equal(cfg.timeouts.searchSeconds, 30);
+
+    const tight = mergeConfig({ timeouts: { maxSeconds: 20 } });
+    assert.equal(tight.timeouts.maxSeconds, 20);
+    assert.equal(tight.timeouts.defaultSeconds, 20);
+    assert.equal(tight.timeouts.searchSeconds, 20);
+    assert.equal(tight.timeouts.buildSeconds, 20);
+  });
+
+  it("assigns 60s to ordinary commands", () => {
+    const res = resolveDefaultTimeout("bash", "git status && git diff --stat", DEFAULT_CONFIG);
+    assert.deepEqual(res, { timeoutSeconds: 60, category: "default" });
+  });
+
+  it("assigns 30s to search commands including passive pipe filters like head/wc", () => {
+    assert.deepEqual(resolveDefaultTimeout("bash", "find src -name '*.java'", DEFAULT_CONFIG), {
+      timeoutSeconds: 30,
+      category: "search",
+    });
+    assert.deepEqual(resolveDefaultTimeout("bash", "rg 'FlowService' src/", DEFAULT_CONFIG), {
+      timeoutSeconds: 30,
+      category: "search",
+    });
+    assert.deepEqual(resolveDefaultTimeout("bash", "grep -rn 'foo' docs specs | head -20", DEFAULT_CONFIG), {
+      timeoutSeconds: 30,
+      category: "search",
+    });
+  });
+
+  it("assigns 600s to build/test commands including PowerShell & call operator with quoted paths", () => {
+    const buildCases: Array<["bash" | "powershell", string]> = [
+      ["bash", "mvn test | grep ERROR"],
+      ["powershell", ".specify/scripts/mvn-local.ps1 test-compile"],
+      ["powershell", "& .\\.specify\\scripts\\mvn-local.ps1 test"],
+      ["powershell", '& ".\\.specify\\scripts\\mvn-local.ps1" test'],
+      ["powershell", "powershell -File .specify/scripts/mvn-local.ps1 test"],
+      ["bash", "npm run build"],
+      ["bash", "cd app && pytest -q"],
+    ];
+    for (const [shell, cmd] of buildCases) {
+      assert.deepEqual(
+        resolveDefaultTimeout(shell, cmd, DEFAULT_CONFIG),
+        { timeoutSeconds: 600, category: "build" },
+        `expected 600s build timeout for (${shell}): ${cmd}`,
+      );
+    }
+  });
+
+  it("does not misclassify fast npm/go/docker info commands as 600s builds", () => {
+    assert.deepEqual(resolveDefaultTimeout("bash", "npm --version", DEFAULT_CONFIG), {
+      timeoutSeconds: 60,
+      category: "default",
+    });
+    assert.deepEqual(resolveDefaultTimeout("bash", "docker ps", DEFAULT_CONFIG), {
+      timeoutSeconds: 60,
+      category: "default",
+    });
+  });
+});
+
+describe("extension entry hooks (index.ts)", () => {
+  function createHarness(configOverride?: ShellGuardConfig) {
+    const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const commands = new Map<string, { description: string; handler: (args: string, ctx: any) => Promise<void> }>();
+
+    const mockPi = {
+      on(event: string, handler: (event: any, ctx: any) => any) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+        return () => {};
+      },
+      registerCommand(name: string, def: any) {
+        commands.set(name, def);
+      },
+    } as unknown as ExtensionAPI;
+
+    registerShellGuard(mockPi, configOverride ?? mergeConfig(undefined));
+
+    return {
+      async emitToolCall(toolName: string, input: Record<string, unknown>, ctx: Record<string, unknown> = {}) {
+        const list = handlers.get("tool_call") ?? [];
+        for (const fn of list) {
+          const out = await fn({ type: "tool_call", toolName, toolCallId: "tc-1", input }, ctx);
+          if (out?.block) return out;
+        }
+        return undefined;
+      },
+      async emitBeforeAgentStart(event: Record<string, unknown>, ctx: Record<string, unknown> = {}) {
+        const list = handlers.get("before_agent_start") ?? [];
+        let last: unknown;
+        for (const fn of list) {
+          last = await fn(event, ctx);
+        }
+        return last;
+      },
+      commands,
+    };
+  }
+
+  it("injects default timeout, preserves explicit shorter timeout, and clamps excessive timeout", async () => {
+    const h = createHarness(mergeConfig({ timeouts: { maxSeconds: 120 } }));
+
+    // Default injection
+    const ev1: Record<string, unknown> = { command: "git status" };
+    assert.equal(await h.emitToolCall("bash", ev1, { cwd: "E:\\work\\projects\\dcom", hasUI: false }), undefined);
+    assert.equal(ev1.timeout, 60);
+
+    // Search pipe injection
+    const ev2: Record<string, unknown> = { command: "rg foo src | head -20" };
+    await h.emitToolCall("bash", ev2, { cwd: "E:\\work\\projects\\dcom", hasUI: false });
+    assert.equal(ev2.timeout, 30);
+
+    // Build capped at user maxSeconds=120
+    const ev3: Record<string, unknown> = { command: '& ".\\.specify\\scripts\\mvn-local.ps1" test' };
+    await h.emitToolCall("powershell", ev3, { cwd: "E:\\work\\projects\\dcom", hasUI: false });
+    assert.equal(ev3.timeout, 120);
+
+    // Explicit shorter timeout preserved
+    const ev4: Record<string, unknown> = { command: "git status", timeout: 8 };
+    await h.emitToolCall("bash", ev4, { cwd: "E:\\work\\projects\\dcom", hasUI: false });
+    assert.equal(ev4.timeout, 8);
+
+    // Explicit excessive timeout clamped to maxSeconds
+    const ev5: Record<string, unknown> = { command: "git status", timeout: 9999 };
+    await h.emitToolCall("bash", ev5, { cwd: "E:\\work\\projects\\dcom", hasUI: false });
+    assert.equal(ev5.timeout, 120);
+  });
+
+  it("gives an explicit background command a build-length deadline and still checks its scope", async () => {
+    const h = createHarness();
+    const input = { command: "node server.js", background: true, timeout: undefined };
+    await h.emitToolCall("bash", input);
+    assert.equal(input.timeout, 600);
+    const bounded = { command: "git status", background: true, timeout: 10 };
+    await h.emitToolCall("bash", bounded);
+    assert.equal(bounded.timeout, 10);
+    const denied = await h.emitToolCall("bash", { command: "find /", background: true });
+    assert.equal(denied?.block, true);
+  });
+
+  it("uses ctx.cwd to block relative scans launched from a drive root", async () => {
+    const h = createHarness();
+    const res = await h.emitToolCall("bash", { command: "find ." }, { cwd: "D:\\", hasUI: false });
+    assert.equal(res?.block, true);
+
+    const ok = await h.emitToolCall("bash", { command: "find ." }, { cwd: "E:\\work\\projects\\dcom", hasUI: false });
+    assert.equal(ok, undefined);
+  });
+
+  it("fails closed in confirm mode when hasUI is false, and respects UI decision when hasUI is true", async () => {
+    const h = createHarness(mergeConfig({ scopeGuard: { mode: "confirm" } }));
+
+    // Non-interactive (hasUI: false) -> fail closed to block
+    const noUi = await h.emitToolCall("bash", { command: "find / -name '*.jar'" }, { cwd: "E:\\work\\projects\\dcom", hasUI: false });
+    assert.equal(noUi?.block, true);
+
+    // Interactive user denies -> block
+    const denied = await h.emitToolCall(
+      "bash",
+      { command: "find / -name '*.jar'" },
+      { cwd: "E:\\work\\projects\\dcom", hasUI: true, ui: { confirm: async () => false } },
+    );
+    assert.equal(denied?.block, true);
+
+    // Interactive user approves -> allow and still inject default timeout
+    const approvedInput: Record<string, unknown> = { command: "find / -name '*.jar'" };
+    const approved = await h.emitToolCall(
+      "bash",
+      approvedInput,
+      { cwd: "E:\\work\\projects\\dcom", hasUI: true, ui: { confirm: async () => true } },
+    );
+    assert.equal(approved, undefined);
+    assert.equal(approvedInput.timeout, 30);
+  });
+
+  it("leaves non-shell tools completely untouched", async () => {
+    const h = createHarness();
+    const readInput: Record<string, unknown> = { path: "/etc/hosts" };
+    assert.equal(await h.emitToolCall("read", readInput, { cwd: "D:\\", hasUI: false }), undefined);
+    assert.deepEqual(readInput, { path: "/etc/hosts" });
+
+    const otherInput: Record<string, unknown> = { language: "shell", code: "find /" };
+    assert.equal(await h.emitToolCall("other_tool", otherInput, { cwd: "D:\\", hasUI: false }), undefined);
+    assert.deepEqual(otherInput, { language: "shell", code: "find /" });
+  });
+
+  it("preserves existing systemPromptOptions.sections from other extensions", async () => {
+    const h = createHarness();
+    const sections: Record<string, string> = {
+      other_extension: "existing instructions",
+    };
+    await h.emitBeforeAgentStart({ systemPrompt: "", systemPromptOptions: { sections } });
+    assert.equal(sections.other_extension, "existing instructions");
+    assert.equal(sections.exec_and_read_policy, undefined);
+    const policy = sections.shell_guard_policy;
+    assert.match(policy, /find \//);
+    assert.match(policy, /rg --files \/c/);
+    assert.match(policy, /du -sh \//);
+    assert.match(policy, /project configuration/);
+    assert.match(policy, /grep -R/);
+    assert.match(policy, /\.worktrees/);
+    assert.match(policy, /Pi native grep\/find/);
+    assert.match(policy, /background: true/);
+    assert.match(policy, /yield_time_ms/);
+    assert.match(policy, /shell_task/);
+    assert.match(policy, /sleep/);
+    assert.match(policy, /notify_on_exit: true/);
+    assert.doesNotMatch(policy, /read\s*\(/);
+
+    const forbidden = [
+      ["pi", "-lens"].join(""),
+      ["ctx", "_execute"].join(""),
+      ["ctx", "_batch"].join(""),
+      ["ctx", "_search"].join(""),
+      ["ff", "grep"].join(""),
+      ["cc", "-safety-net"].join(""),
+      ["module", "_report"].join(""),
+      ["symbol", "_search"].join(""),
+      ["read", "_symbol"].join(""),
+      ["read", "_enclosing"].join(""),
+    ];
+    for (const name of forbidden) assert.ok(!policy.includes(name), `stale tool reference: ${name}`);
+
+    const sourceDir = join(import.meta.dirname, "..");
+    for (const file of ["index.ts", "scope-guard.ts", "background.ts", "shell-tasks.ts", "config.ts"]) {
+      const source = readFileSync(join(sourceDir, file), "utf8");
+      for (const name of forbidden) assert.ok(!source.includes(name), `${file}: stale reference ${name}`);
+      assert.ok(!source.includes(["read(path,", " offset, limit)"].join("")), `${file}: stale reading policy`);
+    }
+  });
+});

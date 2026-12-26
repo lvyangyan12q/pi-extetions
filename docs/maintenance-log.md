@@ -1,0 +1,98 @@
+# Pi 本地扩展与运行环境维护日志
+
+> 维护目录：`F:\ai-project\my-pi-extentions`（所有自研扩展源码统一放在 `extensions/`，所有文档统一放在 `docs/`）  
+> 运行基线：Windows、Node.js v24、`@earendil-works/pi-coding-agent@1.11.0`，主工作仓库 `dcom`。  
+> 本文件为总维护日志（按时间倒序记录已完成变更、当前有效基线及后续待优化问题）；单扩展架构设计归档于同目录：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)。
+
+---
+
+## 一、当前有效基线（截至 2026-12-26）
+
+| 维度 | 当前生效配置 / 状态 | 最近验证结果 |
+|---|---|---|
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已完全去耦合，零第三方插件依赖） | `npm test` **39/39 通过**；Pi 冷加载 10 个扩展耗时 **723 ms**、0 报错 |
+| 启用插件 | `pi-web-access`、`pi-btw`、`pi-subagents`、`cc-safety-net`、`@ff-labs/pi-fff`、`pi-context-view` | 全部正常加载；`pi-goal-x`、`pi-deltabox`、`@plannotator` 保持禁用；`pi-lens`、`context-mode`、`billion-context` 已移除且不保留占位 |
+| 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 11 个 1M 级模型：9 个 `1,000,000` 窗口设 `reserveTokens=820000`；2 个 `1,048,576` 窗口（`cc-switch-zhipu-glm/glm-5.3`、`glm-5.3-flash`）设 `reserveTokens=868576`；`keepRecentTokens=20000`。3 个 `codex`（272k/500k）模型保持默认 `16384/20000`。 | `SettingsManager` 解析 0 报错；11 个 1M 模型触发线均为 `> 180,000` tokens；残留 `contextMode` 段已删除 |
+| 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
+| MCP 配置（`mcp.json`） | `playwright`、`chrome-devtools`、`postgres` 均为 `enabled: false`；`stitch` 已由用户手动关闭；`dcom` 无项目级 `.pi/mcp.json` | 临时 Pi RPC 进程（`--offline --no-session`）确认零常驻 MCP 子进程 |
+| `dcom` Git 加速 | 本地配置开启 `core.fsmonitor=true`、`core.untrackedCache=true` | `fsmonitor-daemon` 监听中；`git status --short` 降至 **246 ms**（原 5.8–6.7 s）；临时探针已清理 |
+| 明确未动边界 | 未改 Pi `httpProxy`、Windows 用户环境变量 `NO_PROXY`；未强行重启现有旧会话；未启动 Stage 2 新扩展 | 符合边界约定 |
+
+### 当前自然观察项（随日常使用验证，不额外空跑）
+
+1. 12 月 25 日残留的两个旧 Pi 会话在空闲退出重开后，确认 `~/.pi-lens/latency.log` 不再新增写入（旧进程 WMI 轮询消失）。
+2. 新会话真实对话跨过 180k tokens 时的首次自动压缩耗时、摘要质量与压缩后上下文规模。
+3. 交互式 TUI 的 `@` 补全体验，以及 `pi-context-view` 在长会话中的首包延迟与内存占用。
+4. `pi-subagents` 在前台与后台并发时的实际工具加载和 `shell-guard` 生效情况。
+
+---
+
+## 二、更新记录日志
+
+### 2026-12-26 · Stage 1：Pi v1.11.0 性能止血、搜索栈校准与扩展去耦合
+
+- **根因排查结论**：
+  - 历史长任务本地卡死源于旧 `pi-lens` 每秒 WMI 轮询（单次阻塞事件循环最高 81.9 s）与 `bash` 前后对 `dcom` 同步执行 `git status`（单次 5.8–6.7 s）；停用后新会话冷加载降至 < 1 s。
+  - 实时对话慢源于 1M 模型未设提前压缩（两个会话滚到 585k / 326k 且 `compactions = 0`）叠加代理慢上行（Clash `Script.js` 已可对 `opencode.ai` 与 `z.ai` 直连分流）。
+- **完成项**：
+  1. **`shell-guard` 去耦合收口**：移除对 `pi-lens`、`context-mode`、`cc-safety-net`、`pi-fff` 的引用与文件读取策略提示词，聚焦纯粹的 Shell 执行边界、超时与后台任务；`npm test` 39/39 通过。
+  2. **180k 自动压缩落盘**：在 `~/.pi/agent/settings.json` 写入 11 个 1M 级模型的 `compaction.modelOverrides`（区分 `1,000,000 -> 820000` 与 `1,048,576 -> 868576`），保持全局与 `codex` 模型默认 `16384/20000`；清理无用 `contextMode` 段。
+  3. **`pi-fff` 实测与兼容性回退**：
+     - 在 `dcom`（11,731 文件）实测 FFF 建索引 126 ms、模糊找文件 5 ms（原生 `fd` 1,057 ms）、罕见词 grep 130 ms（原生 `rg` 268 ms），确认保留 `@ff-labs/pi-fff`。
+     - 实测发现 `mode: "override"` 会静默忽略原生 `grep` 的 `glob`/`literal`/`ignoreCase` 参数（如 `glob: "*.md"` 仍命中 `pom.xml`），且上游 0.12.1 已默认关闭 `multi_grep`（`PI_FFF_MULTIGREP=1` 才开启）。因此将 `~/.pi/agent/pi-fff.json` 回退为 `mode: "tools-and-ui"`，同时保留 `enableHomeDirScanning: false`、`enableFsRootScanning: false` 与 `defaultTools: ["+grep", "+find"]`。
+  4. **MCP 止血**：`~/.pi/agent/mcp.json` 中 `playwright`、`chrome-devtools`、`postgres` 默认设为 `enabled: false`；`stitch` 已由用户手动关闭；不动 `httpProxy` 与 Windows `NO_PROXY`。
+  5. **仓库 Git 加速**：`dcom` 本地开启 `core.fsmonitor=true` 与 `core.untrackedCache=true`，验证新建/改名/删除检出正常，`git status --short` 实测 246 ms。
+- **文档整理**：合并原有的交接稿、现状报告与剩余功能清单为本单一维护日志。
+
+### 2026-12-25 · `extensions/shell-guard` Phase 1 + Phase 2 落地与集中托管
+
+- **背景**：排查 Pi 执行 `find /` 查找 Maven 依赖阻塞 3 小时 33 分钟的问题，补齐 Shell 执行边界、超时与后台托管能力，并将所有自研扩展统一迁入 `F:\ai-project\my-pi-extentions\extensions\`。
+- **完成项**：
+  1. **Phase 1（范围保护与分层超时）**：拦截高置信度全盘/盘符/家目录递归扫描（含 Bash `find`/`grep -r`/`rg --files`/`du`/`tree`/`ls -R` 与 PowerShell `Get-ChildItem`/`-Depth`/外部 `rg`），支持 `ctx.cwd` 与路径规范化、跳过 heredoc/here-string；注入分层默认超时（普通 60 s、搜索 30 s、构建/测试 600 s，受 `maxSeconds` 硬上限约束，支持 PowerShell `&` 调用）。
+  2. **Phase 2（显式后台 Bash 与交互）**：仅接管显式 `background: true` 或 `yield_time_ms` 的 `bash` 调用（普通同步 `bash` 仍委托 Pi 原生执行器）；提供 `shell_task`（`list`/`status`/`output`/`wait`/`stdin`/`kill`）与 `/bg`（`list`/`status`/`logs`/`send`/`eof`/`kill`/`kill-all`）；支持管道 stdin/EOF、UTF-8 字节上限输出、显式 `notify_on_exit` 唤醒、Windows `taskkill /F /T` 进程树清理与会话关闭幂等回收。
+  3. **质量验证**：完成双边评审修复，覆盖 39 项单元测试。
+
+---
+
+## 三、后续需要优化的问题
+
+### 3.1 当前 Pi 运行与配置层面的 5 类短板
+
+1. **缺少轻量微压缩（Micro-compaction）**：Pi 原生只有 180k 全量摘要压缩，没有在全量压缩前先清理早期大段 `read`/`bash` 原文的中间层；大输出滞留会加快触碰全量压缩并打断前缀缓存。
+2. **缺少轻量单文件结构导航与语义级代码理解**：停用 `pi-lens` 后，阅读 800–2000 行 Java / OpenAPI / SQL / Markdown 缺少一眼看清行号目录的工具；`pi-fff` 的 `definitions_only` 仅靠文本规则近似，无法替代 AST/LSP 的实现类与调用链查询。
+3. **缺少 OS 级文件/网络沙箱与细粒度权限表**：`shell-guard` 与 `cc-safety-net` 属于命令层拦截，无法像 OS 沙箱那样硬隔离脚本对仓外文件的间接修改，也缺少按“工具 + 路径 + 命令前缀”持久化的读写审批策略。
+4. **大输出截断、双轨搜索与后台范围边界**：
+   - 原生 `bash` 仅保留尾部 50 KB，Maven 编译头部首个 `[ERROR]` 容易被尾部连锁堆栈挤出，需额外读取临时日志；
+   - `pi-fff` 回退 `tools-and-ui` 后存在原生 `grep`/`find` 与 `ffgrep`/`fffind` 双套搜索工具，叠加 `pi-subagents`（23 工具）工具面偏宽；
+   - `shell-guard` 后台托管仅覆盖 `bash`，未覆盖 `powershell`。
+5. **保留扩展开销、HTTP MCP 代理与告警噪音**：
+   - `pi-context-view` 有 UI 时每轮都会捕获上下文；`pi-subagents` 前台默认不加载父会话环境扩展、后台才加载，多子代理并发可能放大索引与内存开销；
+   - Pi 内置 HTTP MCP 走 Node `undici` 全局 `fetch`，不读 Windows 系统代理，也不支持单服务局部代理；
+   - 项目 `.claude/skills/speckit.*` 14 个带 `.` 技能名会在 Pi 启动时刷规范警告（不阻断功能）。
+
+### 3.2 按痛点触发的优化清单（先跑 1 周，不预先堆砌）
+
+| 优先级 | 问题 / 规划能力 | 建议载体 | 触发条件（满足再立项） | 核心边界与验收要求 |
+|---|---|---|---|---|
+| P1 | 早期大工具输出微压缩 | `extensions/context-trim/` | 新会话仍频繁撞 180k 压缩，或 `usage.jsonl` 缓存命中率明显下降 | 通过 `context` 钩子按批替换早期超阈值 `toolResult`，不改磁盘日志，不每轮逐条破坏缓存 |
+| P1 | 单文件结构大纲定位 | `extensions/file-outline/` | 阅读大 Java / SQL / OpenAPI / Markdown 时频繁连续翻页 `read` | 独立只读单工具、零 npm 依赖、零常驻进程、与 `shell-guard` 零耦合，单次输出 <= 3 KB |
+| P1 | 本轮变更追踪与选择性恢复 | `extensions/pi-changes/` | 工作区含人工未提交修改时，需要精确区分 AI 改动并按文件/片段安全回滚 | 不依赖全局 `git stash`；恢复前展示差异并检测并发修改冲突 |
+| P1 | 统一权限模式与执行边界 | `extensions/pi-permissions/` | 需要 `readonly`/`workspace`/`trusted`/`custom` 统一审批与跨目录写入控制 | 覆盖 `bash`/`powershell`/`edit`/`write`/MCP/子代理；明确定位为应用层策略检查，不冒充 OS 硬沙箱 |
+| P2 | 大 `bash` 输出 Head+Tail 截断 | `shell-guard` 或独立小工具 | Maven 构建失败时经常要额外 `read` 临时日志头部找首个 `[ERROR]` | 仅在超限截断时保留头部关键行 + 尾部主输出，不破坏短输出契约 |
+| P2 | 结构化用户提问 | `extensions/pi-ask-user/` | 多选/单选澄清回合明显偏多 | 复用 `ctx.ui.select/confirm/input`，非交互模式显式失败或确定性降级 |
+| P2 | 只读环境与插件健康检查 | `extensions/pi-doctor/` | 扩展继续增多导致配置、工具冲突或加载问题难排查 | 纯只读 `/doctor`，检查加载错误、重复工具、配置冲突，严禁输出任何凭据 |
+| P2 | 任务持续执行与会话恢复 | 评估启用 `pi-goal-x` / `/resume-status` | 压缩或换会话后频繁丢失 Speckit 进度与已确认约束 | 复用 Speckit `specs/`、Git 与 `shell-guard` 状态，不建第二套任务库 |
+| P2 | 多文件补丁工具 | `extensions/pi-apply-patch/` | 跨文件局部修改调用次数和展示噪声明显偏高 | 与变更追踪和权限检查联动，冲突时整体拒绝或明确报告部分失败 |
+| 按需 | `shell-guard` 已知限制增强 | 现有 `extensions/shell-guard/` | 真实暴露对应需求时逐项补齐 | 包括：Windows Job Object 严格进程树清理、PTY 全屏交互、自动超时转后台、PowerShell 后台托管、`.worktrees` 的 `grep -R` 强拦截 |
+| 按需 | 工具面与保留插件减负 | `settings.json` 开关 | 出现工具误选、长会话变慢或子代理并发内存偏高 | 优先通过配置收敛 `pi-subagents` / `pi-context-view` 或搜索工具面，不叠加新编排层 |
+
+---
+
+## 四、维护规则
+
+1. **统一目录归属**：所有 Pi 自研扩展源码统一放在 `F:\ai-project\my-pi-extentions\extensions\<name>\`；所有相关文档统一放在 `F:\ai-project\my-pi-extentions\docs\`，不散落到临时目录或其他业务仓库。
+2. **文档分层原则**：
+   - 总维护日志仅保留 [maintenance-log.md](maintenance-log.md) 一份；每次配置改动、扩展发布或根因修复完成后，在“二、更新记录日志”顶部追加记录，并同步刷新基线与待优化问题。
+   - 单个扩展的详细架构与契约设计按 `docs/<extension>-design.md` 归档（当前：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)）。
+3. **同步根 README**：新增扩展或变更扩展对外能力、限制与文档入口时，同步更新仓库根 [README.md](../README.md)。
+4. **事实与边界纪律**：严格区分“已落盘实测结果”、“待自然观察项”和“规划中项”；文档中不写入任何 API Key、Token、数据库密码或私有订阅地址。
