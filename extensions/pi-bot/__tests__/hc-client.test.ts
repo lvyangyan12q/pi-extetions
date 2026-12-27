@@ -10,7 +10,7 @@ import {
   parseSemver,
   versionAtLeast,
 } from "../hc-client.ts";
-import { createMockCliRunner, createMockStreamRunner, delay } from "./test-utils.ts";
+import { createMockCliRunner, createMockStreamRunner, delay, waitFor } from "./test-utils.ts";
 
 const ENV = { HC_TERMINAL_ID: "term_coord", HC_TERMINAL_SOCKET: "/tmp/hc.sock" };
 
@@ -413,6 +413,130 @@ test("execFileCliRunner forwards AbortSignal to execFile", async () => {
   const result = await promise;
   assert.ok(result.error);
   assert.equal((result.error as { name?: string }).name, "AbortError");
+  assert.equal(result.timedOut, false);
+});
+
+test("execFileCliRunner does not classify maxBuffer overflow as timeout", async () => {
+  const result = await execFileCliRunner(
+    process.execPath,
+    ["-e", "process.stdout.write('x'.repeat(2000))"],
+    { maxBuffer: 100, timeout: 4000 },
+  );
+  assert.ok(result.error);
+  assert.equal((result.error as { code?: string }).code, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+  assert.equal(result.timedOut, false);
+});
+
+test("ls handles array responses wrapped as parsed.value", async () => {
+  const runner = createMockCliRunner(async (call) => {
+    if (call.args[0] === "server") return okStatus();
+    if (call.args[0] === "ls") {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify([{ address: "t1", state: "live", status: { app: "pi", state: "idle" } }]),
+        stderr: "",
+      };
+    }
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  });
+  const client = new HcClient({ env: ENV, runner });
+  const result = await client.ls();
+  assert.equal(result.terminals.length, 1);
+  assert.equal(result.terminals[0].address, "t1");
+  assert.equal(result.terminals[0].status, "idle");
+});
+
+test("rejects force variants, hidden server stop/restart, dash-prefixed targets, and invalid read lines", async () => {
+  const runner = createMockCliRunner(async (call) => {
+    if (call.args[0] === "server") return okStatus();
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  });
+  const client = new HcClient({ env: ENV, runner });
+  const execute = (client as unknown as { execute: (args: string[], timeout: number) => Promise<unknown> }).execute.bind(client);
+  for (const forbidden of [
+    ["send", "--force=1", "t1", "x"],
+    ["-f", "send", "t1", "x"],
+    ["--json", "server", "stop"],
+    ["server", "--json", "restart"],
+  ]) {
+    await assert.rejects(
+      () => execute(forbidden, 5000),
+      (err: unknown) => err instanceof PiBotError && err.code === "permission_denied",
+    );
+  }
+
+  const rejectInvalidTarget = async (call: () => Promise<unknown>) => {
+    await assert.rejects(
+      call,
+      (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+    );
+  };
+  await rejectInvalidTarget(() => client.get("-bad"));
+  await rejectInvalidTarget(() => client.send("-bad", "hi"));
+  await rejectInvalidTarget(() => client.read("-bad"));
+  await rejectInvalidTarget(() => client.kill("-bad"));
+  await rejectInvalidTarget(() => client.rm("-bad"));
+  await rejectInvalidTarget(() => client.label("-bad", { a: "b" }));
+  await rejectInvalidTarget(() => client.read("t1", { lines: 0 }));
+  await rejectInvalidTarget(() => client.read("t1", { lines: 1.5 }));
+  assert.equal(runner.calls.some((call) => call.args[0] === "read"), false);
+});
+
+test("serverStatus does not cache a request invalidated while in flight", async () => {
+  let statusCalls = 0;
+  let resolveFirst: ((result: any) => void) | null = null;
+  const runner = createMockCliRunner(async (call) => {
+    if (call.args[0] === "server") {
+      statusCalls++;
+      if (statusCalls === 1) {
+        return await new Promise<any>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return okStatus();
+    }
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  });
+  const client = new HcClient({ env: ENV, runner });
+  const first = client.serverStatus();
+  await waitFor(() => resolveFirst !== null, 500, "first server status request");
+  client.invalidateServerStatusCache();
+  resolveFirst!(okStatus());
+  const s1 = await first;
+  assert.equal(s1.core.id, "core_1");
+  const s2 = await client.serverStatus();
+  assert.equal(statusCalls, 2);
+  assert.equal(s2.core.id, "core_1");
+});
+
+test("spawnEvents detaches listeners on stop and settles on fallback when close never arrives", async () => {
+  const streamRunner = createMockStreamRunner();
+  const client = new HcClient({ env: ENV, runner: createMockCliRunner(), streamRunner });
+  const events: Record<string, unknown>[] = [];
+  const errors: PiBotError[] = [];
+  const handle = client.spawnEvents("team1", {
+    onEvent: (evt) => events.push(evt),
+    onError: (err) => errors.push(err),
+  });
+  const proc = streamRunner.processes[0];
+  proc.kill = () => {
+    proc.killed = true;
+    return true;
+  };
+  handle.stop();
+  proc.writeStdout('{"after":true}\n');
+  proc.emit("error", new Error("late error"));
+  await delay(20);
+  assert.equal(events.length, 0);
+  assert.equal(errors.length, 0);
+  let settled = false;
+  void handle.done.then(() => {
+    settled = true;
+  });
+  await delay(20);
+  assert.equal(settled, false);
+  await delay(550);
+  assert.equal(settled, true);
 });
 
 test("version helper parses semantic versions", () => {

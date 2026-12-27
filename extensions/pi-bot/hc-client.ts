@@ -191,9 +191,15 @@ export function normalizeCliResult(raw: CliRunResult | null | undefined): Normal
     exitCode = 0;
   }
   const errObj = (error && typeof error === "object" ? error : {}) as Record<string, unknown>;
+  const excludedTimeout =
+    errObj.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ||
+    errObj.code === "ABORT_ERR" ||
+    errObj.name === "AbortError";
   const timedOut = Boolean(
     raw.timedOut ??
-      (error && (errObj.killed === true || errObj.code === "ETIMEDOUT" || /timed?\s*out/i.test(String(errObj.message ?? "")))),
+      (error &&
+        !excludedTimeout &&
+        (errObj.killed === true || errObj.code === "ETIMEDOUT" || /timed?\s*out/i.test(String(errObj.message ?? "")))),
   );
   return { exitCode, stdout, stderr, error, timedOut };
 }
@@ -220,10 +226,20 @@ export function execFileCliRunner(
         let exitCode: number | null = 0;
         let timedOut = false;
         if (error) {
-          const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
+          const err = error as NodeJS.ErrnoException & {
+            killed?: boolean;
+            signal?: string;
+            name?: string;
+          };
           if (typeof err.code === "number") exitCode = err.code;
           else exitCode = err.killed ? null : 1;
-          timedOut = Boolean(err.killed && (err.signal === "SIGTERM" || err.code === null || err.code === undefined));
+          const excludedTimeout =
+            err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ||
+            err.code === "ABORT_ERR" ||
+            err.name === "AbortError";
+          timedOut =
+            !excludedTimeout &&
+            Boolean(err.killed && (err.signal === "SIGTERM" || err.code === null || err.code === undefined));
         }
         resolve({
           exitCode,
@@ -322,18 +338,37 @@ export function parseHcStderr(stderr: string): ParsedStderr {
   return { message: trimmed.length > 2000 ? `${trimmed.slice(0, 2000)}…` : trimmed };
 }
 
-function quoteForbiddenValue(value: string): boolean {
-  return value === "--force";
-}
-
 function validateHcArgs(args: string[]): void {
+  let beforeSeparator = true;
   for (const arg of args) {
-    if (quoteForbiddenValue(arg)) {
+    if (arg === "--") {
+      beforeSeparator = false;
+      continue;
+    }
+    if (!beforeSeparator) continue;
+    if (arg === "--force" || arg.startsWith("--force=") || arg === "-f") {
       throw new PiBotError("hc --force is forbidden", "permission_denied");
     }
   }
-  if (args[0] === "server" && (args[1] === "stop" || args[1] === "restart")) {
-    throw new PiBotError(`hc server ${args[1]} is forbidden`, "permission_denied");
+  const separator = args.indexOf("--");
+  const head = separator >= 0 ? args.slice(0, separator) : args;
+  for (let i = 0; i < head.length; i++) {
+    if (head[i] !== "server") continue;
+    for (let j = i + 1; j < head.length; j++) {
+      if (head[j] === "stop" || head[j] === "restart") {
+        throw new PiBotError(`hc server ${head[j]} is forbidden`, "permission_denied");
+      }
+      if (!head[j].startsWith("-")) break;
+    }
+  }
+}
+
+function assertHcTarget(target: string, command: string): void {
+  if (typeof target !== "string" || target === "") {
+    throw new PiBotError(`hc ${command} requires a target terminal`, "needs_target");
+  }
+  if (target.startsWith("-")) {
+    throw new PiBotError(`hc ${command} target must not start with '-'`, "invalid_input");
   }
 }
 
@@ -376,11 +411,6 @@ export class HcClient {
 
   get terminalId(): string | undefined {
     const value = this.currentEnv()[HC_ENV_TERMINAL_ID];
-    return value && value.trim() !== "" ? value : undefined;
-  }
-
-  get terminalSocket(): string | undefined {
-    const value = this.currentEnv()[HC_ENV_TERMINAL_SOCKET];
     return value && value.trim() !== "" ? value : undefined;
   }
 
@@ -450,7 +480,7 @@ export class HcClient {
       const kind = parsedErr.kind ?? mapExitCodeToKind(result.exitCode);
       const fallbackMessage =
         result.stderr.trim() !== ""
-          ? parseHcStderr(result.stderr).message ?? result.stderr.trim()
+          ? result.stderr.trim()
           : result.error
             ? errorMessage(result.error)
             : `hc exited with code ${result.exitCode}`;
@@ -500,7 +530,9 @@ export class HcClient {
           pid: parsed.pid,
           raw: parsed,
         };
-        this.serverStatusCache = status;
+        if (this.serverStatusInFlight === request) {
+          this.serverStatusCache = status;
+        }
         return status;
       })
       .finally(() => {
@@ -530,8 +562,8 @@ export class HcClient {
     const { parsed } = await this.execute(["ls", "--json"], this.defaultTimeoutMs);
     const rawTerminals = Array.isArray(parsed.terminals)
       ? parsed.terminals
-      : Array.isArray(parsed)
-        ? (parsed as unknown as unknown[])
+      : Array.isArray(parsed.value)
+        ? (parsed.value as unknown[])
         : [];
     const terminals = rawTerminals
       .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object" && !Array.isArray(item))
@@ -540,19 +572,14 @@ export class HcClient {
   }
 
   async get(target: string): Promise<HcTerminalInfo> {
-    this.assertHerdrCoreEnv();
     await this.assertGate();
-    if (typeof target !== "string" || target === "") {
-      throw new PiBotError("hc get requires a target terminal", "needs_target");
-    }
+    assertHcTarget(target, "get");
     const { parsed } = await this.execute(["get", target, "--json"], this.defaultTimeoutMs);
     return normalizeHcTerminalInfo(parsed);
   }
 
   async label(target: string, labels: Record<string, string>): Promise<Record<string, unknown>> {
-    if (typeof target !== "string" || target === "") {
-      throw new PiBotError("hc label requires a target terminal", "needs_target");
-    }
+    assertHcTarget(target, "label");
     const entries = Object.entries(labels ?? {});
     if (entries.length === 0) {
       throw new PiBotError("hc label requires at least one label", "invalid_input");
@@ -568,9 +595,7 @@ export class HcClient {
 
   async send(target: string, text: string, options: HcSendOptions = {}): Promise<Record<string, unknown>> {
     await this.assertGate();
-    if (typeof target !== "string" || target === "") {
-      throw new PiBotError("hc send requires a target terminal", "needs_target");
-    }
+    assertHcTarget(target, "send");
     if (typeof text !== "string" || text === "") {
       throw new PiBotError("hc send requires non-empty text", "invalid_input");
     }
@@ -585,11 +610,12 @@ export class HcClient {
   }
 
   async read(target: string, options: HcReadOptions = {}): Promise<HcReadResult> {
-    await this.assertGate();
-    if (typeof target !== "string" || target === "") {
-      throw new PiBotError("hc read requires a target terminal", "needs_target");
-    }
+    assertHcTarget(target, "read");
     const lines = options.lines ?? 80;
+    if (!Number.isInteger(lines) || lines <= 0) {
+      throw new PiBotError("hc read lines must be a positive integer", "invalid_input");
+    }
+    await this.assertGate();
     const { parsed, stdout } = await this.execute(
       ["read", "--lines", String(lines), "--json", target],
       options.timeoutMs ?? this.defaultTimeoutMs,
@@ -606,18 +632,14 @@ export class HcClient {
 
   async kill(target: string): Promise<Record<string, unknown>> {
     await this.assertGate();
-    if (typeof target !== "string" || target === "") {
-      throw new PiBotError("hc kill requires a target terminal", "needs_target");
-    }
+    assertHcTarget(target, "kill");
     const { parsed } = await this.execute(["kill", "--json", target], this.longTimeoutMs);
     return parsed;
   }
 
   async rm(target: string): Promise<Record<string, unknown>> {
     await this.assertGate();
-    if (typeof target !== "string" || target === "") {
-      throw new PiBotError("hc rm requires a target terminal", "needs_target");
-    }
+    assertHcTarget(target, "rm");
     const { parsed } = await this.execute(["rm", "--json", target], this.defaultTimeoutMs);
     return parsed;
   }
@@ -673,18 +695,61 @@ export class HcClient {
     const args = ["events", "--json", "--label", `pi_bot_team=${team}`];
     validateHcArgs(args);
 
+    const EVENT_STREAM_STOP_TIMEOUT_MS = 500;
     let settled = false;
+    let aborted = false;
+    let stopping = false;
     let child: StreamProcess | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let removeAbortListener: (() => void) | null = null;
     let resolveDone!: () => void;
     const done = new Promise<void>((resolve) => {
       resolveDone = resolve;
     });
+
+    let handlers: {
+      stdoutData?: (chunk: string | Buffer) => void;
+      stderrData?: (chunk: string | Buffer) => void;
+      error?: (err: unknown) => void;
+      close?: (code: number | null) => void;
+    } = {};
+
+    const removeListener = (emitter: any, event: string, listener: any) => {
+      if (!emitter || !listener) return;
+      if (typeof emitter.off === "function") emitter.off(event, listener);
+      else if (typeof emitter.removeListener === "function") emitter.removeListener(event, listener);
+    };
+    const detachChildDataListeners = () => {
+      if (!child) return;
+      removeListener(child.stdout, "data", handlers.stdoutData);
+      removeListener(child.stderr, "data", handlers.stderrData);
+      handlers.stdoutData = undefined;
+      handlers.stderrData = undefined;
+    };
+    const detachAll = () => {
+      if (child) {
+        detachChildDataListeners();
+        removeListener(child, "error", handlers.error);
+        removeListener(child, "close", handlers.close);
+      }
+      handlers = {};
+      if (removeAbortListener) {
+        removeAbortListener();
+        removeAbortListener = null;
+      }
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
     const settle = () => {
       if (settled) return;
       settled = true;
+      detachAll();
       resolveDone();
     };
     const reportError = (err: PiBotError) => {
+      if (settled || aborted) return;
       if (options.onError) {
         try {
           options.onError(err);
@@ -695,8 +760,14 @@ export class HcClient {
     };
 
     const stop = () => {
-      if (settled) return;
-      if (options.signal) options.signal.removeEventListener("abort", onAbort);
+      if (settled || stopping) return;
+      stopping = true;
+      aborted = true;
+      if (removeAbortListener) {
+        removeAbortListener();
+        removeAbortListener = null;
+      }
+      detachChildDataListeners();
       if (child) {
         try {
           child.kill("SIGTERM");
@@ -708,7 +779,11 @@ export class HcClient {
           }
         }
       }
-      settle();
+      if (settled) return;
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
+        settle();
+      }, EVENT_STREAM_STOP_TIMEOUT_MS);
     };
 
     const onAbort = () => {
@@ -717,7 +792,7 @@ export class HcClient {
 
     if (options.signal?.aborted) {
       settle();
-      return { stop, done };
+      return { stop: () => undefined, done };
     }
 
     try {
@@ -738,15 +813,18 @@ export class HcClient {
       return { stop, done };
     }
 
-    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal) {
+      options.signal.addEventListener("abort", onAbort, { once: true });
+      removeAbortListener = () => options.signal?.removeEventListener("abort", onAbort);
+    }
 
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
     let stdoutBuffer = "";
     let stderrBuffer = "";
-    let aborted = false;
 
     const handleLine = (line: string) => {
+      if (settled || aborted) return;
       const trimmed = line.trim();
       if (trimmed === "") return;
       try {
@@ -763,6 +841,7 @@ export class HcClient {
     };
 
     const consumeStdout = (chunk: string) => {
+      if (settled || aborted) return;
       stdoutBuffer += chunk;
       let idx = stdoutBuffer.indexOf("\n");
       while (idx !== -1) {
@@ -773,15 +852,17 @@ export class HcClient {
       }
     };
 
-    child.stdout?.on("data", (chunk: string | Buffer) => {
+    handlers.stdoutData = (chunk: string | Buffer) => {
+      if (settled || aborted) return;
       consumeStdout(typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk));
-    });
-    child.stderr?.on("data", (chunk: string | Buffer) => {
+    };
+    handlers.stderrData = (chunk: string | Buffer) => {
+      if (settled || aborted) return;
       const text = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
       stderrBuffer = (stderrBuffer + text).slice(-4000);
-    });
-
-    child.on("error", (err: unknown) => {
+    };
+    handlers.error = (err: unknown) => {
+      if (settled || aborted) return;
       const code = detectErrorCode(err);
       reportError(
         new PiBotError(
@@ -790,38 +871,35 @@ export class HcClient {
           { args },
         ),
       );
-      if (options.signal) options.signal.removeEventListener("abort", onAbort);
       settle();
-    });
-
-    child.on("close", (code: number | null) => {
-      if (options.signal) options.signal.removeEventListener("abort", onAbort);
+    };
+    handlers.close = (code: number | null) => {
       if (settled) return;
-      const tail = stdoutDecoder.end();
-      if (tail) consumeStdout(tail);
-      if (stdoutBuffer.trim() !== "") handleLine(stdoutBuffer);
-      stdoutBuffer = "";
-      if (code !== 0 && code !== null && !aborted) {
-        const parsed = parseHcStderr(stderrBuffer);
-        reportError(
-          new PiBotError(
-            parsed.message ?? `hc events exited with code ${code}`,
-            parsed.kind ?? "hc_error",
-            { args, exitCode: code, stderr: stderrBuffer },
-          ),
-        );
+      if (!aborted) {
+        const tail = stdoutDecoder.end();
+        if (tail) consumeStdout(tail);
+        if (stdoutBuffer.trim() !== "") handleLine(stdoutBuffer);
+        stdoutBuffer = "";
+        if (code !== 0 && code !== null) {
+          const parsed = parseHcStderr(stderrBuffer);
+          reportError(
+            new PiBotError(
+              parsed.message ?? `hc events exited with code ${code}`,
+              parsed.kind ?? "hc_error",
+              { args, exitCode: code, stderr: stderrBuffer },
+            ),
+          );
+        }
       }
       settle();
-    });
-
-    const originalStop = stop;
-    return {
-      stop: () => {
-        aborted = true;
-        originalStop();
-      },
-      done,
     };
+
+    child.stdout?.on("data", handlers.stdoutData);
+    child.stderr?.on("data", handlers.stderrData);
+    child.on("error", handlers.error);
+    child.on("close", handlers.close);
+
+    return { stop, done };
   }
 }
 

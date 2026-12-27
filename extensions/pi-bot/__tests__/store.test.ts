@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
@@ -26,6 +27,7 @@ import {
   validateTaskId,
   validateTeamName,
   type BotMessage,
+  type BotRecord,
   type TeamFile,
   type TaskFile,
 } from "../store.ts";
@@ -1074,4 +1076,462 @@ test("memory paths are deterministic, isolated, and truncate to <= 8 KB on UTF-8
   assert.equal(profileRead.path, profileMemory);
   assert.equal(profileRead.truncated, true);
   assert.ok(utf8ByteLength(profileRead.text) <= MAX_MEMORY_BYTES);
+});
+
+function makeStoreBot(name: string, team: string, root: string, overrides: Partial<BotRecord> = {}): BotRecord {
+  const now = new Date().toISOString();
+  return {
+    name,
+    hc_name: `bot-${team}-${name}`,
+    terminal_id: `term_${name}`,
+    core_id: "core-1",
+    role: name,
+    mode: "readonly",
+    profile: null,
+    model: null,
+    thinking: null,
+    can_spawn: false,
+    isolation: "none",
+    cwd: root,
+    worktree_path: null,
+    child_cwd: root,
+    base_head: null,
+    repo_root: null,
+    managed: true,
+    status: "live",
+    current_task_id: null,
+    last_active_at: now,
+    created_at: now,
+    ...overrides,
+  };
+}
+
+test("lock protocol retries transient NTFS errors, skips stale checks on read failure, preserves fresh reclaim tokens, and readJsonFile retries EPERM/EBUSY/EACCES", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-lock-ntfs-");
+  const dir = path.join(root, "locks");
+  fs.mkdirSync(dir, { recursive: true });
+  const lockPath = path.join(dir, "target.lock");
+
+  // (a) Non-ENOENT readFileSync during inspection must not treat the lock as empty/stale.
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: "old", acquired_at: 1 }));
+  const origRead = fs.readFileSync;
+  let readFailures = 0;
+  let fakeNow = 100_000;
+  try {
+    (fs as any).readFileSync = function (p: any, ...args: any[]) {
+      if (String(p) === lockPath) {
+        readFailures++;
+        throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+      }
+      return origRead.call(fs, p, ...args);
+    };
+    assert.throws(
+      () =>
+        acquireFileLock(lockPath, {
+          now: () => fakeNow,
+          sleep: (ms) => {
+            fakeNow += ms;
+          },
+          random: () => 0.5,
+          timeoutMs: 40,
+          pollMinMs: 5,
+          pollMaxMs: 5,
+          pidAlive: () => false,
+        }),
+      (err: unknown) => err instanceof PiBotError && err.code === "lock_timeout",
+    );
+  } finally {
+    (fs as any).readFileSync = origRead;
+  }
+  assert.ok(readFailures >= 1);
+  assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).token, "old");
+  fs.unlinkSync(lockPath);
+
+  // (b) openSync('wx') EPERM/EBUSY is retried until success.
+  let busyOpenCount = 0;
+  const origOpen = fs.openSync;
+  try {
+    (fs as any).openSync = function (p: any, ...args: any[]) {
+      if (String(p) === lockPath && busyOpenCount < 2) {
+        busyOpenCount++;
+        throw Object.assign(new Error("delete pending"), {
+          code: busyOpenCount === 1 ? "EPERM" : "EBUSY",
+        });
+      }
+      return origOpen.call(fs, p, ...args);
+    };
+    let busyNow = 2_000;
+    const acquired = acquireFileLock(lockPath, {
+      now: () => busyNow,
+      sleep: (ms) => {
+        busyNow += ms;
+      },
+      random: () => 0.5,
+      timeoutMs: 100,
+      pollMinMs: 5,
+      pollMaxMs: 5,
+    });
+    assert.equal(busyOpenCount, 2);
+    assert.equal(releaseFileLock(acquired), true);
+  } finally {
+    (fs as any).openSync = origOpen;
+  }
+
+  // (c) Reclaim rename must not delete a fresh live token that replaced the stale lock.
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: "stale-token", acquired_at: 0 }));
+  const freshToken = "fresh-live-token";
+  const freshPayload = JSON.stringify({ pid: process.pid, token: freshToken, acquired_at: 5_000 });
+  const origRename = fs.renameSync;
+  let raceRenames = 0;
+  try {
+    (fs as any).renameSync = function (oldPath: any, newPath: any) {
+      if (String(oldPath) === lockPath && raceRenames === 0) {
+        raceRenames++;
+        fs.writeFileSync(lockPath, freshPayload);
+      }
+      return origRename.call(fs, oldPath, newPath);
+    };
+    let raceNow = 5_000;
+    assert.throws(
+      () =>
+        acquireFileLock(lockPath, {
+          now: () => raceNow,
+          sleep: (ms) => {
+            raceNow += ms;
+          },
+          random: () => 0.5,
+          timeoutMs: 30,
+          pollMinMs: 5,
+          pollMaxMs: 5,
+          pidAlive: (pid) => pid === process.pid,
+        }),
+      (err: unknown) => err instanceof PiBotError && err.code === "lock_timeout",
+    );
+  } finally {
+    (fs as any).renameSync = origRename;
+  }
+  assert.equal(raceRenames, 1);
+  assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).token, freshToken);
+  assert.deepEqual(
+    fs.readdirSync(dir).filter((name) => name.includes(".reclaim.")),
+    [],
+  );
+  fs.unlinkSync(lockPath);
+
+  // (d) releaseFileLock retries unlinkSync on EPERM/EBUSY with injected sleep.
+  const releasedLock = acquireFileLock(lockPath, { now: () => 3_000, pidAlive: () => true });
+  const origUnlink = fs.unlinkSync;
+  let unlinkAttempts = 0;
+  let releaseSlept = 0;
+  try {
+    (fs as any).unlinkSync = function (p: any) {
+      if (String(p) === lockPath && unlinkAttempts < 2) {
+        unlinkAttempts++;
+        throw Object.assign(new Error("busy unlink"), {
+          code: unlinkAttempts === 1 ? "EPERM" : "EBUSY",
+        });
+      }
+      return origUnlink.call(fs, p);
+    };
+    assert.equal(
+      releaseFileLock(releasedLock, {
+        sleep: (ms) => {
+          releaseSlept += ms;
+        },
+      }),
+      true,
+    );
+  } finally {
+    (fs as any).unlinkSync = origUnlink;
+  }
+  assert.equal(unlinkAttempts, 2);
+  assert.ok(releaseSlept > 0);
+  assert.equal(fs.existsSync(lockPath), false);
+
+  // (e) readJsonFile retries EPERM/EBUSY/EACCES once.
+  const store = new BotStore({ root, sleep: () => {}, readRetryDelayMs: 0 });
+  for (const code of ["EPERM", "EBUSY", "EACCES"]) {
+    const file = path.join(root, `retry-${code}.json`);
+    fs.writeFileSync(file, '{"ok":true}');
+    let attempts = 0;
+    const originalRead = fs.readFileSync;
+    try {
+      (fs as any).readFileSync = function (p: any, ...args: any[]) {
+        if (String(p) === file && attempts === 0) {
+          attempts++;
+          throw Object.assign(new Error("busy read"), { code });
+        }
+        return originalRead.call(fs, p, ...args);
+      };
+      assert.deepEqual(store.readJsonFile<{ ok: boolean }>(file), { ok: true });
+    } finally {
+      (fs as any).readFileSync = originalRead;
+    }
+    assert.equal(attempts, 1);
+  }
+});
+
+test("broadcast uses distinct per-recipient threads, validates reply_to and task_budget, and supports replies", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-broadcast-p2-");
+  let clock = 20_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  const bots: Record<string, BotRecord> = {};
+  for (const name of ["b1", "b2", "b3", "b4", "b5", "b6"]) {
+    bots[name] = makeStoreBot(name, "team1", root);
+  }
+  store.writeTeam("team1", makeTeamFile("team1", root, { bots }));
+
+  const sent = store.sendMessage("team1", { from_member: "coordinator", to: "all", body: "hello all" });
+  assert.equal(sent.messages.length, 6);
+  assert.equal(new Set(sent.messages.map((m) => m.thread_id)).size, 6);
+  for (const msg of sent.messages) {
+    clock += 1;
+    const reply = store.sendMessage("team1", {
+      from_member: msg.to_member,
+      to: "coordinator",
+      reply_to: msg.id,
+      body: "reply",
+    });
+    assert.equal(reply.hop, 2);
+    assert.equal(reply.thread_id, msg.thread_id);
+  }
+
+  assert.throws(
+    () =>
+      store.sendMessage("team1", {
+        from_member: "coordinator",
+        to: "all",
+        body: "bad reply",
+        reply_to: "msg_00000000-0000-0000-0000-000000000000",
+      }),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+
+  const taskId = "tsk_abcdef12";
+  store.writeTask("team1", taskId, makeTaskFile("team1", taskId));
+  for (let i = 0; i < 24; i++) {
+    clock += 1;
+    const seeded = makeRawMessage("team1", "b1", clock, `seed-${i}`);
+    seeded.from_member = "coordinator";
+    seeded.task_id = taskId;
+    seeded.thread_id = `thr_seed_${i}`;
+    seeded.type = "task";
+    store.writeImmutableMessage("team1", seeded);
+  }
+  clock += 1;
+  assert.throws(
+    () =>
+      store.sendMessage("team1", {
+        from_member: "coordinator",
+        to: "all",
+        body: "over task budget",
+        task_id: taskId,
+      }),
+    (err: unknown) =>
+      err instanceof PiBotError &&
+      err.code === "loop_guard_triggered" &&
+      (err.details as { guard?: string }).guard === "task_budget",
+  );
+});
+
+test("reply_to inherits/validates task_id and writeBlockedAlert accepts a custom prefix", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-reply-task-");
+  let clock = 30_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+  const taskA = "tsk_aaaa1111";
+  const taskB = "tsk_bbbb2222";
+  store.writeTask("team1", taskA, makeTaskFile("team1", taskA));
+  store.writeTask("team1", taskB, makeTaskFile("team1", taskB));
+
+  clock += 10;
+  const original = store.sendMessage("team1", {
+    from_member: "coordinator",
+    to: "coder",
+    task_id: taskA,
+    body: "original",
+  });
+  clock += 10;
+  const inherited = store.sendMessage("team1", {
+    from_member: "coder",
+    to: "coordinator",
+    reply_to: original.message_ids[0],
+    body: "reply without task",
+  });
+  assert.equal(inherited.messages[0].task_id, taskA);
+  assert.equal(inherited.thread_id, original.thread_id);
+
+  clock += 10;
+  assert.throws(
+    () =>
+      store.sendMessage("team1", {
+        from_member: "coder",
+        to: "coordinator",
+        reply_to: original.message_ids[0],
+        task_id: taskB,
+        body: "conflicting task",
+      }),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+
+  clock += 10;
+  const noTaskOriginal = store.sendMessage("team1", {
+    from_member: "coordinator",
+    to: "coder",
+    body: "no task original",
+  });
+  clock += 10;
+  const allowedTask = store.sendMessage("team1", {
+    from_member: "coder",
+    to: "coordinator",
+    reply_to: noTaskOriginal.message_ids[0],
+    task_id: taskB,
+    body: "new task on reply",
+  });
+  assert.equal(allowedTask.messages[0].task_id, taskB);
+
+  const custom = store.writeBlockedAlert(
+    "team1",
+    "coder",
+    null,
+    "thr_alert",
+    "retry cap reached",
+    { attempts: 3 },
+    "wake_retry_cap",
+  );
+  assert.equal(custom.body, "[pi-bot] wake_retry_cap: retry cap reached");
+  const def = store.writeBlockedAlert("team1", "coder", null, "thr_alert2", "default reason");
+  assert.equal(def.body, "[pi-bot] loop_guard_triggered: default reason");
+});
+
+test("Guard 3 keeps candidate last on same-ms ties and scopes pair messages to candidate task_id", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-guard3-p2-");
+  let clock = 5_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+
+  // All timestamps equal; seed ids sort after any random UUID so buggy sort puts candidate first.
+  const directions: Array<[string, string]> = [
+    ["coder", "reviewer"],
+    ["coder", "reviewer"],
+    ["reviewer", "coder"],
+    ["coder", "reviewer"],
+    ["reviewer", "coder"],
+    ["coder", "reviewer"],
+    ["reviewer", "coder"],
+    ["coder", "reviewer"],
+  ];
+  directions.forEach(([from, to], index) => {
+    const msg: BotMessage = {
+      schema_version: 1,
+      id: `msg_ffffffff-ffff-ffff-ffff-fffffffffff${index + 1}`,
+      ts_ms: clock,
+      ts: new Date(clock).toISOString(),
+      team: "team1",
+      from_member: from,
+      to_member: to,
+      thread_id: `thr_seed_${index}`,
+      task_id: null,
+      reply_to: null,
+      type: "reply",
+      body: `seed-${index}`,
+      artifacts: [],
+      hop: 1,
+      max_hops: 6,
+      non_cascading: false,
+    };
+    store.writeImmutableMessage("team1", msg);
+  });
+  assert.throws(
+    () =>
+      store.sendMessage("team1", {
+        from_member: "reviewer",
+        to: "coder",
+        body: "candidate at same ms",
+      }),
+    (err: unknown) =>
+      err instanceof PiBotError &&
+      err.code === "loop_guard_triggered" &&
+      (err.details as { guard?: string }).guard === "pair_ping_pong",
+  );
+
+  // Task-scoped Guard 3: 7 alternating messages of another task must not affect candidate task.
+  store.ensureLayout("team2");
+  store.writeTeam("team2", makeTeamFile("team2", root));
+  const otherTask = "tsk_aaaa1111";
+  const candidateTask = "tsk_bbbb2222";
+  store.writeTask("team2", otherTask, makeTaskFile("team2", otherTask));
+  store.writeTask("team2", candidateTask, makeTaskFile("team2", candidateTask));
+  for (let i = 0; i < 7; i++) {
+    clock += 10;
+    const from = i % 2 === 0 ? "coordinator" : "coder";
+    const to = i % 2 === 0 ? "coder" : "coordinator";
+    const msg: BotMessage = {
+      schema_version: 1,
+      id: `msg_${randomUUID()}`,
+      ts_ms: clock,
+      ts: new Date(clock).toISOString(),
+      team: "team2",
+      from_member: from,
+      to_member: to,
+      thread_id: `thr_other_${i}`,
+      task_id: otherTask,
+      reply_to: null,
+      type: "reply",
+      body: `other-${i}`,
+      artifacts: [],
+      hop: 1,
+      max_hops: 6,
+      non_cascading: false,
+    };
+    store.writeImmutableMessage("team2", msg);
+  }
+  clock += 10;
+  const fresh = store.sendMessage("team2", {
+    from_member: "coordinator",
+    to: "coder",
+    task_id: candidateTask,
+    body: "fresh task should not count other task pair messages",
+  });
+  assert.equal(fresh.ok, true);
+});
+
+test("profile and memory readers reject symlink/junction escapes outside PI_BOT_ROOT", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-symlink-root-");
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bot-symlink-outside-"));
+  t.after(() => {
+    try {
+      fs.rmSync(outside, { recursive: true, force: true });
+    } catch {
+      // best effort
+    }
+  });
+  const store = new BotStore({ root });
+  store.ensureLayout("team1");
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+
+  // Replace profiles dir with a link outside the root.
+  fs.rmSync(store.profilesDir(), { recursive: true, force: true });
+  fs.symlinkSync(outside, store.profilesDir(), linkType);
+  fs.writeFileSync(path.join(outside, "evil.json"), JSON.stringify({ name: "evil", role: "x" }));
+  assert.throws(
+    () => store.loadProfile("evil"),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+
+  // Replace team memory directory with a link outside the root.
+  const memoryFile = store.memoryPath("team1", "coder");
+  const memoryDir = path.dirname(memoryFile);
+  fs.mkdirSync(path.dirname(memoryDir), { recursive: true });
+  const outsideMemory = path.join(outside, "memory-dir");
+  fs.mkdirSync(outsideMemory, { recursive: true });
+  fs.writeFileSync(path.join(outsideMemory, "MEMORY.md"), "escaped memory");
+  fs.symlinkSync(outsideMemory, memoryDir, linkType);
+  assert.throws(
+    () => store.readMemory("team1", "coder"),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
 });

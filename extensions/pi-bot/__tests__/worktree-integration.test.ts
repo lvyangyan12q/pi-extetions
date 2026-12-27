@@ -480,3 +480,70 @@ test("close_team retains a dirty worktree and stop remove_worktree can clean it 
   assert.equal(team.bots.dirty.base_head, null);
   assert.equal(team.bots.dirty.repo_root, null);
 });
+
+test("worktree hardening accepts ..cache paths, canonicalizes explicit removal, and fails closed on git probe errors", async (t) => {
+  const repo = createRepo(t);
+  const base = makeTempBase(t, "pi-bot-wt-hardening-");
+  setEnv(t, "PI_BOT_WT_DIR", base);
+
+  // Directory "..cache" must be considered inside the repo (not confused with "..").
+  fs.mkdirSync(path.join(repo, "..cache"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "..cache", "x.txt"), "x\n");
+  git(repo, "add", "-f", "..cache");
+  git(repo, "commit", "-q", "-m", "add ..cache");
+  const cacheWt = await sharedWorktree.createWorktree({
+    cwd: path.join(repo, "..cache"),
+    envVar: "PI_BOT_WT_DIR",
+  });
+  assert.equal(path.basename(cacheWt.child_cwd), "..cache");
+
+  // removeWorktreeExplicit canonicalizes symlink/junction paths via realpathSync.
+  const linkPath = `${cacheWt.worktree_path}-link`;
+  fs.symlinkSync(
+    cacheWt.worktree_path,
+    linkPath,
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  const removedViaLink = await sharedWorktree.removeWorktreeExplicit(linkPath, repo);
+  assert.equal(removedViaLink.removed, true);
+  assert.equal(fs.existsSync(cacheWt.worktree_path), false);
+  try {
+    fs.unlinkSync(linkPath);
+  } catch {
+    try {
+      fs.rmdirSync(linkPath);
+    } catch {
+      // best effort cleanup of test link
+    }
+  }
+
+  // Failed git status must fail closed as dirty and cleanup must retain the tree.
+  const statusWt = await sharedWorktree.createWorktree({ cwd: repo, envVar: "PI_BOT_WT_DIR" });
+  const indexPath = git(
+    statusWt.worktree_path,
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    "index",
+  );
+  const originalIndex = fs.readFileSync(indexPath);
+  fs.writeFileSync(indexPath, "corrupted index");
+  try {
+    const inspected = await sharedWorktree.inspectWorktree(statusWt.worktree_path, statusWt.base_head);
+    assert.equal(inspected.dirty, true);
+    const cleanup = await sharedWorktree.cleanupWorktreeAuto(statusWt.worktree_path, statusWt.base_head);
+    assert.equal(cleanup.removed, false);
+    assert.equal(cleanup.retained, true);
+  } finally {
+    fs.writeFileSync(indexPath, originalIndex);
+  }
+  const removedAfterRestore = await sharedWorktree.removeWorktreeExplicit(statusWt.worktree_path, repo);
+  assert.equal(removedAfterRestore.removed, true);
+
+  // Failed rev-parse --git-path probe must report in_progress=true.
+  const inProgress = await sharedWorktree.hasInProgressOperation(
+    statusWt.worktree_path,
+    async () => ({ code: 1, stdout: "", stderr: "probe failed" }),
+  );
+  assert.equal(inProgress, true);
+});

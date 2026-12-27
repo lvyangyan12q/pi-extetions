@@ -80,14 +80,12 @@ const UNAVAILABLE_PATTERNS: RegExp[] = [
   /window\s+(?:is\s+)?(?:not\s+(?:running|open|available)|closed|unavailable)/i,
   /not\s+running/i,
   /not\s+available/i,
-  /ipc/i,
   /connection\s+(?:refused|closed|lost|reset|failed|dropped)/i,
   /econnrefused|econnreset|epipe|broken\s+pipe|enotfound/i,
   /socket.*(?:closed|unavailable|disconnect)/i,
   /disconnected/i,
   /window\s+closed/i,
   /app\s+not\s+running/i,
-  /herdr-app.*(?:not|unavailable|closed)/i,
   /(?:failed|unable|cannot)\s+to\s+connect/i,
   /named\s+pipe/i,
   /无.*窗口|窗口.*(?:未|关闭|不可用)|连接.*(?:断开|失败)/i,
@@ -125,6 +123,16 @@ function errnoCode(error: unknown): string | undefined {
   if (!error || typeof error !== "object") return undefined;
   const code = (error as { code?: unknown }).code;
   return typeof code === "string" ? code : undefined;
+}
+
+function extractObjectError(obj: Record<string, unknown>): string | null {
+  const err = obj.error;
+  if (typeof err === "string" && err !== "") return err;
+  if (err && typeof err === "object" && !Array.isArray(err)) {
+    const message = (err as { message?: unknown }).message;
+    if (typeof message === "string" && message !== "") return message;
+  }
+  return null;
 }
 
 export class HerdrAppClient {
@@ -209,23 +217,20 @@ export class HerdrAppClient {
           };
         }
         return { available: true, version };
-      })
-      .finally(() => {
-        if (this.availabilityInFlight === request) this.availabilityInFlight = null;
       });
     this.availabilityInFlight = request;
     const availability = await request;
-    this.availabilityCache = availability;
+    if (this.availabilityInFlight === request) {
+      this.availabilityInFlight = null;
+      const transientTimedOut =
+        !availability.available &&
+        availability.reason === "herdr_app_unavailable" &&
+        /timed?\s*out/i.test(availability.detail ?? "");
+      if (!transientTimedOut) {
+        this.availabilityCache = availability;
+      }
+    }
     return availability;
-  }
-
-  async availability(force: boolean = false): Promise<HerdrAppAvailability> {
-    return this.checkAvailability(force);
-  }
-
-  async version(): Promise<string | null> {
-    const availability = await this.checkAvailability();
-    return availability.available ? availability.version : availability.version ?? null;
   }
 
   private unavailableResult(
@@ -301,6 +306,9 @@ export class HerdrAppClient {
     }
     if (result.exitCode !== 0) {
       const detail = this.decodeErrorText(result.stdout, result.stderr, result.error);
+      if (isValidationErrorMessage(detail)) {
+        throw new PiBotError(detail, "invalid_input", { command: "status" });
+      }
       return {
         ok: false,
         available: false,
@@ -317,8 +325,8 @@ export class HerdrAppClient {
       const parsed = JSON.parse(text);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         const obj = parsed as Record<string, unknown>;
-        if (typeof obj.error === "string" && obj.error !== "") {
-          const detail = obj.error;
+        const detail = extractObjectError(obj);
+        if (detail !== null) {
           if (isValidationErrorMessage(detail)) {
             throw new PiBotError(detail, "invalid_input", { command: "status" });
           }
@@ -385,7 +393,7 @@ export class HerdrAppClient {
 
     if (result.exitCode !== 0) {
       const detail = this.decodeErrorText(result.stdout, result.stderr, result.error);
-      if (isValidationErrorMessage(detail) && !isWindowUnavailableMessage(detail)) {
+      if (isValidationErrorMessage(detail)) {
         throw new PiBotError(detail || `herdr-app do ${command} rejected input`, "invalid_input", {
           command,
           exitCode: result.exitCode,
@@ -403,26 +411,23 @@ export class HerdrAppClient {
       throw new PiBotError(detail, "herdr_app_error", { command, exitCode: result.exitCode });
     }
 
-    if (parsed && parsed.error !== undefined && parsed.error !== null && parsed.error !== false) {
-      const detail =
-        typeof parsed.error === "string"
-          ? parsed.error
-          : typeof (parsed.error as { message?: unknown }).message === "string"
-            ? ((parsed.error as { message: string }).message)
-            : JSON.stringify(parsed.error);
-      if (isValidationErrorMessage(detail)) {
-        throw new PiBotError(detail, "invalid_input", { command, error: parsed.error });
+    if (parsed) {
+      const errorDetail = extractObjectError(parsed);
+      if (errorDetail !== null) {
+        if (isValidationErrorMessage(errorDetail)) {
+          throw new PiBotError(errorDetail, "invalid_input", { command, error: parsed.error });
+        }
+        if (isWindowUnavailableMessage(errorDetail)) {
+          return {
+            ok: false,
+            available: false,
+            reason: "herdr_app_unavailable",
+            detail: errorDetail,
+            command,
+          };
+        }
+        throw new PiBotError(errorDetail, "herdr_app_error", { command, error: parsed.error });
       }
-      if (isWindowUnavailableMessage(detail)) {
-        return {
-          ok: false,
-          available: false,
-          reason: "herdr_app_unavailable",
-          detail,
-          command,
-        };
-      }
-      throw new PiBotError(detail, "herdr_app_error", { command, error: parsed.error });
     }
 
     if (stdoutText === "") {
@@ -455,6 +460,9 @@ export class HerdrAppClient {
     const id = typeof input === "string" ? input : input?.id;
     if (typeof id !== "string" || id === "") {
       throw new PiBotError("space.close requires id", "invalid_input");
+    }
+    if (typeof input !== "string" && input?.confirmed === false) {
+      throw new PiBotError("space.close requires confirmed: true", "invalid_input");
     }
     return this.do("space.close", { id, confirmed: true });
   }
@@ -532,6 +540,9 @@ export class HerdrAppClient {
       const detail = result.timedOut
         ? "herdr-app ls timed out"
         : this.decodeErrorText(result.stdout, result.stderr, result.error);
+      if (!result.timedOut && isValidationErrorMessage(detail)) {
+        throw new PiBotError(detail, "invalid_input", { command: "ls" });
+      }
       return {
         ok: false,
         available: false,
@@ -546,15 +557,16 @@ export class HerdrAppClient {
       const parsed = JSON.parse(text);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         const obj = parsed as Record<string, unknown>;
-        if (typeof obj.error === "string" && obj.error !== "") {
-          if (isValidationErrorMessage(obj.error)) {
-            throw new PiBotError(obj.error, "invalid_input", { command: "ls" });
+        const detail = extractObjectError(obj);
+        if (detail !== null) {
+          if (isValidationErrorMessage(detail)) {
+            throw new PiBotError(detail, "invalid_input", { command: "ls" });
           }
           return {
             ok: false,
             available: false,
             reason: "herdr_app_unavailable",
-            detail: obj.error,
+            detail,
             spaces: [],
           };
         }

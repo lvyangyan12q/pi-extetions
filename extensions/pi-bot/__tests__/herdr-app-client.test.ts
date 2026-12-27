@@ -7,7 +7,7 @@ import {
   isValidationErrorMessage,
   isWindowUnavailableMessage,
 } from "../herdr-app-client.ts";
-import { createMockCliRunner } from "./test-utils.ts";
+import { createMockCliRunner, waitFor } from "./test-utils.ts";
 
 function versionOk(version = HERDR_APP_MIN_VERSION) {
   return { exitCode: 0, stdout: `herdr-app ${version}\n`, stderr: "" };
@@ -19,7 +19,7 @@ test("rejects versions below 0.1.21 and missing executable as structured degrada
     return { exitCode: 0, stdout: "{}", stderr: "" };
   });
   const low = new HerdrAppClient({ runner: lowRunner });
-  const availability = await low.availability();
+  const availability = await low.checkAvailability();
   assert.equal(availability.available, false);
   assert.equal(availability.available === false && availability.reason, "herdr_app_version_unsupported");
   const spaceResult = await low.spaceNew({ name: "bot:team1", folder: "C:\\repo" });
@@ -46,7 +46,7 @@ test("rejects versions below 0.1.21 and missing executable as structured degrada
       return { exitCode: 0, stdout: JSON.stringify({ running: true }), stderr: "" };
     }),
   });
-  assert.equal((await exactMin.availability()).available, true);
+  assert.equal((await exactMin.checkAvailability()).available, true);
 });
 
 test("status degrades cleanly when the window is not running", async () => {
@@ -238,4 +238,105 @@ test("runtime do connection loss degrades but unknown-command/validation errors 
   assert.equal(isValidationErrorMessage("unknown command: x"), true);
   assert.equal(isValidationErrorMessage("invalid payload"), true);
   assert.equal(isValidationErrorMessage("internal failure"), false);
+});
+
+test("does not misclassify not-found/validation errors as unavailable and handles object-shaped errors consistently", async () => {
+  assert.equal(isWindowUnavailableMessage("herdr-app: space sp_999 not found"), false);
+  assert.equal(isWindowUnavailableMessage("herdr-app: invalid argument: must not be empty"), false);
+  assert.equal(isValidationErrorMessage("herdr-app: invalid argument: must not be empty"), true);
+
+  const runner = createMockCliRunner(async (call) => {
+    if (call.args[0] === "--version") return versionOk();
+    if (call.args[0] === "status") {
+      return { exitCode: 0, stdout: JSON.stringify({ error: { message: "window closed" } }), stderr: "" };
+    }
+    if (call.args[0] === "ls") {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ error: { message: "invalid argument: must not be empty" } }),
+        stderr: "",
+      };
+    }
+    if (call.args[0] === "do" && call.args[1] === "space.new") {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ error: { message: "invalid argument: missing folder" } }),
+        stderr: "",
+      };
+    }
+    if (call.args[0] === "do" && call.args[1] === "space.select") {
+      return { exitCode: 0, stdout: JSON.stringify({ error: { message: "window closed" } }), stderr: "" };
+    }
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  });
+  const client = new HerdrAppClient({ runner });
+
+  const status = await client.status();
+  assert.equal(status.available, false);
+  assert.equal(status.reason, "herdr_app_unavailable");
+  assert.match(String(status.detail), /window closed/);
+
+  await assert.rejects(
+    () => client.ls(),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+  await assert.rejects(
+    () => client.spaceNew({ name: "x", folder: "y" }),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+  const selected = await client.spaceSelect("sp_1");
+  assert.equal(selected.available, false);
+  assert.equal(selected.reason, "herdr_app_unavailable");
+  assert.match(String(selected.detail), /window closed/);
+
+  const callsBefore = runner.calls.length;
+  await assert.rejects(
+    () => client.spaceClose({ id: "sp_1", confirmed: false }),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+  assert.equal(runner.calls.slice(callsBefore).some((call) => call.args[0] === "do"), false);
+});
+
+test("does not cache transient timed-out availability and guards in-flight cache writes", async () => {
+  let versionCalls = 0;
+  const runner = createMockCliRunner(async (call) => {
+    if (call.args[0] === "--version") {
+      versionCalls++;
+      if (versionCalls === 1) return { timedOut: true, exitCode: null, stdout: "", stderr: "" };
+      return versionOk();
+    }
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  });
+  const client = new HerdrAppClient({ runner });
+  const first = await client.checkAvailability();
+  assert.equal(first.available, false);
+  assert.match(String(first.detail), /timed out/i);
+  const second = await client.checkAvailability();
+  assert.equal(second.available, true);
+  assert.equal(versionCalls, 2);
+
+  let inFlightCalls = 0;
+  let resolveFirst: ((result: any) => void) | null = null;
+  const runner2 = createMockCliRunner(async (call) => {
+    if (call.args[0] === "--version") {
+      inFlightCalls++;
+      if (inFlightCalls === 1) {
+        return await new Promise<any>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return versionOk();
+    }
+    return { exitCode: 0, stdout: "{}", stderr: "" };
+  });
+  const client2 = new HerdrAppClient({ runner: runner2 });
+  const pending = client2.checkAvailability();
+  await waitFor(() => resolveFirst !== null, 500, "first herdr-app version request");
+  client2.invalidateAvailabilityCache();
+  resolveFirst!(versionOk());
+  const resolvedFirst = await pending;
+  assert.equal(resolvedFirst.available, true);
+  const resolvedSecond = await client2.checkAvailability();
+  assert.equal(resolvedSecond.available, true);
+  assert.equal(inFlightCalls, 2);
 });

@@ -547,6 +547,7 @@ export function acquireFileLock(lockPath: string, options: LockOptions = {}): Ac
   for (;;) {
     const token = randomUUID();
     const acquiredAt = now();
+    let retryableBusy = false;
     try {
       const fd = fs.openSync(lockPath, "wx");
       try {
@@ -558,7 +559,18 @@ export function acquireFileLock(lockPath: string, options: LockOptions = {}): Ac
       }
       return { lockPath, token, pid, acquiredAt };
     } catch (err) {
-      if (!isErrno(err) || err.code !== "EEXIST") {
+      if (!isErrno(err)) {
+        throw new PiBotError(
+          `Failed to acquire lock ${lockPath}: ${err instanceof Error ? err.message : String(err)}`,
+          "storage_error",
+          { lockPath },
+        );
+      }
+      if (err.code === "EEXIST") {
+        // Normal contention; inspect the lock below.
+      } else if (isRetryableRenameError(err)) {
+        retryableBusy = true;
+      } else {
         throw new PiBotError(
           `Failed to acquire lock ${lockPath}: ${err instanceof Error ? err.message : String(err)}`,
           "storage_error",
@@ -570,8 +582,13 @@ export function acquireFileLock(lockPath: string, options: LockOptions = {}): Ac
     if (now() >= deadline) {
       throw new PiBotError(`Timed out acquiring lock: ${lockPath}`, "lock_timeout", { lockPath });
     }
+    if (retryableBusy) {
+      sleep(randomBetween(pollMinMs, pollMaxMs, random));
+      continue;
+    }
 
     let stale = false;
+    let staleToken: string | null = null;
     let stat: fs.Stats | null = null;
     try {
       stat = fs.statSync(lockPath);
@@ -581,47 +598,94 @@ export function acquireFileLock(lockPath: string, options: LockOptions = {}): Ac
 
     if (stat) {
       let raw = "";
+      let readFailed = false;
       try {
         raw = fs.readFileSync(lockPath, "utf8");
       } catch (err) {
         if (isErrno(err) && err.code === "ENOENT") continue;
+        readFailed = true;
       }
 
-      let parsed: { pid?: unknown; token?: unknown; acquired_at?: unknown } | null = null;
-      if (raw.trim() !== "") {
-        try {
-          const value = JSON.parse(raw);
-          if (value && typeof value === "object" && !Array.isArray(value)) {
-            parsed = value as { pid?: unknown; token?: unknown; acquired_at?: unknown };
+      if (!readFailed) {
+        let parsed: { pid?: unknown; token?: unknown; acquired_at?: unknown } | null = null;
+        if (raw.trim() !== "") {
+          try {
+            const value = JSON.parse(raw);
+            if (value && typeof value === "object" && !Array.isArray(value)) {
+              parsed = value as { pid?: unknown; token?: unknown; acquired_at?: unknown };
+            }
+          } catch {
+            parsed = null;
           }
-        } catch {
-          parsed = null;
         }
-      }
 
-      if (!parsed || typeof parsed.pid !== "number" || typeof parsed.acquired_at !== "number") {
-        stale = now() - stat.mtimeMs > emptyGraceMs;
-      } else {
-        const age = now() - parsed.acquired_at;
-        stale = age > ttlMs || !pidAlive(parsed.pid);
+        if (!parsed || typeof parsed.pid !== "number" || typeof parsed.acquired_at !== "number") {
+          stale = now() - stat.mtimeMs > emptyGraceMs;
+        } else {
+          const age = now() - parsed.acquired_at;
+          stale = age > ttlMs || !pidAlive(parsed.pid);
+          if (stale && typeof parsed.token === "string") staleToken = parsed.token;
+        }
       }
     }
 
     if (stale) {
-      // Only the process that wins the atomic rename may remove the reclaim temp file.
+      // Only the process that wins the atomic rename may clean up the claim,
+      // and only after verifying the claimed token is still the stale token we observed.
       const claim = lockPayloadPath(lockPath);
       try {
         fs.renameSync(lockPath, claim);
-        try {
-          fs.unlinkSync(claim);
-        } catch {
-          // best effort claim cleanup
-        }
-        continue;
       } catch (err) {
         if (isErrno(err) && err.code === "ENOENT") continue;
-        // Another process reclaimed first; wait and retry normally.
+        sleep(randomBetween(pollMinMs, pollMaxMs, random));
+        continue;
       }
+      let claimRaw = "";
+      let claimReadFailed = false;
+      try {
+        claimRaw = fs.readFileSync(claim, "utf8");
+      } catch {
+        claimReadFailed = true;
+      }
+      let claimParsed: { pid?: unknown; token?: unknown; acquired_at?: unknown } | null = null;
+      if (!claimReadFailed && claimRaw.trim() !== "") {
+        try {
+          const value = JSON.parse(claimRaw);
+          if (value && typeof value === "object" && !Array.isArray(value)) {
+            claimParsed = value as { pid?: unknown; token?: unknown; acquired_at?: unknown };
+          }
+        } catch {
+          claimParsed = null;
+        }
+      }
+      const claimedToken = claimParsed && typeof claimParsed.token === "string" ? claimParsed.token : null;
+      const claimedPid = claimParsed && typeof claimParsed.pid === "number" ? claimParsed.pid : null;
+      const claimedAcquiredAt =
+        claimParsed && typeof claimParsed.acquired_at === "number" ? claimParsed.acquired_at : null;
+      const claimedFreshLive =
+        claimedPid !== null &&
+        claimedAcquiredAt !== null &&
+        now() - claimedAcquiredAt <= ttlMs &&
+        pidAlive(claimedPid);
+      const differentToken =
+        claimedToken !== null && (staleToken === null || claimedToken !== staleToken);
+      if (claimReadFailed || (differentToken && claimedFreshLive)) {
+        // A fresh live contender acquired the lock between inspection and rename.
+        // Never delete its token: restore it when the lock path is free, else leave it safe.
+        try {
+          if (!fs.existsSync(lockPath)) fs.renameSync(claim, lockPath);
+        } catch {
+          // leave the claim file in place rather than deleting a live token
+        }
+        sleep(randomBetween(pollMinMs, pollMaxMs, random));
+        continue;
+      }
+      try {
+        fs.unlinkSync(claim);
+      } catch {
+        // best effort claim cleanup
+      }
+      continue;
     }
 
     sleep(randomBetween(pollMinMs, pollMaxMs, random));
@@ -629,6 +693,7 @@ export function acquireFileLock(lockPath: string, options: LockOptions = {}): Ac
 }
 
 export function releaseFileLock(lock: AcquiredLock, options: Pick<LockOptions, "sleep"> = {}): boolean {
+  const sleep = options.sleep ?? defaultSleep;
   try {
     const raw = fs.readFileSync(lock.lockPath, "utf8");
     const parsed = JSON.parse(raw) as { token?: unknown };
@@ -638,13 +703,20 @@ export function releaseFileLock(lock: AcquiredLock, options: Pick<LockOptions, "
   } catch {
     return false;
   }
-  try {
-    fs.unlinkSync(lock.lockPath);
-    return true;
-  } catch (err) {
-    if (isErrno(err) && err.code === "ENOENT") return false;
-    return false;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      fs.unlinkSync(lock.lockPath);
+      return true;
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") return false;
+      if (isRetryableRenameError(err) && attempt < 7) {
+        sleep(10 * (attempt + 1));
+        continue;
+      }
+      return false;
+    }
   }
+  return false;
 }
 
 export function withFileLock<T>(
@@ -656,16 +728,12 @@ export function withFileLock<T>(
   try {
     return fn();
   } finally {
-    releaseFileLock(lock);
+    releaseFileLock(lock, { sleep: options.sleep });
   }
 }
 
 function isIgnoredDirEntry(name: string): boolean {
   return name.includes(".tmp.") || name.endsWith(".lock") || name.includes(".reclaim.");
-}
-
-function isIgnoredReadEntry(name: string): boolean {
-  return isIgnoredDirEntry(name);
 }
 
 export class BotStore {
@@ -824,9 +892,33 @@ export class BotStore {
   loadProfile(profile: string): ProfileConfig {
     const valid = validateProfileName(profile);
     const file = this.profilePath(valid);
+    let realFile: string;
+    try {
+      realFile = fs.realpathSync(file);
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") {
+        throw new PiBotError(`Profile not found: ${valid}`, "not_found", { profile: valid });
+      }
+      throw new PiBotError(
+        `Failed to resolve profile ${valid}: ${err instanceof Error ? err.message : String(err)}`,
+        "storage_error",
+        { profile: valid },
+      );
+    }
+    let realRoot: string;
+    try {
+      realRoot = fs.realpathSync(this.root);
+    } catch {
+      realRoot = path.resolve(this.root);
+    }
+    if (!isInside(realRoot, realFile)) {
+      throw new PiBotError(`Profile path escapes root via symlink: ${valid}`, "invalid_input", {
+        profile: valid,
+      });
+    }
     let text: string;
     try {
-      text = fs.readFileSync(file, "utf8");
+      text = fs.readFileSync(realFile, "utf8");
     } catch (err) {
       if (isErrno(err) && err.code === "ENOENT") {
         throw new PiBotError(`Profile not found: ${valid}`, "not_found", { profile: valid });
@@ -868,9 +960,33 @@ export class BotStore {
     profile?: string | null,
   ): { path: string; exists: boolean; text: string; truncated: boolean; bytes: number } {
     const file = this.memoryPath(team, name, profile);
+    let realFile: string;
+    try {
+      realFile = fs.realpathSync(file);
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") {
+        return { path: file, exists: false, text: "", truncated: false, bytes: 0 };
+      }
+      throw new PiBotError(
+        `Failed to resolve memory ${file}: ${err instanceof Error ? err.message : String(err)}`,
+        "storage_error",
+        { file },
+      );
+    }
+    let realRoot: string;
+    try {
+      realRoot = fs.realpathSync(this.root);
+    } catch {
+      realRoot = path.resolve(this.root);
+    }
+    if (!isInside(realRoot, realFile)) {
+      throw new PiBotError(`Memory path escapes root via symlink: ${name}`, "invalid_input", {
+        file,
+      });
+    }
     let raw: string;
     try {
-      raw = fs.readFileSync(file, "utf8");
+      raw = fs.readFileSync(realFile, "utf8");
     } catch (err) {
       if (isErrno(err) && err.code === "ENOENT") {
         return { path: file, exists: false, text: "", truncated: false, bytes: 0 };
@@ -900,7 +1016,12 @@ export class BotStore {
         const text = fs.readFileSync(file, "utf8");
         return JSON.parse(text) as T;
       } catch (err) {
-        if (attempt === 0 && (isErrno(err) && err.code === "ENOENT" || err instanceof SyntaxError)) {
+        if (
+          attempt === 0 &&
+          ((isErrno(err) && err.code === "ENOENT") ||
+            err instanceof SyntaxError ||
+            isRetryableRenameError(err))
+        ) {
           this.sleep(this.readRetryDelayMs);
           continue;
         }
@@ -1004,18 +1125,6 @@ export class BotStore {
     });
   }
 
-  updateSession(terminalId: string, updater: (current: SessionFile | null) => SessionFile): SessionFile {
-    const file = this.sessionPath(terminalId);
-    return this.withLockPath(`${file}.lock`, () => {
-      const current = this.readJsonFile<SessionFile>(file);
-      const next = updater(current);
-      validateSafeFileId(next.coordinator_terminal_id, "coordinator terminal id");
-      validateTeamName(next.active_team);
-      this.writeJsonAtomic(file, { ...next, schema_version: 1 });
-      return next;
-    });
-  }
-
   // ---- teams ----
 
   readTeam(team: string): TeamFile | null {
@@ -1099,7 +1208,7 @@ export class BotStore {
     }
     const tasks: TaskFile[] = [];
     for (const entry of entries.sort()) {
-      if (isIgnoredReadEntry(entry)) continue;
+      if (isIgnoredDirEntry(entry)) continue;
       if (!entry.endsWith(".json")) continue;
       const id = entry.slice(0, -".json".length);
       if (!TASK_ID_RE.test(id)) continue;
@@ -1159,7 +1268,7 @@ export class BotStore {
       throw err;
     }
     return entries
-      .filter((name) => !isIgnoredReadEntry(name) && name.endsWith(".json"))
+      .filter((name) => !isIgnoredDirEntry(name) && name.endsWith(".json"))
       .filter((name) => /^\d+_msg_[0-9a-f-]{36}\.json$/.test(name))
       .sort()
       .map((name) => ({ name, file: path.join(dir, name) }));
@@ -1185,7 +1294,7 @@ export class BotStore {
     }
     const collected: Array<{ name: string; msg: BotMessage }> = [];
     for (const member of dirs.sort()) {
-      if (isIgnoredReadEntry(member)) continue;
+      if (isIgnoredDirEntry(member)) continue;
       let stat: fs.Stats;
       try {
         stat = fs.statSync(path.join(root, member));
@@ -1217,7 +1326,7 @@ export class BotStore {
       throw err;
     }
     for (const member of dirs.sort()) {
-      if (isIgnoredReadEntry(member)) continue;
+      if (isIgnoredDirEntry(member)) continue;
       const dir = path.join(mailboxRoot, member);
       let entries: string[];
       try {
@@ -1226,7 +1335,7 @@ export class BotStore {
         continue;
       }
       for (const name of entries.sort()) {
-        if (isIgnoredReadEntry(name) || !name.endsWith(".json")) continue;
+        if (isIgnoredDirEntry(name) || !name.endsWith(".json")) continue;
         if (!name.endsWith(`_${messageId}.json`)) continue;
         const msg = this.readJsonFile<BotMessage>(path.join(dir, name));
         if (msg && msg.id === messageId) return msg;
@@ -1242,6 +1351,7 @@ export class BotStore {
     threadId: string,
     reason: string,
     detail: Record<string, unknown> = {},
+    prefix: string = "loop_guard_triggered",
   ): BotMessage {
     const tsMs = this.now();
     const alert: BotMessage = {
@@ -1256,7 +1366,7 @@ export class BotStore {
       task_id: taskId,
       reply_to: null,
       type: "blocked",
-      body: `[pi-bot] loop_guard_triggered: ${reason}`,
+      body: `[pi-bot] ${prefix}: ${reason}`,
       artifacts: [],
       hop: 1,
       max_hops: DEFAULT_MAX_HOPS,
@@ -1357,10 +1467,17 @@ export class BotStore {
     };
 
     const timeline = countable
-      .filter((msg) => msg.ts_ms > threshold && inPair(msg))
+      .filter(
+        (msg) =>
+          msg.ts_ms > threshold &&
+          inPair(msg) &&
+          (candidate.task_id === null || msg.task_id === candidate.task_id),
+      )
       .concat(candidate)
       .sort((a, b) => {
         if (a.ts_ms !== b.ts_ms) return a.ts_ms - b.ts_ms;
+        if (a.id === candidate.id) return 1;
+        if (b.id === candidate.id) return -1;
         return a.id.localeCompare(b.id);
       });
 
@@ -1415,24 +1532,70 @@ export class BotStore {
     }
 
     const type: MessageType = input.type ?? "reply";
-    const taskId = input.task_id ?? null;
+    let taskId = input.task_id ?? null;
     const replyTo = input.reply_to ?? null;
     const artifacts = input.artifacts ?? [];
     const teamFile = this.readTeam(team);
+    const allMessages = this.listAllMessages(team);
+    const isBroadcast = rawTo === "all";
+    if (isBroadcast && fromMember !== "coordinator") {
+      throw new PiBotError("Only coordinator may broadcast to all", "permission_denied");
+    }
 
-    if (rawTo === "all") {
-      if (fromMember !== "coordinator") {
-        throw new PiBotError("Only coordinator may broadcast to all", "permission_denied");
+    let original: BotMessage | null = null;
+    if (replyTo !== null) {
+      original = this.findMessageById(team, replyTo);
+      if (!original) {
+        throw new PiBotError(`reply_to message not found: ${replyTo}`, "invalid_input");
       }
+      if (taskId === null) {
+        taskId = original.task_id ?? null;
+      } else if (original.task_id !== null && taskId !== original.task_id) {
+        throw new PiBotError(
+          `task_id ${taskId} does not match reply_to task ${original.task_id}`,
+          "invalid_input",
+        );
+      }
+    }
+
+    if (isBroadcast) {
       const targets = Object.values(teamFile?.bots ?? {})
         .filter((bot) => bot.status === "live" && bot.name !== fromMember)
         .map((bot) => bot.name);
+      const taskFile = taskId !== null ? this.readTask(team, taskId) : null;
+      const taskResetMs = this.timeMs(taskFile?.guard_reset_at);
+      if (taskId !== null) {
+        const taskMessages = allMessages.filter(
+          (msg) =>
+            !isSystemBlockedAlert(msg) &&
+            msg.task_id === taskId &&
+            msg.ts_ms > taskResetMs,
+        );
+        if (taskMessages.length >= MAX_TASK_MESSAGES) {
+          const reason = `task ${taskId} exceeds ${MAX_TASK_MESSAGES} messages`;
+          const alertThread = original?.thread_id ?? input.thread_id ?? `thr_${randomUUID()}`;
+          this.writeBlockedAlert(team, fromMember, taskId, alertThread, reason, {
+            guard: "task_budget",
+            count: taskMessages.length + 1,
+            limit: MAX_TASK_MESSAGES,
+          });
+          throw new PiBotError(reason, "loop_guard_triggered", { guard: "task_budget" });
+        }
+      }
       const tsMs = this.now();
-      const threadId = input.thread_id ?? `thr_${randomUUID()}`;
-      const hop = input.hop ?? 1;
-      const maxHops = input.max_hops ?? DEFAULT_MAX_HOPS;
+      const hop =
+        input.hop ??
+        (original
+          ? original.ts_ms > taskResetMs
+            ? original.hop + 1
+            : 1
+          : 1);
+      const maxHops = input.max_hops ?? original?.max_hops ?? DEFAULT_MAX_HOPS;
       const messages: BotMessage[] = [];
       for (const target of targets) {
+        const recipientThreadId = input.thread_id
+          ? `${input.thread_id}:${target}`
+          : `thr_${randomUUID()}`;
         const message: BotMessage = {
           schema_version: 1,
           id: `msg_${randomUUID()}`,
@@ -1441,7 +1604,7 @@ export class BotStore {
           team,
           from_member: fromMember,
           to_member: target,
-          thread_id: threadId,
+          thread_id: recipientThreadId,
           task_id: taskId,
           reply_to: replyTo,
           type,
@@ -1454,6 +1617,7 @@ export class BotStore {
         this.writeImmutableMessage(team, message);
         messages.push(message);
       }
+      const topThreadId = messages[0]?.thread_id ?? input.thread_id ?? `thr_${randomUUID()}`;
       if (messages.length > 0) {
         try {
           this.appendEvent(team, {
@@ -1461,7 +1625,13 @@ export class BotStore {
             actor: fromMember,
             target: "all",
             task_id: taskId,
-            summary: { broadcast: true, targets, message_ids: messages.map((m) => m.id), thread_id: threadId },
+            summary: {
+              broadcast: true,
+              targets,
+              message_ids: messages.map((m) => m.id),
+              thread_id: topThreadId,
+              thread_ids: messages.map((m) => m.thread_id),
+            },
           });
         } catch {
           // Diagnostic event failure must never fail already-persisted messages.
@@ -1472,27 +1642,21 @@ export class BotStore {
         team,
         message_ids: messages.map((m) => m.id),
         messages,
-        thread_id: threadId,
+        thread_id: topThreadId,
         hop,
         targets,
       };
     }
 
     const toMember = validateMemberName(rawTo);
-    const allMessages = this.listAllMessages(team);
     const taskFile = taskId !== null ? this.readTask(team, taskId) : null;
     const taskResetMs = this.timeMs(taskFile?.guard_reset_at);
 
     let threadId = input.thread_id;
     let hop = input.hop;
     let maxHops = input.max_hops;
-    let original: BotMessage | null = null;
 
-    if (replyTo !== null) {
-      original = this.findMessageById(team, replyTo);
-      if (!original) {
-        throw new PiBotError(`reply_to message not found: ${replyTo}`, "invalid_input");
-      }
+    if (replyTo !== null && original) {
       threadId = threadId ?? original.thread_id;
       hop = hop ?? (original.ts_ms > taskResetMs ? original.hop + 1 : 1);
       maxHops = maxHops ?? original.max_hops;
@@ -1561,10 +1725,6 @@ export class BotStore {
     };
   }
 
-  deliverMessage(team: string, input: SendMessageInput): SendMessageResult {
-    return this.sendMessage(team, input);
-  }
-
   // ---- read state + inbox ----
 
   getReadState(team: string, member: string): ReadStateFile {
@@ -1617,22 +1777,6 @@ export class BotStore {
     });
     this.pruneMailbox(team, member);
     return { marked, state };
-  }
-
-  setReadState(team: string, member: string, ids: string[]): ReadStateFile {
-    validateMemberName(member);
-    const validIds = [...new Set(ids.map((id) => validateMessageId(id)))];
-    const file = this.readStatePath(team, member);
-    return this.withLockPath(`${file}.lock`, () => {
-      const next: ReadStateFile = {
-        schema_version: 1,
-        member,
-        read_ids: validIds,
-        updated_at: new Date(this.now()).toISOString(),
-      };
-      this.writeReadStateUnlocked(team, member, next);
-      return next;
-    });
   }
 
   pruneMailbox(
@@ -1831,7 +1975,7 @@ export class BotStore {
       throw err;
     }
     return entries
-      .filter((name) => !isIgnoredReadEntry(name) && name.endsWith(".json"))
+      .filter((name) => !isIgnoredDirEntry(name) && name.endsWith(".json"))
       .sort()
       .map((name) => ({ name, file: path.join(dir, name) }));
   }

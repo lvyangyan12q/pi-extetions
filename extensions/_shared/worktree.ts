@@ -6,7 +6,6 @@ import path from "node:path";
 export const WORKTREE_ENV = "PI_MINI_SUBAGENT_WT_DIR";
 export const PI_BOT_WORKTREE_ENV = "PI_BOT_WT_DIR";
 const MAX_WORKTREE_PATH_LENGTH = 80;
-const SHORT_ID_CHARS = 6;
 
 export interface WorktreeInfo {
   worktree_path: string;
@@ -83,7 +82,10 @@ function comparablePath(p: string): string {
 
 function isInside(parent: string, child: string): boolean {
   const relative = path.relative(comparablePath(parent), comparablePath(child));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return (
+    relative === "" ||
+    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
 }
 
 function isSamePath(left: string, right: string): boolean {
@@ -201,14 +203,17 @@ async function commonRepoRoot(wtPath: string): Promise<string> {
   return path.dirname(path.resolve(result.stdout.trim()));
 }
 
-async function hasInProgressOperation(wtPath: string): Promise<boolean> {
+export async function hasInProgressOperation(
+  wtPath: string,
+  gitRunner: typeof runGit = runGit,
+): Promise<boolean> {
   const markers = [
     "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
     "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer",
   ];
   for (const marker of markers) {
-    const result = await runGit(wtPath, ["rev-parse", "--path-format=absolute", "--git-path", marker], true);
-    if (result.code !== 0) continue;
+    const result = await gitRunner(wtPath, ["rev-parse", "--path-format=absolute", "--git-path", marker], true);
+    if (result.code !== 0) return true;
     const markerPath = result.stdout.trim();
     if (markerPath && fs.existsSync(markerPath)) return true;
   }
@@ -236,7 +241,7 @@ async function inspectWorktreeInternal(wtPath: string, baseHead?: string): Promi
   const list = await worktreeList(repoRoot);
   const registeredEntry = list.find((entry) => isSamePath(entry.path, realPath));
   const inProgress = await hasInProgressOperation(wtPath);
-  const dirty = status.stdout.trim().length > 0;
+  const dirty = status.code !== 0 || status.stdout.trim().length > 0;
   const detached = symbolic.code !== 0;
   const locked = registeredEntry?.locked ?? false;
   const registered = registeredEntry !== undefined;
@@ -362,28 +367,53 @@ export async function cleanupWorktreeAuto(worktreePath: string, baseHead: string
 }
 
 export async function removeWorktreeExplicit(worktreePath: string, repoRoot?: string): Promise<WorktreeCleanupResult> {
+  let realWorktreePath: string;
+  try {
+    realWorktreePath = fs.realpathSync(worktreePath);
+  } catch (error) {
+    const missing = error instanceof Error && (error as NodeJS.ErrnoException).code === "ENOENT";
+    if (!missing || !repoRoot) {
+      return {
+        removed: false,
+        retained: true,
+        cleanup_error:
+          missing
+            ? "Worktree path does not exist"
+            : error instanceof Error
+              ? error.message
+              : String(error),
+      };
+    }
+    realWorktreePath = path.resolve(worktreePath);
+  }
   let root = repoRoot;
   if (!root) {
     try {
-      if (!fs.existsSync(worktreePath)) {
-        return { removed: false, retained: true, cleanup_error: "Worktree path does not exist" };
-      }
-      root = await commonRepoRoot(worktreePath);
+      root = await commonRepoRoot(realWorktreePath);
     } catch (error) {
       return { removed: false, retained: true, cleanup_error: error instanceof Error ? error.message : String(error) };
     }
   }
   let info: WorktreeInspection | undefined;
   try {
-    info = await inspectWorktreeInternal(worktreePath);
+    info = await inspectWorktreeInternal(realWorktreePath);
   } catch {
     // Registration is still verified below; status metadata is optional for explicit removal.
   }
   const list = await worktreeList(root);
-  if (!list.some((entry) => isSamePath(entry.path, worktreePath))) {
+  const registered = list.some((entry) => {
+    let realEntry: string;
+    try {
+      realEntry = fs.realpathSync(entry.path);
+    } catch {
+      realEntry = path.resolve(entry.path);
+    }
+    return isSamePath(realEntry, realWorktreePath);
+  });
+  if (!registered) {
     return { removed: false, retained: true, cleanup_error: `Worktree is not registered: ${worktreePath}`, info };
   }
-  const result = await removeRegisteredWorktree(root, worktreePath, true);
+  const result = await removeRegisteredWorktree(root, realWorktreePath, true);
   if (!result.removed) return { removed: false, retained: true, cleanup_error: result.error, info };
   return { removed: true, retained: false, info };
 }
