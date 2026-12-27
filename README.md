@@ -24,10 +24,13 @@ docs/
 | [shell-guard](extensions/shell-guard/) | Phase 1 + Phase 2 已实现 | [shell-guard-design.md](docs/shell-guard-design.md) | 全盘扫描保护、分层超时、Bash 后台任务、状态查询、取消与 stdin 交互 |
 | [mini-subagent](extensions/mini-subagent/) | 已实现 | [mini-subagent-design.md](docs/mini-subagent-design.md) | 进程内轻量异步子 Agent（4 工具 + `/agents` + `git worktree` 隔离，替代 `pi-subagents`） |
 | [pi-bot](extensions/pi-bot/) | Phase 1 + Phase 2 已实现 | [pi-bot-design.md](docs/pi-bot-design.md) | 基于 `herdr-core` (`hc`) + `herdr-app` 独立 Space 的多 Bot 联动扩展（4 工具 + `/bot`、分片信箱与任务 DAG、6 Bot 护栏、Profile/MEMORY、`git worktree` 隔离与回收、`dashboard.ts` 终端看板） |
-| `pi-changes` | 规划中 | [maintenance-log.md](docs/maintenance-log.md) | 本轮变更追踪、Diff、检查点与选择性恢复 |
-| `pi-permissions` | 规划中 | [maintenance-log.md](docs/maintenance-log.md) | 统一权限模式与执行边界 |
-| `pi-ask-user` | 规划中 | [maintenance-log.md](docs/maintenance-log.md) | 结构化用户提问工具 |
-| `pi-doctor` | 规划中 | [maintenance-log.md](docs/maintenance-log.md) | Pi、插件、工具与运行环境健康检查 |
+| `context-trim` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 早期大工具输出轻量微压缩（基于 Pi `context` 钩子按批替换早期超阈值 `toolResult`，保护前缀缓存、不改磁盘日志） |
+| `file-outline` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 单文件结构大纲定位（只读单工具、零 npm 依赖、单次输出 <= 3 KB） |
+| `pi-changes` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 本轮变更追踪、Diff、检查点与选择性恢复 |
+| `pi-permissions` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 统一权限模式与执行边界 |
+| `pi-ask-user` | 规划中（P2） | [maintenance-log.md](docs/maintenance-log.md) | 结构化用户提问工具 |
+| `pi-doctor` | 规划中（P2） | [maintenance-log.md](docs/maintenance-log.md) | 只读环境与插件健康检查 |
+| `pi-apply-patch` | 规划中（P2） | [maintenance-log.md](docs/maintenance-log.md) | 多文件补丁工具（与变更追踪、权限检查联动） |
 
 ## 安装接入（`~/.pi/agent/settings.json`）
 
