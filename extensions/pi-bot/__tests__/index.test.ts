@@ -1292,3 +1292,96 @@ test("tool_call guard blocks mutating tools only for readonly worker identities"
     assert.equal(result, undefined, toolName);
   }
 });
+
+test("/bot teams lists active and closed teams, marks current team, and rejects extra args", async (t) => {
+  const mod = await loadExtensionModule("../index.ts");
+  const register = mod.default;
+  const root = setupTempBotRoot(t, "pi-bot-index-teams-");
+  const store = new BotStore({ root });
+  const manager = new PiBotManager({ store, cwd: root });
+  const mock = createPiMock(root);
+  register(mock.pi, { manager, enableWatchers: false });
+  const botCmd = mock.commands.get("bot")!;
+
+  // Empty root -> (no teams)
+  await botCmd.handler("teams", mock.ctx);
+  assert.equal(mock.notifications.at(-1)?.text, "(no teams)");
+
+  const now = "2026-12-27T11:00:00.000Z";
+  store.writeTeam("old-team", {
+    schema_version: 1,
+    team: "old-team",
+    status: "closed",
+    team_epoch: 1,
+    core_id: "core-1",
+    coordinator_terminal_id: "t1",
+    space_id: null,
+    control_tab_id: null,
+    control_terminal_id: null,
+    managed: true,
+    cwd: "D:/repo/old",
+    bots: {},
+    pair_guard_reset_at: {},
+    created_at: now,
+    updated_at: now,
+  });
+  store.writeTeam("alpha", {
+    schema_version: 1,
+    team: "alpha",
+    status: "active",
+    team_epoch: 1,
+    core_id: "core-1",
+    coordinator_terminal_id: "t1",
+    space_id: "sp_alpha",
+    control_tab_id: "tb_1",
+    control_terminal_id: "t2",
+    managed: true,
+    cwd: "D:/repo/alpha",
+    bots: {
+      coder: {
+        name: "coder",
+        hc_name: "bot-alpha-coder",
+        terminal_id: "t3",
+        core_id: "core-1",
+        role: "coder",
+        mode: "edit",
+        profile: null,
+        model: null,
+        thinking: null,
+        can_spawn: false,
+        isolation: "none",
+        cwd: "D:/repo/alpha",
+        worktree_path: null,
+        child_cwd: "D:/repo/alpha",
+        base_head: null,
+        repo_root: null,
+        managed: true,
+        status: "live",
+        current_task_id: null,
+        last_active_at: now,
+        created_at: now,
+      },
+    },
+    pair_guard_reset_at: {},
+    created_at: now,
+    updated_at: now,
+  });
+  manager.setIdentity({
+    kind: "coordinator",
+    team: "alpha",
+    member: "coordinator",
+    can_spawn: true,
+    terminal_id: "t1",
+  });
+
+  await botCmd.handler("teams", mock.ctx);
+  const output = mock.notifications.at(-1)?.text ?? "";
+  const lines = output.split("\n");
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^\* alpha \[active\] bots=1\/1 space=sp_alpha cwd=D:\/repo\/alpha$/);
+  assert.match(lines[1], /^  old-team \[closed\] bots=0\/0 space=- cwd=D:\/repo\/old$/);
+
+  await botCmd.handler("teams extra", mock.ctx);
+  assert.equal(mock.notifications.at(-1)?.level, "error");
+  assert.match(mock.notifications.at(-1)?.text ?? "", /Unexpected argument for \/bot teams/);
+});

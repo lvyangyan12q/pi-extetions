@@ -1287,6 +1287,24 @@ export class BotStore {
 
   // ---- teams ----
 
+  listTeams(): TeamFile[] {
+    const dir = this.teamsDir();
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") return [];
+      throw err;
+    }
+    const teams: TeamFile[] = [];
+    for (const entry of entries.sort()) {
+      if (isIgnoredDirEntry(entry) || !TEAM_RE.test(entry)) continue;
+      const teamFile = this.readTeam(entry);
+      if (teamFile) teams.push(teamFile);
+    }
+    return teams;
+  }
+
   readTeam(team: string): TeamFile | null {
     const value = this.readJsonFile<TeamFile>(this.teamJsonPath(team));
     if (!value) return null;

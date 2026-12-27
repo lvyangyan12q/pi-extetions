@@ -1,6 +1,6 @@
 # `pi-bot` 架构设计与实施规范（`herdr-core` + `herdr-app`）
 
-> 状态：Phase 1 + Phase 2 已实现；离线测试全部通过（`npm test` 185/185，`shell-guard` + `mini-subagent` + `pi-bot`）  
+> 状态：Phase 1 + Phase 2 已实现；离线测试全部通过（`npm test` 186/186，`shell-guard` + `mini-subagent` + `pi-bot`）  
 > 目标源码目录：`extensions/pi-bot/`（共享 worktree 模块抽离至 `extensions/_shared/worktree.ts`）  
 > 运行基线：Windows、Node.js v24+、`@earendil-works/pi-coding-agent@1.12.0`、`herdr-core`（`hc` `>= 0.1.23`）、`herdr-app`（`>= 0.1.21`）；主 Pi（Coordinator）运行在 `herdr-core` 托管终端内（存在 `HC_TERMINAL_ID` 与 `HC_TERMINAL_SOCKET`）。  
 > 范围边界：本扩展仅对接 `herdr-core`（`hc`）与 `herdr-app`，不兼容旧版独立 TUI 复用器 `herdr`（0.9.x）。

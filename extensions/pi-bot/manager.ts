@@ -4001,6 +4001,47 @@ export class PiBotManager {
     return lines.join("\n");
   }
 
+  listTeams(): Array<{
+    team: string;
+    status: TeamFile["status"];
+    active_bots: number;
+    total_bots: number;
+    space_id: string | null;
+    cwd: string;
+    is_current: boolean;
+  }> {
+    const current = this.activeTeam;
+    const order: Record<TeamFile["status"], number> = {
+      active: 0,
+      closing: 1,
+      closed: 2,
+    };
+    return this.store
+      .listTeams()
+      .map((teamFile) => {
+        const bots = Object.values(teamFile.bots ?? {});
+        const activeBots = bots.filter(
+          (bot) =>
+            bot.status === "live" ||
+            bot.status === "starting" ||
+            bot.status === "cleanup_pending",
+        ).length;
+        return {
+          team: teamFile.team,
+          status: teamFile.status,
+          active_bots: activeBots,
+          total_bots: bots.length,
+          space_id: teamFile.space_id ?? null,
+          cwd: teamFile.cwd,
+          is_current: current !== "" && teamFile.team === current,
+        };
+      })
+      .sort((a, b) => {
+        const diff = (order[a.status] ?? 9) - (order[b.status] ?? 9);
+        return diff !== 0 ? diff : a.team.localeCompare(b.team);
+      });
+  }
+
   buildStatusBar(team?: string): string | null {
     const resolved = team ?? this.identity?.team ?? this.lastTeam;
     if (!resolved) return null;

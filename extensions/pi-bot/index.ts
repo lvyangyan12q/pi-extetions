@@ -582,7 +582,7 @@ export default function piBotExtension(
 
   pi.registerCommand("bot", {
     description:
-      "Manage pi-bot: /bot [status|init [team]|start <name> [--profile <p>] [--role ...] [--readonly] [--worktree] [--model ...] [--thinking ...]|tasks|send <name> <message>|inbox|focus <name|dashboard>|stop <name|all> [--remove-worktree]|close-team|destroy]",
+      "Manage pi-bot: /bot [status|teams|init [team]|start <name> [--profile <p>] [--role ...] [--readonly] [--worktree] [--model ...] [--thinking ...]|tasks|send <name> <message>|inbox|focus <name|dashboard>|stop <name|all> [--remove-worktree]|close-team|destroy]",
     async handler(args: unknown, ctx: ExtensionContext) {
       const instance = ensureManager(ctx);
       try {
@@ -603,6 +603,20 @@ export default function piBotExtension(
           return;
         }
         const tokens = parseBotCommandArgs(restRaw.trim());
+        if (sub === "teams") {
+          assertNoExtraArgs(tokens, "teams");
+          const teams = instance.listTeams();
+          const lines = teams.length
+            ? teams
+                .map(
+                  (entry) =>
+                    `${entry.is_current ? "*" : " "} ${entry.team} [${entry.status}] bots=${entry.active_bots}/${entry.total_bots} space=${entry.space_id ?? "-"} cwd=${entry.cwd}`,
+                )
+                .join("\n")
+            : "(no teams)";
+          ctx.ui.notify(lines, "info");
+          return;
+        }
         if (sub === "status") {
           assertNoExtraArgs(tokens, "status");
           const result = await instance.manage({ action: "status" });
@@ -768,7 +782,7 @@ export default function piBotExtension(
           return;
         }
         ctx.ui.notify(
-          "Usage: /bot [status|init [team]|start <name> [options]|tasks|send <name> <message>|inbox|focus <name|dashboard>|stop <name|all> [--remove-worktree]|close-team|destroy]",
+          "Usage: /bot [status|teams|init [team]|start <name> [options]|tasks|send <name> <message>|inbox|focus <name|dashboard>|stop <name|all> [--remove-worktree]|close-team|destroy]",
           "warning",
         );
       } catch (err) {
