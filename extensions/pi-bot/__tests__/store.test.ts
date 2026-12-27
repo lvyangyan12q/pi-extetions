@@ -1,0 +1,961 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { test, type TestContext } from "node:test";
+import {
+  BotStore,
+  EMPTY_LOCK_GRACE_MS,
+  INBOX_BODY_BUDGET_BYTES,
+  MAX_EVENTS,
+  MAX_MAILBOX_FILES,
+  MAX_MESSAGE_BODY_BYTES,
+  PiBotError,
+  acquireFileLock,
+  buildHcBotName,
+  createBotStore,
+  isInside,
+  releaseFileLock,
+  resolveBotRoot,
+  sliceUtf8ByBytes,
+  utf8ByteLength,
+  validateBotName,
+  validateMessageId,
+  validateProfileName,
+  validateTaskId,
+  validateTeamName,
+  type BotMessage,
+  type TeamFile,
+  type TaskFile,
+} from "../store.ts";
+import { setupTempBotRoot } from "./test-utils.ts";
+
+function makeTeamFile(team: string, root: string, overrides: Partial<TeamFile> = {}): TeamFile {
+  const now = new Date().toISOString();
+  return {
+    schema_version: 1,
+    team,
+    status: "active",
+    core_id: "core-1",
+    coordinator_terminal_id: "term-coord",
+    space_id: null,
+    control_tab_id: null,
+    control_terminal_id: null,
+    managed: true,
+    cwd: root,
+    bots: {},
+    pair_guard_reset_at: {},
+    created_at: now,
+    updated_at: now,
+    ...overrides,
+  };
+}
+
+function makeTaskFile(team: string, id: string, overrides: Partial<TaskFile> = {}): TaskFile {
+  const now = new Date().toISOString();
+  return {
+    schema_version: 1,
+    id,
+    team,
+    title: "task",
+    description: "desc",
+    assignee: null,
+    depends_on: [],
+    status: "pending",
+    pending_notify: false,
+    guard_reset_at: null,
+    status_or_artifact_updated_at: now,
+    notes: [],
+    artifacts: [],
+    created_at: now,
+    updated_at: now,
+    ...overrides,
+  };
+}
+
+function makeRawMessage(team: string, to: string, tsMs: number, body = "hello"): BotMessage {
+  return {
+    schema_version: 1,
+    id: `msg_${randomUUID()}`,
+    ts_ms: tsMs,
+    ts: new Date(tsMs).toISOString(),
+    team,
+    from_member: "coordinator",
+    to_member: to,
+    thread_id: `thr_${randomUUID()}`,
+    task_id: null,
+    reply_to: null,
+    type: "task",
+    body,
+    artifacts: [],
+    hop: 1,
+    max_hops: 6,
+    non_cascading: false,
+  };
+}
+
+test("layout initialization, PI_BOT_ROOT isolation, schemas, and path validation", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-layout-");
+  assert.equal(resolveBotRoot(), path.resolve(root));
+  assert.equal(resolveBotRoot("relative-root"), path.resolve("relative-root"));
+
+  const store = createBotStore();
+  assert.equal(store.root, path.resolve(root));
+  store.ensureLayout("team_a");
+  for (const dir of [
+    store.sessionsDir(),
+    store.profilesDir(),
+    store.tasksDir("team_a"),
+    store.mailboxesDir("team_a"),
+    store.readDir("team_a"),
+    store.eventsDir("team_a"),
+  ]) {
+    assert.equal(fs.existsSync(dir), true, `expected directory ${dir}`);
+  }
+  assert.equal(fs.existsSync(path.join(store.memoryDir(), "profiles")), true);
+  assert.equal(fs.existsSync(path.join(store.memoryDir(), "teams")), true);
+
+  // Session and team round-trips.
+  const session = {
+    schema_version: 1 as const,
+    coordinator_terminal_id: "term_coord_1",
+    active_team: "team_a",
+    updated_at: new Date().toISOString(),
+  };
+  store.writeSession(session);
+  assert.deepEqual(store.readSession("term_coord_1"), session);
+  store.writeTeam("team_a", makeTeamFile("team_a", root));
+  assert.equal(store.readTeam("team_a")?.team, "team_a");
+
+  const taskId = "tsk_1234abcd";
+  store.writeTask("team_a", taskId, makeTaskFile("team_a", taskId));
+  assert.equal(store.readTask("team_a", taskId)?.id, taskId);
+  assert.equal(store.listTasks("team_a").length, 1);
+
+  // Identifier regexes and traversal defense.
+  assert.equal(validateTeamName("team_a-1"), "team_a-1");
+  assert.equal(validateProfileName("coder_reviewer"), "coder_reviewer");
+  assert.equal(validateBotName("coder-1"), "coder-1");
+  assert.equal(validateTaskId("tsk_deadbeef"), "tsk_deadbeef");
+  assert.equal(validateMessageId("msg_12345678-1234-abcd-ef00-1234567890ab"), "msg_12345678-1234-abcd-ef00-1234567890ab");
+  for (const bad of ["../evil", "Upper", "", "a/b", "-bad", "a".repeat(20)]) {
+    assert.throws(() => validateTeamName(bad), (err: unknown) => err instanceof PiBotError && err.code === "invalid_input");
+  }
+  for (const reserved of ["coordinator", "all", "dashboard", "control"]) {
+    assert.throws(() => validateBotName(reserved), (err: unknown) => err instanceof PiBotError && err.code === "invalid_input");
+  }
+  assert.throws(() => validateTaskId("tsk_XYZ"), PiBotError);
+  assert.throws(() => validateMessageId("msg_short"), PiBotError);
+  assert.throws(() => validateProfileName("../profile"), PiBotError);
+  assert.throws(() => buildHcBotName("team_abc_def", "a".repeat(17)), (err: unknown) => err instanceof PiBotError && err.code === "invalid_input");
+  assert.throws(
+    () => store.mailboxDir("team_a", "../escape"),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+  assert.throws(
+    () => store.sessionPath("../escape"),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+
+  assert.equal(isInside(root, path.join(root, "teams", "team_a")), true);
+  assert.equal(isInside(root, path.join(root, "..", "outside")), false);
+  assert.equal(isInside(root, root), false);
+  assert.equal(isInside("C:/bots", "C:/bots-evil/file"), false);
+});
+
+test("file locks: contention timeout, empty lock grace, zombie/expired reclaim, and token-checked release", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-lock-");
+  const dir = path.join(root, "locks");
+  fs.mkdirSync(dir, { recursive: true });
+
+  // Contention times out cleanly while a live lock exists.
+  const held = path.join(dir, "held.lock");
+  const heldNow = 10_000;
+  fs.writeFileSync(held, JSON.stringify({ pid: process.pid, token: "other", acquired_at: heldNow }));
+  let fakeNow = heldNow;
+  assert.throws(
+    () =>
+      acquireFileLock(held, {
+        now: () => fakeNow,
+        sleep: (ms) => {
+          fakeNow += ms;
+        },
+        random: () => 0.5,
+        timeoutMs: 40,
+        pollMinMs: 15,
+        pollMaxMs: 15,
+        pidAlive: () => true,
+      }),
+    (err: unknown) => err instanceof PiBotError && err.code === "lock_timeout",
+  );
+
+  // Release with a wrong token must leave the lock intact.
+  const acquired = acquireFileLock(path.join(dir, "token.lock"), { now: () => 20_000, pidAlive: () => true });
+  assert.equal(releaseFileLock({ ...acquired, token: "wrong-token" }), false);
+  assert.equal(fs.existsSync(acquired.lockPath), true);
+  assert.equal(releaseFileLock(acquired), true);
+  assert.equal(fs.existsSync(acquired.lockPath), false);
+
+  // Empty/partial lock files are tolerated for the 1000 ms grace window.
+  const empty = path.join(dir, "empty.lock");
+  fs.writeFileSync(empty, "");
+  const mtimeDate = new Date(50_000);
+  fs.utimesSync(empty, mtimeDate, mtimeDate);
+  const mtimeMs = fs.statSync(empty).mtimeMs;
+  let graceNow = mtimeMs + EMPTY_LOCK_GRACE_MS - 100;
+  assert.throws(
+    () =>
+      acquireFileLock(empty, {
+        now: () => graceNow,
+        sleep: (ms) => {
+          graceNow += ms;
+        },
+        random: () => 0.5,
+        timeoutMs: 10,
+        pidAlive: () => true,
+      }),
+    (err: unknown) => err instanceof PiBotError && err.code === "lock_timeout",
+  );
+  assert.equal(fs.existsSync(empty), true);
+
+  // After the grace window the empty lock is reclaimed via atomic rename.
+  const reclaimedEmpty = acquireFileLock(empty, {
+    now: () => mtimeMs + EMPTY_LOCK_GRACE_MS + 500,
+    timeoutMs: 200,
+    pidAlive: () => true,
+  });
+  assert.equal(fs.existsSync(empty), true);
+  assert.equal(releaseFileLock(reclaimedEmpty), true);
+
+  // Dead PID zombie lock reclaim.
+  const zombie = path.join(dir, "zombie.lock");
+  fs.writeFileSync(zombie, JSON.stringify({ pid: 424242, token: "dead", acquired_at: fakeNow }));
+  const reclaimedZombie = acquireFileLock(zombie, {
+    now: () => fakeNow + 10,
+    pidAlive: (pid) => pid !== 424242,
+    timeoutMs: 200,
+  });
+  assert.equal(reclaimedZombie.pid, process.pid);
+  assert.equal(releaseFileLock(reclaimedZombie), true);
+
+  // TTL-expired lock reclaim even when PID is still alive.
+  const expired = path.join(dir, "expired.lock");
+  fs.writeFileSync(expired, JSON.stringify({ pid: process.pid, token: "old", acquired_at: 1_000 }));
+  const reclaimedExpired = acquireFileLock(expired, {
+    now: () => 1_000 + 10_000 + 1,
+    pidAlive: () => true,
+    timeoutMs: 200,
+  });
+  assert.equal(fs.existsSync(expired), true);
+  assert.equal(releaseFileLock(reclaimedExpired), true);
+
+  // No reclaim temp files are left behind.
+  const leftovers = fs.readdirSync(dir).filter((name) => name.includes(".reclaim."));
+  assert.deepEqual(leftovers, []);
+});
+
+test("atomic rename retries on simulated Windows EPERM/EBUSY and bounds retries", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-rename-");
+  let failures = 3;
+  let renameCalls = 0;
+  const store = new BotStore({
+    root,
+    sleep: () => {},
+    random: () => 0,
+    fs: {
+      renameSync(oldPath, newPath) {
+        renameCalls++;
+        if (failures > 0) {
+          failures--;
+          const err = new Error("simulated Windows sharing violation") as NodeJS.ErrnoException;
+          err.code = renameCalls % 2 === 0 ? "EPERM" : "EBUSY";
+          throw err;
+        }
+        fs.renameSync(oldPath, newPath);
+      },
+    },
+  });
+  const session = {
+    schema_version: 1 as const,
+    coordinator_terminal_id: "term_rename",
+    active_team: "team1",
+    updated_at: new Date().toISOString(),
+  };
+  store.writeSession(session);
+  assert.equal(renameCalls, 4);
+  assert.equal(store.readSession("term_rename")?.active_team, "team1");
+  assert.equal(
+    fs.readdirSync(store.sessionsDir()).filter((name) => name.includes(".tmp.")).length,
+    0,
+  );
+
+  // Failure after all retries reports a structured storage error and cleans the temp file.
+  let alwaysFailCalls = 0;
+  const failingStore = new BotStore({
+    root,
+    sleep: () => {},
+    fs: {
+      renameSync() {
+        alwaysFailCalls++;
+        const err = new Error("still locked") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      },
+    },
+    maxRenameRetries: 2,
+  });
+  assert.throws(
+    () => failingStore.writeSession({ ...session, coordinator_terminal_id: "term_fail" }),
+    (err: unknown) => err instanceof PiBotError && err.code === "storage_error",
+  );
+  assert.equal(alwaysFailCalls, 3);
+  assert.equal(
+    fs.readdirSync(store.sessionsDir()).filter((name) => name.includes(".tmp.")).length,
+    0,
+  );
+});
+
+test("immutable messages/events do not tear, ignore temp/lock files, and reject bodies over 16 KB", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-msg-");
+  let clock = 1_000_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+
+  assert.throws(
+    () => store.sendMessage("team1", { from_member: "coordinator", to: "coder", body: "x".repeat(MAX_MESSAGE_BODY_BYTES + 1) }),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+  assert.equal(fs.existsSync(store.mailboxDir("team1", "coder")), false);
+
+  // Two messages in the exact same millisecond still produce independent files.
+  const sent1 = store.sendMessage("team1", { from_member: "coordinator", to: "coder", body: "x".repeat(MAX_MESSAGE_BODY_BYTES) });
+  const sent2 = store.sendMessage("team1", { from_member: "coordinator", to: "coder", body: "second" });
+  assert.notEqual(sent1.message_ids[0], sent2.message_ids[0]);
+  assert.equal(store.listMessages("team1", "coder").length, 2);
+
+  // Defensive reads ignore temp/lock/reclaim artifacts.
+  const mailbox = store.mailboxDir("team1", "coder");
+  fs.writeFileSync(path.join(mailbox, ".tmp.partial"), "{broken");
+  fs.writeFileSync(path.join(mailbox, "junk.json.lock"), "{broken");
+  fs.writeFileSync(path.join(mailbox, "123_msg_00000000-0000-0000-0000-000000000000.json.tmp.1.ab"), "{broken");
+  fs.writeFileSync(path.join(mailbox, "123_msg_00000000-0000-0000-0000-000000000000.json.reclaim.1.ab"), "{broken");
+  assert.equal(store.listMessages("team1", "coder").length, 2);
+
+  const event = store.appendEvent("team1", { kind: "mail", actor: "coordinator", target: "coder", summary: { ok: true } });
+  assert.ok(event.id.startsWith("evt_"));
+  assert.equal(store.listEvents("team1").length, 3);
+  assert.ok(store.listEvents("team1").some((evt) => evt.id === event.id));
+});
+
+test("8 KB UTF-8 inbox truncation on multibyte text and body_offset continuation", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-utf8-");
+  const store = new BotStore({ root });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+
+  const originalBody = "中".repeat(3000); // 9000 UTF-8 bytes, <= 16 KB
+  const totalBytes = utf8ByteLength(originalBody);
+  assert.equal(totalBytes, 9000);
+  const sent = store.sendMessage("team1", { from_member: "coordinator", to: "coder", body: originalBody });
+
+  const first = store.inbox("team1", "coder", { limit: 5, mark_read: true });
+  assert.equal(first.messages.length, 1);
+  const part1 = first.messages[0];
+  assert.equal(part1.id, sent.message_ids[0]);
+  assert.equal(part1.truncated, true);
+  assert.ok(utf8ByteLength(part1.body) <= INBOX_BODY_BUDGET_BYTES);
+  assert.equal(part1.body.includes("\uFFFD"), false);
+  assert.equal(part1.total_bytes, totalBytes);
+  assert.equal(typeof part1.next_offset, "number");
+  assert.equal(part1.next_offset, utf8ByteLength(part1.body));
+  assert.equal(first.marked_read_count, 0);
+  assert.equal(first.remaining_unread, 1);
+  assert.deepEqual(store.getReadState("team1", "coder").read_ids, []);
+
+  const second = store.inbox("team1", "coder", {
+    message_id: part1.id,
+    body_offset: part1.next_offset,
+    mark_read: true,
+  });
+  assert.equal(second.messages.length, 1);
+  assert.equal(second.messages[0].truncated, false);
+  assert.equal(second.marked_read_count, 1);
+  assert.equal(second.remaining_unread, 0);
+  assert.equal(part1.body + second.messages[0].body, originalBody);
+  assert.deepEqual(store.getReadState("team1", "coder").read_ids, [part1.id]);
+
+  // slice helper preserves UTF-8 boundaries even with tiny budgets.
+  const tiny = sliceUtf8ByBytes("中文abc", 0, 3);
+  assert.equal(tiny.text, "中");
+  assert.equal(tiny.next_offset, 3);
+  const midByte = sliceUtf8ByBytes("中文abc", 1, 3);
+  assert.equal(midByte.text, "文");
+});
+
+test("inbox applies task filter + limit and only marks returned messages read", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-inbox-");
+  let clock = 2_000_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+  const taskId = "tsk_abcdef12";
+
+  const ids: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    clock += 10;
+    const task = i < 3 ? taskId : null;
+    const sent = store.sendMessage("team1", {
+      from_member: "coordinator",
+      to: "coder",
+      task_id: task,
+      body: `message-${i}`,
+    });
+    ids.push(sent.message_ids[0]);
+  }
+
+  const result = store.inbox("team1", "coder", {
+    task_id: taskId,
+    limit: 2,
+    mark_read: true,
+  });
+  assert.deepEqual(result.messages.map((m) => m.id), ids.slice(0, 2));
+  assert.equal(result.marked_read_count, 2);
+  assert.equal(result.remaining_unread, 3);
+  assert.deepEqual(store.getReadState("team1", "coder").read_ids, ids.slice(0, 2));
+
+  const rest = store.inbox("team1", "coder", { unread_only: true, limit: 50, mark_read: false });
+  assert.deepEqual(rest.messages.map((m) => m.id), ids.slice(2));
+  assert.equal(rest.marked_read_count, 0);
+  assert.deepEqual(store.getReadState("team1", "coder").read_ids, ids.slice(0, 2));
+});
+
+test("mailbox pruning over 500 files never deletes unread messages and drops read_ids only after unlink", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-prune-");
+  const store = new BotStore({ root });
+  store.ensureLayout("team1");
+  const mailbox = store.mailboxDir("team1", "coder");
+  fs.mkdirSync(mailbox, { recursive: true });
+
+  const ids: string[] = [];
+  const baseTs = 1_600_000_000_000;
+  for (let i = 0; i < MAX_MAILBOX_FILES + 5; i++) {
+    const msg = makeRawMessage("team1", "coder", baseTs + i, `msg-${i}`);
+    ids.push(msg.id);
+    const file = path.join(mailbox, `${msg.ts_ms}_${msg.id}.json`);
+    fs.writeFileSync(file, JSON.stringify(msg));
+  }
+  assert.equal(fs.readdirSync(mailbox).length, 505);
+
+  // Mark 6 messages in the middle as read; oldest 10 stay unread.
+  const readIds = ids.slice(10, 16);
+  const marked = store.markRead("team1", "coder", readIds);
+  assert.deepEqual(marked.marked, readIds);
+
+  const remainingFiles = fs.readdirSync(mailbox).filter((name) => name.endsWith(".json"));
+  assert.equal(remainingFiles.length, MAX_MAILBOX_FILES);
+
+  // Oldest unread messages remain untouched.
+  for (let i = 0; i < 10; i++) {
+    assert.equal(fs.existsSync(path.join(mailbox, `${baseTs + i}_${ids[i]}.json`)), true);
+  }
+  // First 5 read files were deleted, and their ids were removed from read state.
+  for (let i = 10; i < 15; i++) {
+    assert.equal(fs.existsSync(path.join(mailbox, `${baseTs + i}_${ids[i]}.json`)), false);
+  }
+  // The 6th read id stays because its file still exists.
+  assert.equal(fs.existsSync(path.join(mailbox, `${baseTs + 15}_${ids[15]}.json`)), true);
+  assert.deepEqual(store.getReadState("team1", "coder").read_ids, [ids[15]]);
+
+  // A subsequent inbox sees the 499 unread files without resurrecting anything.
+  const inbox = store.inbox("team1", "coder", { limit: 50, mark_read: false });
+  assert.equal(inbox.remaining_unread, 499);
+  assert.equal(inbox.messages.some((m) => m.id === ids[10]), false);
+});
+
+test("loop guards: max_hops chain tracking, reply_to inheritance, and blocked alert", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-loop-hops-");
+  let clock = 3_000_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+
+  assert.throws(
+    () => store.sendMessage("team1", { from_member: "coordinator", to: "coder", reply_to: "msg_00000000-0000-0000-0000-000000000000", body: "x" }),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+
+  let previousId: string | null = null;
+  let previousThread = "";
+  for (let i = 1; i <= 6; i++) {
+    clock += 10;
+    const from = i % 2 === 1 ? "coordinator" : "coder";
+    const to = i % 2 === 1 ? "coder" : "coordinator";
+    const sent = store.sendMessage("team1", {
+      from_member: from,
+      to,
+      reply_to: previousId,
+      body: `hop-${i}`,
+    });
+    const message = sent.messages[0];
+    assert.equal(message.hop, i);
+    if (i === 1) {
+      previousThread = message.thread_id;
+    } else {
+      assert.equal(message.thread_id, previousThread);
+      assert.equal(sent.hop, i);
+    }
+    previousId = message.id;
+  }
+
+  clock += 10;
+  assert.throws(
+    () =>
+      store.sendMessage("team1", {
+        from_member: "coder",
+        to: "coordinator",
+        reply_to: previousId,
+        body: "hop-7",
+      }),
+    (err: unknown) => err instanceof PiBotError && err.code === "loop_guard_triggered" && (err.details as { guard?: string }).guard === "max_hops",
+  );
+
+  const alerts = store.listMessages("team1", "coordinator").filter((m) => m.type === "blocked");
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].body, /loop_guard_triggered/);
+});
+
+test("loop guards: task_id default thread reuse, 24-message task budget, and coordinator reset watermark", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-loop-task-");
+  let clock = 4_000_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+  const taskId = "tsk_0a0b0c0d";
+  store.writeTask("team1", taskId, makeTaskFile("team1", taskId, { status_or_artifact_updated_at: new Date(clock).toISOString() }));
+
+  // Without reply_to, a task message reuses the task's latest thread and increments hop.
+  clock += 10;
+  const first = store.sendMessage("team1", { from_member: "coordinator", to: "coder", task_id: taskId, body: "first" });
+  clock += 10;
+  const second = store.sendMessage("team1", { from_member: "coder", to: "coordinator", task_id: taskId, body: "second" });
+  assert.equal(second.thread_id, first.thread_id);
+  assert.equal(second.hop, 2);
+
+  // Use unique threads one-way to isolate the 24-message task budget.
+  const budgetTask = "tsk_11223344";
+  store.writeTask("team1", budgetTask, makeTaskFile("team1", budgetTask, { status_or_artifact_updated_at: new Date(clock).toISOString() }));
+  for (let i = 0; i < 24; i++) {
+    clock += 10;
+    store.sendMessage("team1", {
+      from_member: "coordinator",
+      to: "coder",
+      task_id: budgetTask,
+      thread_id: `thr_unique_${i}`,
+      hop: 1,
+      body: `budget-${i}`,
+    });
+  }
+  clock += 10;
+  assert.throws(
+    () =>
+      store.sendMessage("team1", {
+        from_member: "coordinator",
+        to: "coder",
+        task_id: budgetTask,
+        thread_id: "thr_unique_24",
+        body: "budget-24",
+      }),
+    (err: unknown) =>
+      err instanceof PiBotError &&
+      err.code === "loop_guard_triggered" &&
+      (err.details as { guard?: string }).guard === "task_budget",
+  );
+
+  // Coordinator-level task guard_reset_at clears the watermark and allows a new message.
+  store.updateTask("team1", budgetTask, (current) => {
+    assert.ok(current);
+    return { ...current!, guard_reset_at: new Date(clock).toISOString(), updated_at: new Date(clock).toISOString() };
+  });
+  clock += 10;
+  const afterReset = store.sendMessage("team1", {
+    from_member: "coordinator",
+    to: "coder",
+    task_id: budgetTask,
+    thread_id: "thr_unique_after_reset",
+    body: "after reset",
+  });
+  assert.equal(afterReset.ok, true);
+});
+
+test("loop guards: pair ping-pong 4 round trips (8 alternations) and coordinator pair reset", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-loop-pair-");
+  let clock = 5_000_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+
+  for (let i = 0; i < 7; i++) {
+    clock += 10;
+    const from = i % 2 === 0 ? "coder" : "reviewer";
+    const to = i % 2 === 0 ? "reviewer" : "coder";
+    store.sendMessage("team1", { from_member: from, to, body: `ping-${i}` });
+  }
+
+  clock += 10;
+  assert.throws(
+    () => store.sendMessage("team1", { from_member: "reviewer", to: "coder", body: "ping-7" }),
+    (err: unknown) =>
+      err instanceof PiBotError &&
+      err.code === "loop_guard_triggered" &&
+      (err.details as { guard?: string }).guard === "pair_ping_pong",
+  );
+  const blockedAlerts = store.listMessages("team1", "coordinator").filter((m) => m.type === "blocked");
+  assert.equal(blockedAlerts.length, 1);
+
+  // Coordinator resets the pair watermark.
+  const pair = ["coder", "reviewer"].sort().join("|");
+  store.updateTeam("team1", (current) => {
+    assert.ok(current);
+    return {
+      ...current!,
+      pair_guard_reset_at: { ...current!.pair_guard_reset_at, [pair]: new Date(clock).toISOString() },
+      updated_at: new Date(clock).toISOString(),
+    };
+  });
+  clock += 10;
+  const allowed = store.sendMessage("team1", { from_member: "reviewer", to: "coder", body: "after reset" });
+  assert.equal(allowed.ok, true);
+});
+
+test("events directory automatically prunes to the newest 2000 files by filename", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-events-");
+  const store = new BotStore({ root });
+  store.ensureLayout("team1");
+  const eventsDir = store.eventsDir("team1");
+  const baseTs = 1_000_000_000_000;
+  for (let i = 0; i < MAX_EVENTS + 1; i++) {
+    const id = `evt_${String(i).padStart(8, "0")}`;
+    const tsMs = baseTs + i;
+    const event = {
+      schema_version: 1,
+      id,
+      ts_ms: tsMs,
+      ts: new Date(tsMs).toISOString(),
+      team: "team1",
+      kind: "team",
+      actor: "test",
+      target: null,
+      task_id: null,
+      summary: { i },
+    };
+    fs.writeFileSync(
+      path.join(eventsDir, `${String(tsMs).padStart(15, "0")}_${String(i).padStart(8, "0")}.json`),
+      JSON.stringify(event),
+    );
+  }
+  const added = store.appendEvent("team1", { kind: "alert", actor: "test", summary: { newest: true } });
+  const files = fs.readdirSync(eventsDir).filter((name) => name.endsWith(".json")).sort();
+  assert.equal(files.length, MAX_EVENTS);
+  // Two oldest direct files were pruned.
+  assert.equal(files.includes(`${String(baseTs).padStart(15, "0")}_00000000.json`), false);
+  assert.equal(files.includes(`${String(baseTs + 1).padStart(15, "0")}_00000001.json`), false);
+  const listed = store.listEvents("team1");
+  assert.equal(listed.length, MAX_EVENTS);
+  assert.ok(listed.some((evt) => evt.id === added.id));
+});
+
+test("pair_guard_reset_at does not reset max_hops or task_budget", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-pair-scope-");
+  let clock = 7_000_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+
+  // Build a 6-hop thread, then reset only pair_guard_reset_at.
+  let previousId: string | null = null;
+  for (let i = 1; i <= 6; i++) {
+    clock += 10;
+    const from = i % 2 === 1 ? "coordinator" : "coder";
+    const to = i % 2 === 1 ? "coder" : "coordinator";
+    const sent = store.sendMessage("team1", {
+      from_member: from,
+      to,
+      reply_to: previousId,
+      body: `hop-${i}`,
+    });
+    previousId = sent.message_ids[0];
+  }
+  const pair = ["coder", "coordinator"].sort().join("|");
+  clock += 10;
+  const resetAt = new Date(clock).toISOString();
+  store.updateTeam("team1", (current) => ({
+    ...current!,
+    pair_guard_reset_at: { ...current!.pair_guard_reset_at, [pair]: resetAt },
+    updated_at: resetAt,
+  }));
+  clock += 10;
+  assert.throws(
+    () => store.sendMessage("team1", { from_member: "coder", to: "coordinator", reply_to: previousId, body: "hop-7" }),
+    (err: unknown) =>
+      err instanceof PiBotError &&
+      err.code === "loop_guard_triggered" &&
+      (err.details as { guard?: string }).guard === "max_hops",
+  );
+
+  // Build 24 task-scoped messages, then reset only pair_guard_reset_at.
+  const taskId = "tsk_aaaa1111";
+  store.writeTask("team1", taskId, makeTaskFile("team1", taskId, { status_or_artifact_updated_at: new Date(clock).toISOString() }));
+  for (let i = 0; i < 24; i++) {
+    clock += 10;
+    store.sendMessage("team1", {
+      from_member: "coordinator",
+      to: "coder",
+      task_id: taskId,
+      thread_id: `thr_budget_${i}`,
+      hop: 1,
+      body: `budget-${i}`,
+    });
+  }
+  clock += 10;
+  const pair2 = ["coder", "coordinator"].sort().join("|");
+  const resetAt2 = new Date(clock).toISOString();
+  store.updateTeam("team1", (current) => ({
+    ...current!,
+    pair_guard_reset_at: { ...current!.pair_guard_reset_at, [pair2]: resetAt2 },
+    updated_at: resetAt2,
+  }));
+  clock += 10;
+  assert.throws(
+    () =>
+      store.sendMessage("team1", {
+        from_member: "coordinator",
+        to: "coder",
+        task_id: taskId,
+        thread_id: "thr_budget_after_reset",
+        body: "budget-24",
+      }),
+    (err: unknown) =>
+      err instanceof PiBotError &&
+      err.code === "loop_guard_triggered" &&
+      (err.details as { guard?: string }).guard === "task_budget",
+  );
+});
+
+test("system blocked alerts are excluded from loop-guard counts and task thread/hop lookup", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-alert-exclude-");
+  let clock = 8_000_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+  const taskId = "tsk_bbbb2222";
+  store.writeTask("team1", taskId, makeTaskFile("team1", taskId, { status_or_artifact_updated_at: new Date(clock).toISOString() }));
+
+  clock += 10;
+  const first = store.sendMessage("team1", { from_member: "coordinator", to: "coder", task_id: taskId, body: "first" });
+  clock += 10;
+  const alert = store.writeBlockedAlert("team1", "coder", taskId, "thr_alert_only", "spurious alert");
+  assert.equal(alert.type, "blocked");
+  assert.equal(alert.non_cascading, true);
+
+  // Later task message must ignore the alert when inheriting thread/hop.
+  clock += 10;
+  const second = store.sendMessage("team1", { from_member: "coder", to: "coordinator", task_id: taskId, body: "second" });
+  assert.equal(second.thread_id, first.thread_id);
+  assert.equal(second.hop, 2);
+
+  // Add more system alerts on the same thread; they must not consume loop-budget counts.
+  for (let i = 0; i < 4; i++) {
+    clock += 10;
+    store.writeBlockedAlert("team1", "coder", taskId, first.thread_id, `noise-${i}`);
+  }
+  clock += 10;
+  const third = store.sendMessage("team1", {
+    from_member: "coordinator",
+    to: "coder",
+    task_id: taskId,
+    reply_to: second.message_ids[0],
+    body: "third",
+  });
+  assert.equal(third.ok, true);
+  assert.equal(third.hop, 3);
+  assert.equal(third.thread_id, first.thread_id);
+});
+
+test("hop resets after task guard_reset_at watermark and explicit hop over max_hops is rejected", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-guard-reset-hop-");
+  let clock = 9_000_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+  const taskId = "tsk_cccc3333";
+  store.writeTask("team1", taskId, makeTaskFile("team1", taskId, { status_or_artifact_updated_at: new Date(clock).toISOString() }));
+
+  clock += 10;
+  const m1 = store.sendMessage("team1", { from_member: "coordinator", to: "coder", task_id: taskId, body: "m1" });
+  clock += 10;
+  const m2 = store.sendMessage("team1", {
+    from_member: "coder",
+    to: "coordinator",
+    task_id: taskId,
+    reply_to: m1.message_ids[0],
+    body: "m2",
+  });
+  assert.equal(m2.hop, 2);
+  assert.equal(m2.thread_id, m1.thread_id);
+
+  // Reset watermark at m2's timestamp; m2 is not strictly newer than the watermark.
+  const resetAt = new Date(clock).toISOString();
+  store.updateTask("team1", taskId, (current) => ({
+    ...current!,
+    guard_reset_at: resetAt,
+    updated_at: resetAt,
+  }));
+
+  clock += 10;
+  const m3 = store.sendMessage("team1", {
+    from_member: "coordinator",
+    to: "coder",
+    task_id: taskId,
+    reply_to: m2.message_ids[0],
+    body: "m3",
+  });
+  assert.equal(m3.thread_id, m1.thread_id);
+  assert.equal(m3.hop, 1);
+
+  clock += 10;
+  const m4 = store.sendMessage("team1", { from_member: "coder", to: "coordinator", task_id: taskId, body: "m4" });
+  assert.equal(m4.thread_id, m1.thread_id);
+  assert.equal(m4.hop, 2);
+
+  // A task whose only prior message is older than guard_reset_at starts fresh at hop=1.
+  const taskId2 = "tsk_dddd4444";
+  store.writeTask("team1", taskId2, makeTaskFile("team1", taskId2, { status_or_artifact_updated_at: new Date(clock).toISOString() }));
+  clock += 10;
+  const old = store.sendMessage("team1", { from_member: "coordinator", to: "coder", task_id: taskId2, body: "old" });
+  const resetAt2 = new Date(clock).toISOString();
+  store.updateTask("team1", taskId2, (current) => ({
+    ...current!,
+    guard_reset_at: resetAt2,
+    updated_at: resetAt2,
+  }));
+  clock += 10;
+  const fresh = store.sendMessage("team1", { from_member: "coder", to: "coordinator", task_id: taskId2, body: "fresh" });
+  assert.equal(fresh.hop, 1);
+  assert.notEqual(fresh.thread_id, old.thread_id);
+
+  clock += 10;
+  assert.throws(
+    () =>
+      store.sendMessage("team1", {
+        from_member: "coordinator",
+        to: "coder",
+        task_id: taskId2,
+        thread_id: "thr_explicit",
+        hop: 7,
+        max_hops: 6,
+        body: "too-high",
+      }),
+    (err: unknown) =>
+      err instanceof PiBotError &&
+      err.code === "loop_guard_triggered" &&
+      (err.details as { guard?: string }).guard === "max_hops",
+  );
+});
+
+test("diagnostic event append failure never fails an already-persisted message", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-event-resilience-");
+  let clock = 10_000_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+  store.appendEvent = () => {
+    throw new Error("simulated event directory failure");
+  };
+
+  clock += 10;
+  const sent = store.sendMessage("team1", { from_member: "coordinator", to: "coder", body: "persisted despite event failure" });
+  assert.equal(sent.ok, true);
+  const persisted = store.listMessages("team1", "coder");
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0].id, sent.message_ids[0]);
+});
+
+test("zero-padded timestamp filenames sort chronologically across digit widths", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-filename-sort-");
+  let clock = 9;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  store.writeTeam("team1", makeTeamFile("team1", root));
+
+  for (const ts of [9, 500, 1_000_000]) {
+    clock = ts;
+    store.sendMessage("team1", { from_member: "coordinator", to: "coder", body: `ts-${ts}` });
+  }
+  const messages = store.listMessages("team1", "coder");
+  assert.deepEqual(messages.map((m) => m.ts_ms), [9, 500, 1_000_000]);
+  for (const msg of messages) {
+    assert.match(store.messageFileName(msg), /^\d{15}_msg_[0-9a-f-]{36}\.json$/);
+  }
+
+  store.appendEvent("team1", { kind: "alert", actor: "test", summary: { ts: 9 }, ts_ms: 9 });
+  store.appendEvent("team1", { kind: "alert", actor: "test", summary: { ts: 1_000_000 }, ts_ms: 1_000_000 });
+  const eventFiles = fs.readdirSync(store.eventsDir("team1")).filter((name) => name.endsWith(".json")).sort();
+  assert.ok(eventFiles.length >= 2);
+  assert.match(eventFiles[0], new RegExp(`^${String(9).padStart(15, "0")}_`));
+  assert.match(eventFiles[eventFiles.length - 1], new RegExp(`^${String(1_000_000).padStart(15, "0")}_`));
+  for (const name of eventFiles) assert.match(name, /^\d{15}_/);
+});
+
+test("broadcast requires coordinator, expands to live bots excluding sender, and marks non_cascading", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-broadcast-");
+  let clock = 6_000_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  const base = makeTeamFile("team1", root);
+  const now = new Date().toISOString();
+  const bot = (name: string, status: "live" | "stopped") => ({
+    name,
+    hc_name: `bot-team1-${name}`,
+    terminal_id: status === "live" ? `term_${name}` : null,
+    core_id: "core-1",
+    role: name,
+    mode: "readonly" as const,
+    profile: null,
+    model: null,
+    thinking: null,
+    can_spawn: false,
+    isolation: "none" as const,
+    cwd: root,
+    worktree_path: null,
+    child_cwd: root,
+    base_head: null,
+    repo_root: null,
+    managed: true,
+    status,
+    current_task_id: null,
+    last_active_at: now,
+    created_at: now,
+  });
+  store.writeTeam("team1", {
+    ...base,
+    bots: {
+      coder: bot("coder", "live"),
+      reviewer: bot("reviewer", "live"),
+      old: bot("old", "stopped"),
+    },
+  });
+
+  assert.throws(
+    () => store.sendMessage("team1", { from_member: "coder", to: "all", body: "nope" }),
+    (err: unknown) => err instanceof PiBotError && err.code === "permission_denied",
+  );
+
+  clock += 10;
+  const sent = store.sendMessage("team1", { from_member: "coordinator", to: "all", body: "hello all" });
+  assert.deepEqual(sent.targets.sort(), ["coder", "reviewer"]);
+  assert.equal(sent.message_ids.length, 2);
+  assert.ok(sent.messages.every((m) => m.non_cascading === true));
+  assert.equal(store.listMessages("team1", "old").length, 0);
+  assert.equal(store.listMessages("team1", "coder").length, 1);
+});

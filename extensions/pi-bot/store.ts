@@ -1,0 +1,1703 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+
+export const SCHEMA_VERSION = 1 as const;
+
+export const PI_BOT_ROOT_ENV = "PI_BOT_ROOT";
+
+export const MAX_MESSAGE_BODY_BYTES = 16 * 1024;
+export const INBOX_BODY_BUDGET_BYTES = 8 * 1024;
+export const MAX_MAILBOX_FILES = 500;
+export const MAX_EVENTS = 2000;
+export const DEFAULT_MAX_HOPS = 6;
+export const MAX_TASK_MESSAGES = 24;
+export const MAX_PAIR_ALTERNATIONS = 8;
+
+export const LOCK_TTL_MS = 10_000;
+export const EMPTY_LOCK_GRACE_MS = 1_000;
+export const LOCK_TIMEOUT_MS = 3_000;
+export const LOCK_POLL_MIN_MS = 15;
+export const LOCK_POLL_MAX_MS = 50;
+export const RENAME_MAX_RETRIES = 8;
+export const RENAME_RETRY_MIN_MS = 10;
+export const RENAME_RETRY_MAX_MS = 80;
+export const READ_RETRY_DELAY_MS = 20;
+
+export const TEAM_RE = /^[a-z][a-z0-9_-]{0,11}$/;
+export const BOT_NAME_RE = /^[a-z][a-z0-9_-]{0,19}$/;
+export const MEMBER_NAME_RE = /^[a-z][a-z0-9_-]{0,19}$/;
+export const PROFILE_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+export const TASK_ID_RE = /^tsk_[0-9a-f]{8}$/;
+export const MESSAGE_ID_RE = /^msg_[0-9a-f-]{36}$/;
+export const SAFE_FILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const RESERVED_BOT_NAMES: ReadonlySet<string> = new Set(["coordinator", "all", "dashboard", "control"]);
+
+export type PiBotErrorCode =
+  | "invalid_input"
+  | "permission_denied"
+  | "gate_failed"
+  | "loop_guard_triggered"
+  | "not_found"
+  | "needs_target"
+  | "blocked"
+  | "status_mismatch"
+  | "finished"
+  | "timeout"
+  | "hc_error"
+  | "hc_unavailable"
+  | "invalid_json"
+  | "herdr_app_unavailable"
+  | "herdr_app_version_unsupported"
+  | "lock_timeout"
+  | "storage_error"
+  | "internal_error"
+  | (string & {});
+
+export class PiBotError extends Error {
+  code: string;
+  details: unknown;
+
+  constructor(message: string, code: PiBotErrorCode = "internal_error", details?: unknown) {
+    super(message);
+    this.name = "PiBotError";
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export interface SessionFile {
+  schema_version: 1;
+  coordinator_terminal_id: string;
+  active_team: string;
+  updated_at: string;
+}
+
+export interface ProfileConfig {
+  name: string;
+  role: string;
+  mode?: "readonly" | "edit";
+  system_prompt?: string;
+  model?: string;
+  thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  isolation?: "none" | "worktree";
+  can_spawn?: boolean;
+}
+
+export interface BotRecord {
+  name: string;
+  hc_name: string;
+  terminal_id: string | null;
+  core_id: string;
+  role: string;
+  mode: "readonly" | "edit";
+  profile: string | null;
+  model: string | null;
+  thinking: string | null;
+  can_spawn: boolean;
+  isolation: "none" | "worktree";
+  cwd: string;
+  worktree_path: string | null;
+  child_cwd: string | null;
+  base_head: string | null;
+  repo_root: string | null;
+  managed: boolean;
+  status: "starting" | "live" | "stopped" | "crashed";
+  current_task_id: string | null;
+  last_active_at: string;
+  created_at: string;
+}
+
+export interface TeamFile {
+  schema_version: 1;
+  team: string;
+  status: "active" | "closed";
+  core_id: string;
+  coordinator_terminal_id: string;
+  space_id: string | null;
+  control_tab_id: string | null;
+  control_terminal_id: string | null;
+  managed: boolean;
+  cwd: string;
+  bots: Record<string, BotRecord>;
+  pair_guard_reset_at: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+export type TaskStatus =
+  | "pending"
+  | "in_progress"
+  | "review"
+  | "blocked"
+  | "done"
+  | "cancelled";
+
+export interface TaskFile {
+  schema_version: 1;
+  id: string;
+  team: string;
+  title: string;
+  description: string;
+  assignee: string | null;
+  depends_on: string[];
+  status: TaskStatus;
+  pending_notify: boolean;
+  guard_reset_at: string | null;
+  status_or_artifact_updated_at: string;
+  notes: Array<{ ts: string; by: string; text: string }>;
+  artifacts: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type MessageType =
+  | "task"
+  | "reply"
+  | "question"
+  | "handoff"
+  | "status"
+  | "blocked";
+
+export interface BotMessage {
+  schema_version: 1;
+  id: string;
+  ts_ms: number;
+  ts: string;
+  team: string;
+  from_member: string;
+  to_member: string;
+  thread_id: string;
+  task_id: string | null;
+  reply_to: string | null;
+  type: MessageType;
+  body: string;
+  artifacts: string[];
+  hop: number;
+  max_hops: number;
+  non_cascading: boolean;
+}
+
+export interface ReadStateFile {
+  schema_version: 1;
+  member: string;
+  read_ids: string[];
+  updated_at: string;
+}
+
+export interface EventFile {
+  schema_version: 1;
+  id: string;
+  ts_ms: number;
+  ts: string;
+  team: string;
+  kind: "team" | "bot" | "task" | "mail" | "alert";
+  actor: string;
+  target: string | null;
+  task_id: string | null;
+  summary: Record<string, unknown>;
+}
+
+export interface InboxInput {
+  unread_only?: boolean;
+  task_id?: string;
+  message_id?: string;
+  body_offset?: number;
+  mark_read?: boolean;
+  limit?: number;
+}
+
+export type InboxMessage = BotMessage & {
+  truncated?: boolean;
+  next_offset?: number;
+  total_bytes?: number;
+};
+
+export interface InboxResult {
+  ok: boolean;
+  team: string;
+  member: string;
+  messages: InboxMessage[];
+  marked_read_count: number;
+  remaining_unread: number;
+}
+
+export interface SendMessageInput {
+  from_member?: string;
+  from?: string;
+  to?: string;
+  to_member?: string;
+  body: string;
+  type?: MessageType;
+  task_id?: string | null;
+  reply_to?: string | null;
+  artifacts?: string[];
+  thread_id?: string;
+  hop?: number;
+  max_hops?: number;
+  non_cascading?: boolean;
+}
+
+export interface SendMessageResult {
+  ok: true;
+  team: string;
+  message_ids: string[];
+  messages: BotMessage[];
+  thread_id: string;
+  hop: number;
+  targets: string[];
+}
+
+export interface EventInput {
+  kind: EventFile["kind"];
+  actor: string;
+  target?: string | null;
+  task_id?: string | null;
+  summary?: Record<string, unknown>;
+  ts_ms?: number;
+}
+
+export interface CliFsOptions {
+  renameSync?: (oldPath: string, newPath: string) => void;
+}
+
+export interface StoreOptions {
+  root?: string;
+  fs?: CliFsOptions;
+  now?: () => number;
+  sleep?: (ms: number) => void;
+  random?: () => number;
+  maxRenameRetries?: number;
+  renameRetryMinMs?: number;
+  renameRetryMaxMs?: number;
+  readRetryDelayMs?: number;
+  lockTimeoutMs?: number;
+  lockTtlMs?: number;
+  emptyLockGraceMs?: number;
+  lockPollMinMs?: number;
+  lockPollMaxMs?: number;
+  pid?: number;
+  pidAlive?: (pid: number) => boolean;
+}
+
+export interface LockOptions {
+  timeoutMs?: number;
+  ttlMs?: number;
+  emptyGraceMs?: number;
+  pollMinMs?: number;
+  pollMaxMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => void;
+  random?: () => number;
+  pid?: number;
+  pidAlive?: (pid: number) => boolean;
+}
+
+export interface AcquiredLock {
+  lockPath: string;
+  token: string;
+  pid: number;
+  acquiredAt: number;
+}
+
+function defaultSleep(ms: number): void {
+  const delay = Math.max(0, Math.trunc(ms));
+  if (delay <= 0) return;
+  const view = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(view, 0, 0, delay);
+}
+
+function isErrno(err: unknown): err is NodeJS.ErrnoException {
+  return typeof err === "object" && err !== null && "code" in err;
+}
+
+function randomBetween(min: number, max: number, random: () => number): number {
+  const lo = Math.min(min, max);
+  const hi = Math.max(min, max);
+  return Math.floor(lo + random() * (hi - lo + 1));
+}
+
+function isPidAliveDefault(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (isErrno(err) && err.code === "ESRCH") return false;
+    // EPERM means the process exists but we cannot signal it.
+    return true;
+  }
+}
+
+export function resolveBotRoot(root?: string): string {
+  const chosen = root ?? process.env[PI_BOT_ROOT_ENV] ?? path.join(os.homedir(), ".pi", "bots");
+  return path.resolve(chosen);
+}
+
+export function normalizeForCompare(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function isInside(root: string, target: string): boolean {
+  const rootNorm = normalizeForCompare(root);
+  const targetNorm = normalizeForCompare(target);
+  const rel = path.relative(rootNorm, targetNorm);
+  if (rel === "") return false;
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function assertIdentifier(value: unknown, re: RegExp, label: string): string {
+  if (typeof value !== "string" || !re.test(value)) {
+    throw new PiBotError(`Invalid ${label}: ${JSON.stringify(value)}`, "invalid_input");
+  }
+  return value;
+}
+
+export function validateTeamName(team: unknown): string {
+  return assertIdentifier(team, TEAM_RE, "team name");
+}
+
+export function validateMemberName(member: unknown): string {
+  if (member === "coordinator") return member;
+  const name = assertIdentifier(member, MEMBER_NAME_RE, "member name");
+  if (name === "all" || name === "dashboard" || name === "control") {
+    throw new PiBotError(`Reserved member name: ${name}`, "invalid_input");
+  }
+  return name;
+}
+
+export function validateBotName(name: unknown): string {
+  const valid = assertIdentifier(name, BOT_NAME_RE, "bot name");
+  if (RESERVED_BOT_NAMES.has(valid)) {
+    throw new PiBotError(`Reserved bot name: ${valid}`, "invalid_input");
+  }
+  return valid;
+}
+
+export function validateProfileName(profile: unknown): string {
+  return assertIdentifier(profile, PROFILE_RE, "profile name");
+}
+
+export function validateTaskId(taskId: unknown): string {
+  return assertIdentifier(taskId, TASK_ID_RE, "task id");
+}
+
+export function validateMessageId(messageId: unknown): string {
+  return assertIdentifier(messageId, MESSAGE_ID_RE, "message id");
+}
+
+export function validateSafeFileId(value: unknown, label = "file id"): string {
+  return assertIdentifier(value, SAFE_FILE_ID_RE, label);
+}
+
+export function buildHcBotName(team: string, name: string): string {
+  validateTeamName(team);
+  validateBotName(name);
+  const hcName = `bot-${team}-${name}`;
+  if (hcName.length > 32) {
+    throw new PiBotError(`hc bot name exceeds 32 chars: ${hcName}`, "invalid_input");
+  }
+  return hcName;
+}
+
+export function utf8ByteLength(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+export function isSystemBlockedAlert(message: Pick<BotMessage, "type" | "non_cascading">): boolean {
+  return message.type === "blocked" && message.non_cascading === true;
+}
+
+export interface Utf8Slice {
+  text: string;
+  start: number;
+  end: number;
+  next_offset: number | null;
+  total_bytes: number;
+}
+
+export function sliceUtf8ByBytes(text: string, startByte: number, maxBytes: number): Utf8Slice {
+  const buf = Buffer.from(text, "utf8");
+  const total = buf.length;
+  let start = Math.max(0, Math.min(total, Math.trunc(startByte)));
+  // Never start in the middle of a multi-byte UTF-8 codepoint.
+  while (start < total && (buf[start] & 0xc0) === 0x80) start++;
+  let end = Math.min(total, start + Math.max(0, Math.trunc(maxBytes)));
+  if (end < total) {
+    while (end > start && (buf[end] & 0xc0) === 0x80) end--;
+  }
+  const chunk = buf.subarray(start, end);
+  return {
+    text: chunk.toString("utf8"),
+    start,
+    end,
+    next_offset: end < total ? end : null,
+    total_bytes: total,
+  };
+}
+
+function lockPayloadPath(lockPath: string): string {
+  return `${lockPath}.reclaim.${process.pid}.${randomUUID().slice(0, 8)}`;
+}
+
+function isRetryableRenameError(err: unknown): boolean {
+  if (!isErrno(err)) return false;
+  return err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES";
+}
+
+export function acquireFileLock(lockPath: string, options: LockOptions = {}): AcquiredLock {
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? defaultSleep;
+  const random = options.random ?? Math.random;
+  const pid = options.pid ?? process.pid;
+  const pidAlive = options.pidAlive ?? isPidAliveDefault;
+  const timeoutMs = options.timeoutMs ?? LOCK_TIMEOUT_MS;
+  const ttlMs = options.ttlMs ?? LOCK_TTL_MS;
+  const emptyGraceMs = options.emptyGraceMs ?? EMPTY_LOCK_GRACE_MS;
+  const pollMinMs = options.pollMinMs ?? LOCK_POLL_MIN_MS;
+  const pollMaxMs = options.pollMaxMs ?? LOCK_POLL_MAX_MS;
+
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = now() + timeoutMs;
+
+  for (;;) {
+    const token = randomUUID();
+    const acquiredAt = now();
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        const payload = JSON.stringify({ pid, token, acquired_at: acquiredAt });
+        fs.writeSync(fd, payload);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return { lockPath, token, pid, acquiredAt };
+    } catch (err) {
+      if (!isErrno(err) || err.code !== "EEXIST") {
+        throw new PiBotError(
+          `Failed to acquire lock ${lockPath}: ${err instanceof Error ? err.message : String(err)}`,
+          "storage_error",
+          { lockPath },
+        );
+      }
+    }
+
+    if (now() >= deadline) {
+      throw new PiBotError(`Timed out acquiring lock: ${lockPath}`, "lock_timeout", { lockPath });
+    }
+
+    let stale = false;
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.statSync(lockPath);
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") continue;
+    }
+
+    if (stat) {
+      let raw = "";
+      try {
+        raw = fs.readFileSync(lockPath, "utf8");
+      } catch (err) {
+        if (isErrno(err) && err.code === "ENOENT") continue;
+      }
+
+      let parsed: { pid?: unknown; token?: unknown; acquired_at?: unknown } | null = null;
+      if (raw.trim() !== "") {
+        try {
+          const value = JSON.parse(raw);
+          if (value && typeof value === "object" && !Array.isArray(value)) {
+            parsed = value as { pid?: unknown; token?: unknown; acquired_at?: unknown };
+          }
+        } catch {
+          parsed = null;
+        }
+      }
+
+      if (!parsed || typeof parsed.pid !== "number" || typeof parsed.acquired_at !== "number") {
+        stale = now() - stat.mtimeMs > emptyGraceMs;
+      } else {
+        const age = now() - parsed.acquired_at;
+        stale = age > ttlMs || !pidAlive(parsed.pid);
+      }
+    }
+
+    if (stale) {
+      // Only the process that wins the atomic rename may remove the reclaim temp file.
+      const claim = lockPayloadPath(lockPath);
+      try {
+        fs.renameSync(lockPath, claim);
+        try {
+          fs.unlinkSync(claim);
+        } catch {
+          // best effort claim cleanup
+        }
+        continue;
+      } catch (err) {
+        if (isErrno(err) && err.code === "ENOENT") continue;
+        // Another process reclaimed first; wait and retry normally.
+      }
+    }
+
+    sleep(randomBetween(pollMinMs, pollMaxMs, random));
+  }
+}
+
+export function releaseFileLock(lock: AcquiredLock, options: Pick<LockOptions, "sleep"> = {}): boolean {
+  try {
+    const raw = fs.readFileSync(lock.lockPath, "utf8");
+    const parsed = JSON.parse(raw) as { token?: unknown };
+    if (parsed.token !== lock.token) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  try {
+    fs.unlinkSync(lock.lockPath);
+    return true;
+  } catch (err) {
+    if (isErrno(err) && err.code === "ENOENT") return false;
+    return false;
+  }
+}
+
+export function withFileLock<T>(
+  lockPath: string,
+  fn: () => T,
+  options: LockOptions = {},
+): T {
+  const lock = acquireFileLock(lockPath, options);
+  try {
+    return fn();
+  } finally {
+    releaseFileLock(lock);
+  }
+}
+
+function isIgnoredDirEntry(name: string): boolean {
+  return name.includes(".tmp.") || name.endsWith(".lock") || name.includes(".reclaim.");
+}
+
+function isIgnoredReadEntry(name: string): boolean {
+  return isIgnoredDirEntry(name);
+}
+
+export class BotStore {
+  root: string;
+  maxRenameRetries: number;
+  renameRetryMinMs: number;
+  renameRetryMaxMs: number;
+  readRetryDelayMs: number;
+  lockOptions: LockOptions;
+  renameSyncImpl: (oldPath: string, newPath: string) => void;
+  now: () => number;
+  sleep: (ms: number) => void;
+  random: () => number;
+
+  constructor(options: string | StoreOptions = {}) {
+    const opts: StoreOptions = typeof options === "string" ? { root: options } : options;
+    this.root = resolveBotRoot(opts.root);
+    this.renameSyncImpl = opts.fs?.renameSync ?? fs.renameSync;
+    this.now = opts.now ?? Date.now;
+    this.sleep = opts.sleep ?? defaultSleep;
+    this.random = opts.random ?? Math.random;
+    this.maxRenameRetries = opts.maxRenameRetries ?? RENAME_MAX_RETRIES;
+    this.renameRetryMinMs = opts.renameRetryMinMs ?? RENAME_RETRY_MIN_MS;
+    this.renameRetryMaxMs = opts.renameRetryMaxMs ?? RENAME_RETRY_MAX_MS;
+    this.readRetryDelayMs = opts.readRetryDelayMs ?? READ_RETRY_DELAY_MS;
+    this.lockOptions = {
+      timeoutMs: opts.lockTimeoutMs,
+      ttlMs: opts.lockTtlMs,
+      emptyGraceMs: opts.emptyLockGraceMs,
+      pollMinMs: opts.lockPollMinMs,
+      pollMaxMs: opts.lockPollMaxMs,
+      now: this.now,
+      sleep: this.sleep,
+      random: this.random,
+      pid: opts.pid,
+      pidAlive: opts.pidAlive,
+    };
+  }
+
+  sessionsDir(): string {
+    return path.join(this.root, "sessions");
+  }
+
+  profilesDir(): string {
+    return path.join(this.root, "profiles");
+  }
+
+  memoryDir(): string {
+    return path.join(this.root, "memory");
+  }
+
+  teamsDir(): string {
+    return path.join(this.root, "teams");
+  }
+
+  sessionPath(terminalId: string): string {
+    const id = validateSafeFileId(terminalId, "coordinator terminal id");
+    const target = path.join(this.sessionsDir(), `${id}.json`);
+    if (!isInside(this.root, target)) {
+      throw new PiBotError(`Session path escapes root: ${terminalId}`, "invalid_input");
+    }
+    return target;
+  }
+
+  teamDir(team: string): string {
+    const t = validateTeamName(team);
+    const dir = path.join(this.teamsDir(), t);
+    if (!isInside(this.root, dir)) {
+      throw new PiBotError(`Team path escapes root: ${team}`, "invalid_input");
+    }
+    return dir;
+  }
+
+  teamJsonPath(team: string): string {
+    return path.join(this.teamDir(team), "team.json");
+  }
+
+  teamLockPath(team: string): string {
+    return `${this.teamJsonPath(team)}.lock`;
+  }
+
+  tasksDir(team: string): string {
+    return path.join(this.teamDir(team), "tasks");
+  }
+
+  taskPath(team: string, taskId: string): string {
+    const id = validateTaskId(taskId);
+    const target = path.join(this.tasksDir(team), `${id}.json`);
+    if (!isInside(this.teamsDir(), target)) {
+      throw new PiBotError(`Task path escapes teams root: ${taskId}`, "invalid_input");
+    }
+    return target;
+  }
+
+  dagLockPath(team: string): string {
+    return path.join(this.tasksDir(team), ".dag.lock");
+  }
+
+  mailboxesDir(team: string): string {
+    return path.join(this.teamDir(team), "mailboxes");
+  }
+
+  mailboxDir(team: string, member: string): string {
+    const m = validateMemberName(member);
+    const dir = path.join(this.mailboxesDir(team), m);
+    if (!isInside(this.root, dir)) {
+      throw new PiBotError(`Mailbox path escapes root: ${member}`, "invalid_input");
+    }
+    return dir;
+  }
+
+  readDir(team: string): string {
+    return path.join(this.teamDir(team), "read");
+  }
+
+  readStatePath(team: string, member: string): string {
+    const m = validateMemberName(member);
+    const target = path.join(this.readDir(team), `${m}.json`);
+    if (!isInside(this.root, target)) {
+      throw new PiBotError(`Read-state path escapes root: ${member}`, "invalid_input");
+    }
+    return target;
+  }
+
+  eventsDir(team: string): string {
+    return path.join(this.teamDir(team), "events");
+  }
+
+  ensureLayout(team?: string): void {
+    fs.mkdirSync(this.root, { recursive: true });
+    fs.mkdirSync(this.sessionsDir(), { recursive: true });
+    fs.mkdirSync(this.profilesDir(), { recursive: true });
+    fs.mkdirSync(path.join(this.memoryDir(), "profiles"), { recursive: true });
+    fs.mkdirSync(path.join(this.memoryDir(), "teams"), { recursive: true });
+    fs.mkdirSync(this.teamsDir(), { recursive: true });
+    if (team !== undefined) {
+      validateTeamName(team);
+      fs.mkdirSync(this.tasksDir(team), { recursive: true });
+      fs.mkdirSync(this.mailboxesDir(team), { recursive: true });
+      fs.mkdirSync(this.readDir(team), { recursive: true });
+      fs.mkdirSync(this.eventsDir(team), { recursive: true });
+    }
+  }
+
+  // ---- generic JSON helpers ----
+
+  readJsonFile<T>(file: string): T | null {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const text = fs.readFileSync(file, "utf8");
+        return JSON.parse(text) as T;
+      } catch (err) {
+        if (attempt === 0 && (isErrno(err) && err.code === "ENOENT" || err instanceof SyntaxError)) {
+          this.sleep(this.readRetryDelayMs);
+          continue;
+        }
+        if (isErrno(err) && err.code === "ENOENT") return null;
+        if (err instanceof SyntaxError) {
+          throw new PiBotError(`Corrupt JSON in ${file}`, "storage_error", { file });
+        }
+        throw new PiBotError(
+          `Failed to read ${file}: ${err instanceof Error ? err.message : String(err)}`,
+          "storage_error",
+          { file },
+        );
+      }
+    }
+    return null;
+  }
+
+  private renameWithRetry(from: string, to: string): void {
+    let retries = 0;
+    for (;;) {
+      try {
+        this.renameSyncImpl(from, to);
+        return;
+      } catch (err) {
+        if (!isRetryableRenameError(err) || retries >= this.maxRenameRetries) {
+          throw new PiBotError(
+            `Failed to rename ${from} -> ${to}: ${err instanceof Error ? err.message : String(err)}`,
+            "storage_error",
+            { from, to, code: isErrno(err) ? err.code : undefined, retries },
+          );
+        }
+        retries++;
+        this.sleep(randomBetween(this.renameRetryMinMs, this.renameRetryMaxMs, this.random));
+      }
+    }
+  }
+
+  writeJsonAtomic(file: string, value: unknown, space: number = 2): void {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = path.join(
+      path.dirname(file),
+      `${path.basename(file)}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`,
+    );
+    const content = `${JSON.stringify(value, null, space)}\n`;
+    try {
+      const fd = fs.openSync(tmp, "w");
+      try {
+        fs.writeSync(fd, content, 0, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      this.renameWithRetry(tmp, file);
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup errors
+      }
+      if (err instanceof PiBotError) throw err;
+      throw new PiBotError(
+        `Failed to write ${file}: ${err instanceof Error ? err.message : String(err)}`,
+        "storage_error",
+        { file },
+      );
+    }
+  }
+
+  // ---- locks ----
+
+  withLockPath<T>(lockPath: string, fn: () => T): T {
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    return withFileLock(lockPath, fn, this.lockOptions);
+  }
+
+  withTeamLock<T>(team: string, fn: () => T): T {
+    return this.withLockPath(this.teamLockPath(team), fn);
+  }
+
+  withTaskLock<T>(team: string, taskId: string, fn: () => T): T {
+    validateTaskId(taskId);
+    return this.withLockPath(`${this.taskPath(team, taskId)}.lock`, fn);
+  }
+
+  withDagLock<T>(team: string, fn: () => T): T {
+    return this.withLockPath(this.dagLockPath(team), fn);
+  }
+
+  // ---- sessions ----
+
+  readSession(terminalId: string): SessionFile | null {
+    return this.readJsonFile<SessionFile>(this.sessionPath(terminalId));
+  }
+
+  writeSession(session: SessionFile): void {
+    validateSafeFileId(session.coordinator_terminal_id, "coordinator terminal id");
+    validateTeamName(session.active_team);
+    this.writeJsonAtomic(this.sessionPath(session.coordinator_terminal_id), {
+      ...session,
+      schema_version: 1,
+    });
+  }
+
+  updateSession(terminalId: string, updater: (current: SessionFile | null) => SessionFile): SessionFile {
+    const file = this.sessionPath(terminalId);
+    return this.withLockPath(`${file}.lock`, () => {
+      const current = this.readJsonFile<SessionFile>(file);
+      const next = updater(current);
+      validateSafeFileId(next.coordinator_terminal_id, "coordinator terminal id");
+      validateTeamName(next.active_team);
+      this.writeJsonAtomic(file, { ...next, schema_version: 1 });
+      return next;
+    });
+  }
+
+  // ---- teams ----
+
+  readTeam(team: string): TeamFile | null {
+    const value = this.readJsonFile<TeamFile>(this.teamJsonPath(team));
+    if (!value) return null;
+    if (!value.bots || typeof value.bots !== "object") value.bots = {};
+    if (!value.pair_guard_reset_at || typeof value.pair_guard_reset_at !== "object") {
+      value.pair_guard_reset_at = {};
+    }
+    return value;
+  }
+
+  writeTeam(team: string, teamFile: TeamFile): void {
+    this.withTeamLock(team, () => this.writeTeamUnlocked(team, teamFile));
+  }
+
+  private writeTeamUnlocked(team: string, teamFile: TeamFile): void {
+    validateTeamName(team);
+    this.writeJsonAtomic(this.teamJsonPath(team), {
+      ...teamFile,
+      schema_version: 1,
+      team,
+      bots: teamFile.bots ?? {},
+      pair_guard_reset_at: teamFile.pair_guard_reset_at ?? {},
+    });
+  }
+
+  updateTeam(team: string, updater: (current: TeamFile | null) => TeamFile): TeamFile {
+    return this.withTeamLock(team, () => {
+      const current = this.readTeam(team);
+      const next = updater(current);
+      this.writeTeamUnlocked(team, next);
+      return next;
+    });
+  }
+
+  // ---- tasks ----
+
+  readTask(team: string, taskId: string): TaskFile | null {
+    return this.readJsonFile<TaskFile>(this.taskPath(team, taskId));
+  }
+
+  writeTask(team: string, taskId: string, task: TaskFile): void {
+    validateTaskId(taskId);
+    validateTeamName(team);
+    this.withTaskLock(team, taskId, () => {
+      this.writeTaskUnlocked(team, task, taskId);
+    });
+  }
+
+  private writeTaskUnlocked(team: string, task: TaskFile, taskId: string): void {
+    this.writeJsonAtomic(this.taskPath(team, taskId), {
+      ...task,
+      schema_version: 1,
+      id: taskId,
+      team,
+    });
+  }
+
+  updateTask(
+    team: string,
+    taskId: string,
+    updater: (current: TaskFile | null) => TaskFile,
+  ): TaskFile {
+    return this.withTaskLock(team, taskId, () => {
+      const current = this.readTask(team, taskId);
+      const next = updater(current);
+      this.writeTaskUnlocked(team, next, taskId);
+      return next;
+    });
+  }
+
+  listTasks(team: string): TaskFile[] {
+    const dir = this.tasksDir(team);
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") return [];
+      throw err;
+    }
+    const tasks: TaskFile[] = [];
+    for (const entry of entries.sort()) {
+      if (isIgnoredReadEntry(entry)) continue;
+      if (!entry.endsWith(".json")) continue;
+      const id = entry.slice(0, -".json".length);
+      if (!TASK_ID_RE.test(id)) continue;
+      const task = this.readJsonFile<TaskFile>(path.join(dir, entry));
+      if (task) tasks.push(task);
+    }
+    return tasks;
+  }
+
+  // ---- messages ----
+
+  validateMessageShape(message: BotMessage): BotMessage {
+    validateTeamName(message.team);
+    validateMessageId(message.id);
+    validateMemberName(message.from_member);
+    validateMemberName(message.to_member);
+    if (message.task_id !== null && message.task_id !== undefined) validateTaskId(message.task_id);
+    if (message.reply_to !== null && message.reply_to !== undefined) validateMessageId(message.reply_to);
+    if (typeof message.body !== "string") {
+      throw new PiBotError("Message body must be a string", "invalid_input");
+    }
+    if (utf8ByteLength(message.body) > MAX_MESSAGE_BODY_BYTES) {
+      throw new PiBotError(
+        `Message body exceeds ${MAX_MESSAGE_BODY_BYTES} bytes UTF-8; write it to a file and pass artifacts instead`,
+        "invalid_input",
+        { bytes: utf8ByteLength(message.body), limit: MAX_MESSAGE_BODY_BYTES },
+      );
+    }
+    if (!Array.isArray(message.artifacts)) {
+      throw new PiBotError("Message artifacts must be an array", "invalid_input");
+    }
+    return message;
+  }
+
+  messageFileName(message: Pick<BotMessage, "ts_ms" | "id">): string {
+    return `${String(message.ts_ms).padStart(15, "0")}_${message.id}.json`;
+  }
+
+  writeImmutableMessage(team: string, message: BotMessage): void {
+    this.validateMessageShape(message);
+    const dir = this.mailboxDir(team, message.to_member);
+    fs.mkdirSync(dir, { recursive: true });
+    const target = path.join(dir, this.messageFileName(message));
+    if (!isInside(this.root, target)) {
+      throw new PiBotError(`Message path escapes root: ${target}`, "invalid_input");
+    }
+    this.writeJsonAtomic(target, { ...message, schema_version: 1 });
+  }
+
+  private listMessageFiles(team: string, member: string): Array<{ name: string; file: string }> {
+    const dir = this.mailboxDir(team, member);
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") return [];
+      throw err;
+    }
+    return entries
+      .filter((name) => !isIgnoredReadEntry(name) && name.endsWith(".json"))
+      .filter((name) => /^\d+_msg_[0-9a-f-]{36}\.json$/.test(name))
+      .sort()
+      .map((name) => ({ name, file: path.join(dir, name) }));
+  }
+
+  listMessages(team: string, member: string): BotMessage[] {
+    const out: BotMessage[] = [];
+    for (const entry of this.listMessageFiles(team, member)) {
+      const msg = this.readJsonFile<BotMessage>(entry.file);
+      if (msg) out.push(msg);
+    }
+    return out;
+  }
+
+  listAllMessages(team: string): BotMessage[] {
+    const root = this.mailboxesDir(team);
+    let dirs: string[];
+    try {
+      dirs = fs.readdirSync(root);
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") return [];
+      throw err;
+    }
+    const collected: Array<{ name: string; msg: BotMessage }> = [];
+    for (const member of dirs.sort()) {
+      if (isIgnoredReadEntry(member)) continue;
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(path.join(root, member));
+      } catch {
+        continue;
+      }
+      if (!stat.isDirectory()) continue;
+      if (!MEMBER_NAME_RE.test(member) && member !== "coordinator") continue;
+      for (const entry of this.listMessageFiles(team, member)) {
+        const msg = this.readJsonFile<BotMessage>(entry.file);
+        if (msg) collected.push({ name: entry.name, msg });
+      }
+    }
+    collected.sort((a, b) => {
+      if (a.msg.ts_ms !== b.msg.ts_ms) return a.msg.ts_ms - b.msg.ts_ms;
+      return a.name.localeCompare(b.name);
+    });
+    return collected.map((item) => item.msg);
+  }
+
+  findMessageById(team: string, messageId: string): BotMessage | null {
+    validateMessageId(messageId);
+    const mailboxRoot = this.mailboxesDir(team);
+    let dirs: string[];
+    try {
+      dirs = fs.readdirSync(mailboxRoot);
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") return null;
+      throw err;
+    }
+    for (const member of dirs.sort()) {
+      if (isIgnoredReadEntry(member)) continue;
+      const dir = path.join(mailboxRoot, member);
+      let entries: string[];
+      try {
+        entries = fs.readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const name of entries.sort()) {
+        if (isIgnoredReadEntry(name) || !name.endsWith(".json")) continue;
+        if (!name.endsWith(`_${messageId}.json`)) continue;
+        const msg = this.readJsonFile<BotMessage>(path.join(dir, name));
+        if (msg && msg.id === messageId) return msg;
+      }
+    }
+    return null;
+  }
+
+  writeBlockedAlert(
+    team: string,
+    fromMember: string,
+    taskId: string | null,
+    threadId: string,
+    reason: string,
+    detail: Record<string, unknown> = {},
+  ): BotMessage {
+    const tsMs = this.now();
+    const alert: BotMessage = {
+      schema_version: 1,
+      id: `msg_${randomUUID()}`,
+      ts_ms: tsMs,
+      ts: new Date(tsMs).toISOString(),
+      team,
+      from_member: fromMember,
+      to_member: "coordinator",
+      thread_id: threadId,
+      task_id: taskId,
+      reply_to: null,
+      type: "blocked",
+      body: `[pi-bot] loop_guard_triggered: ${reason}`,
+      artifacts: [],
+      hop: 1,
+      max_hops: DEFAULT_MAX_HOPS,
+      non_cascading: true,
+    };
+    this.writeImmutableMessage(team, alert);
+    try {
+      this.appendEvent(team, {
+        kind: "alert",
+        actor: fromMember,
+        target: "coordinator",
+        task_id: taskId,
+        summary: { reason, ...detail },
+      });
+    } catch {
+      // alert already persisted; event diagnostics are best effort
+    }
+    return alert;
+  }
+
+  private timeMs(value: string | null | undefined): number {
+    if (!value) return 0;
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  private guardCheck(
+    team: string,
+    teamFile: TeamFile | null,
+    taskFile: TaskFile | null,
+    candidate: BotMessage,
+    pair: string,
+    allMessages: BotMessage[],
+  ): void {
+    const pairReset = teamFile?.pair_guard_reset_at?.[pair] ?? null;
+    const taskReset = taskFile?.guard_reset_at ?? null;
+    const taskWatermark = this.timeMs(taskReset);
+    const pairWatermark = this.timeMs(pairReset);
+    const countable = allMessages.filter((msg) => !isSystemBlockedAlert(msg));
+    const relevant = countable.filter((msg) => msg.ts_ms > taskWatermark);
+
+    if (candidate.hop > candidate.max_hops) {
+      const reason = `hop ${candidate.hop} exceeds max_hops=${candidate.max_hops}`;
+      this.writeBlockedAlert(team, candidate.from_member, candidate.task_id, candidate.thread_id, reason, {
+        guard: "max_hops",
+        hop: candidate.hop,
+        max_hops: candidate.max_hops,
+      });
+      throw new PiBotError(reason, "loop_guard_triggered", { guard: "max_hops", hop: candidate.hop });
+    }
+
+    // Guard 1: per-thread hop budget (reset only by task.guard_reset_at).
+    const threadCount = relevant.filter((msg) => msg.thread_id === candidate.thread_id).length;
+    if (threadCount >= candidate.max_hops) {
+      const reason = `thread ${candidate.thread_id} exceeds max_hops=${candidate.max_hops}`;
+      this.writeBlockedAlert(team, candidate.from_member, candidate.task_id, candidate.thread_id, reason, {
+        guard: "max_hops",
+        count: threadCount + 1,
+        max_hops: candidate.max_hops,
+      });
+      throw new PiBotError(reason, "loop_guard_triggered", { guard: "max_hops" });
+    }
+
+    // Guard 2: per-task message budget (24 total; reset only by task.guard_reset_at).
+    if (candidate.task_id !== null) {
+      const taskMessages = relevant.filter((msg) => msg.task_id === candidate.task_id);
+      if (taskMessages.length >= MAX_TASK_MESSAGES) {
+        const reason = `task ${candidate.task_id} exceeds ${MAX_TASK_MESSAGES} messages`;
+        this.writeBlockedAlert(team, candidate.from_member, candidate.task_id, candidate.thread_id, reason, {
+          guard: "task_budget",
+          count: taskMessages.length + 1,
+          limit: MAX_TASK_MESSAGES,
+        });
+        throw new PiBotError(reason, "loop_guard_triggered", { guard: "task_budget" });
+      }
+    }
+
+    // Guard 3: pair ping-pong alternation (4 round trips = 8 consecutive alternating messages).
+    // pair_guard_reset_at applies here; task.guard_reset_at and task status/artifact updates also reset it.
+    const threshold =
+      candidate.task_id !== null
+        ? Math.max(
+            pairWatermark,
+            taskWatermark,
+            this.timeMs(taskFile?.status_or_artifact_updated_at),
+          )
+        : pairWatermark;
+
+    const pairParts = pair.split("|");
+    const inPair = (msg: BotMessage): boolean => {
+      const a = msg.from_member;
+      const b = msg.to_member;
+      if (a === b) return false;
+      return (
+        (a === pairParts[0] && b === pairParts[1]) ||
+        (a === pairParts[1] && b === pairParts[0])
+      );
+    };
+
+    const timeline = countable
+      .filter((msg) => msg.ts_ms > threshold && inPair(msg))
+      .concat(candidate)
+      .sort((a, b) => {
+        if (a.ts_ms !== b.ts_ms) return a.ts_ms - b.ts_ms;
+        return a.id.localeCompare(b.id);
+      });
+
+    let alternating = 0;
+    let prev: BotMessage | null = null;
+    for (const msg of timeline) {
+      if (
+        prev &&
+        msg.from_member === prev.to_member &&
+        msg.to_member === prev.from_member
+      ) {
+        alternating++;
+      } else {
+        alternating = 1;
+      }
+      prev = msg;
+    }
+    if (alternating >= MAX_PAIR_ALTERNATIONS) {
+      const reason = `pair ${pair} reached ${MAX_PAIR_ALTERNATIONS} consecutive alternating messages (4 round trips)`;
+      this.writeBlockedAlert(team, candidate.from_member, candidate.task_id, candidate.thread_id, reason, {
+        guard: "pair_ping_pong",
+        pair,
+        count: alternating,
+      });
+      throw new PiBotError(reason, "loop_guard_triggered", { guard: "pair_ping_pong", pair });
+    }
+  }
+
+  sendMessage(team: string, input: SendMessageInput): SendMessageResult {
+    validateTeamName(team);
+    const fromMember = validateMemberName(input.from_member ?? input.from ?? "coordinator");
+    const rawTo = input.to ?? input.to_member;
+    if (typeof rawTo !== "string" || rawTo === "") {
+      throw new PiBotError("Message target is required", "invalid_input");
+    }
+    if (typeof input.body !== "string") {
+      throw new PiBotError("Message body must be a string", "invalid_input");
+    }
+    if (utf8ByteLength(input.body) > MAX_MESSAGE_BODY_BYTES) {
+      throw new PiBotError(
+        `Message body exceeds ${MAX_MESSAGE_BODY_BYTES} bytes UTF-8; write it to a file and pass artifacts instead`,
+        "invalid_input",
+        { bytes: utf8ByteLength(input.body), limit: MAX_MESSAGE_BODY_BYTES },
+      );
+    }
+    if (input.task_id !== undefined && input.task_id !== null) validateTaskId(input.task_id);
+    if (input.reply_to !== undefined && input.reply_to !== null) validateMessageId(input.reply_to);
+    if (input.artifacts !== undefined) {
+      if (!Array.isArray(input.artifacts) || input.artifacts.some((a) => typeof a !== "string")) {
+        throw new PiBotError("Message artifacts must be string[]", "invalid_input");
+      }
+    }
+
+    const type: MessageType = input.type ?? "reply";
+    const taskId = input.task_id ?? null;
+    const replyTo = input.reply_to ?? null;
+    const artifacts = input.artifacts ?? [];
+    const teamFile = this.readTeam(team);
+
+    if (rawTo === "all") {
+      if (fromMember !== "coordinator") {
+        throw new PiBotError("Only coordinator may broadcast to all", "permission_denied");
+      }
+      const targets = Object.values(teamFile?.bots ?? {})
+        .filter((bot) => bot.status === "live" && bot.name !== fromMember)
+        .map((bot) => bot.name);
+      const tsMs = this.now();
+      const threadId = input.thread_id ?? `thr_${randomUUID()}`;
+      const hop = input.hop ?? 1;
+      const maxHops = input.max_hops ?? DEFAULT_MAX_HOPS;
+      const messages: BotMessage[] = [];
+      for (const target of targets) {
+        const message: BotMessage = {
+          schema_version: 1,
+          id: `msg_${randomUUID()}`,
+          ts_ms: tsMs,
+          ts: new Date(tsMs).toISOString(),
+          team,
+          from_member: fromMember,
+          to_member: target,
+          thread_id: threadId,
+          task_id: taskId,
+          reply_to: replyTo,
+          type,
+          body: input.body,
+          artifacts: [...artifacts],
+          hop,
+          max_hops: maxHops,
+          non_cascading: true,
+        };
+        this.writeImmutableMessage(team, message);
+        messages.push(message);
+      }
+      if (messages.length > 0) {
+        try {
+          this.appendEvent(team, {
+            kind: "mail",
+            actor: fromMember,
+            target: "all",
+            task_id: taskId,
+            summary: { broadcast: true, targets, message_ids: messages.map((m) => m.id), thread_id: threadId },
+          });
+        } catch {
+          // Diagnostic event failure must never fail already-persisted messages.
+        }
+      }
+      return {
+        ok: true,
+        team,
+        message_ids: messages.map((m) => m.id),
+        messages,
+        thread_id: threadId,
+        hop,
+        targets,
+      };
+    }
+
+    const toMember = validateMemberName(rawTo);
+    const allMessages = this.listAllMessages(team);
+    const taskFile = taskId !== null ? this.readTask(team, taskId) : null;
+    const taskResetMs = this.timeMs(taskFile?.guard_reset_at);
+
+    let threadId = input.thread_id;
+    let hop = input.hop;
+    let maxHops = input.max_hops;
+    let original: BotMessage | null = null;
+
+    if (replyTo !== null) {
+      original = this.findMessageById(team, replyTo);
+      if (!original) {
+        throw new PiBotError(`reply_to message not found: ${replyTo}`, "invalid_input");
+      }
+      threadId = threadId ?? original.thread_id;
+      hop = hop ?? (original.ts_ms > taskResetMs ? original.hop + 1 : 1);
+      maxHops = maxHops ?? original.max_hops;
+    } else if (taskId !== null) {
+      const prior = allMessages.filter(
+        (msg) =>
+          msg.task_id === taskId &&
+          !isSystemBlockedAlert(msg) &&
+          msg.ts_ms > taskResetMs,
+      );
+      if (prior.length > 0) {
+        const latest = prior[prior.length - 1];
+        threadId = threadId ?? latest.thread_id;
+        hop = hop ?? latest.hop + 1;
+        maxHops = maxHops ?? latest.max_hops;
+      }
+    }
+    threadId = threadId ?? `thr_${randomUUID()}`;
+    hop = hop ?? 1;
+    maxHops = maxHops ?? DEFAULT_MAX_HOPS;
+
+    const tsMs = this.now();
+    const message: BotMessage = {
+      schema_version: 1,
+      id: `msg_${randomUUID()}`,
+      ts_ms: tsMs,
+      ts: new Date(tsMs).toISOString(),
+      team,
+      from_member: fromMember,
+      to_member: toMember,
+      thread_id: threadId,
+      task_id: taskId,
+      reply_to: replyTo,
+      type,
+      body: input.body,
+      artifacts: [...artifacts],
+      hop,
+      max_hops: maxHops,
+      non_cascading: input.non_cascading ?? false,
+    };
+
+    const pair = [fromMember, toMember].sort().join("|");
+    this.guardCheck(team, teamFile, taskFile, message, pair, allMessages);
+
+    this.writeImmutableMessage(team, message);
+    try {
+      this.appendEvent(team, {
+        kind: "mail",
+        actor: fromMember,
+        target: toMember,
+        task_id: taskId,
+        summary: { message_id: message.id, type, thread_id: threadId, hop },
+      });
+    } catch {
+      // Diagnostic event failure must never fail already-persisted messages.
+    }
+
+    return {
+      ok: true,
+      team,
+      message_ids: [message.id],
+      messages: [message],
+      thread_id: threadId,
+      hop,
+      targets: [toMember],
+    };
+  }
+
+  deliverMessage(team: string, input: SendMessageInput): SendMessageResult {
+    return this.sendMessage(team, input);
+  }
+
+  // ---- read state + inbox ----
+
+  getReadState(team: string, member: string): ReadStateFile {
+    validateMemberName(member);
+    const state = this.readJsonFile<ReadStateFile>(this.readStatePath(team, member));
+    if (!state) {
+      return {
+        schema_version: 1,
+        member,
+        read_ids: [],
+        updated_at: new Date(this.now()).toISOString(),
+      };
+    }
+    return {
+      schema_version: 1,
+      member,
+      read_ids: Array.isArray(state.read_ids) ? [...new Set(state.read_ids)] : [],
+      updated_at: state.updated_at,
+    };
+  }
+
+  private writeReadStateUnlocked(team: string, member: string, state: ReadStateFile): void {
+    this.writeJsonAtomic(this.readStatePath(team, member), {
+      ...state,
+      schema_version: 1,
+      member,
+    });
+  }
+
+  markRead(team: string, member: string, messageIds: string[]): { marked: string[]; state: ReadStateFile } {
+    validateMemberName(member);
+    const validIds = messageIds.map((id) => validateMessageId(id));
+    const file = this.readStatePath(team, member);
+    let state: ReadStateFile;
+    let marked: string[] = [];
+    state = this.withLockPath(`${file}.lock`, () => {
+      const current = this.getReadState(team, member);
+      const known = new Set(current.read_ids);
+      marked = validIds.filter((id, index) => !known.has(id) && validIds.indexOf(id) === index);
+      const merged = [...current.read_ids];
+      for (const id of marked) merged.push(id);
+      const next: ReadStateFile = {
+        schema_version: 1,
+        member,
+        read_ids: merged,
+        updated_at: new Date(this.now()).toISOString(),
+      };
+      this.writeReadStateUnlocked(team, member, next);
+      return next;
+    });
+    this.pruneMailbox(team, member);
+    return { marked, state };
+  }
+
+  setReadState(team: string, member: string, ids: string[]): ReadStateFile {
+    validateMemberName(member);
+    const validIds = [...new Set(ids.map((id) => validateMessageId(id)))];
+    const file = this.readStatePath(team, member);
+    return this.withLockPath(`${file}.lock`, () => {
+      const next: ReadStateFile = {
+        schema_version: 1,
+        member,
+        read_ids: validIds,
+        updated_at: new Date(this.now()).toISOString(),
+      };
+      this.writeReadStateUnlocked(team, member, next);
+      return next;
+    });
+  }
+
+  pruneMailbox(
+    team: string,
+    member: string,
+  ): { deleted: string[]; removed_read_ids: string[]; remaining_files: number } {
+    validateMemberName(member);
+    const readFile = this.readStatePath(team, member);
+    return this.withLockPath(`${readFile}.lock`, () => {
+      const files = this.listMessageFiles(team, member);
+      if (files.length <= MAX_MAILBOX_FILES) {
+        return { deleted: [], removed_read_ids: [], remaining_files: files.length };
+      }
+      const state = this.getReadState(team, member);
+      const readIds = new Set(state.read_ids);
+      const deleted: string[] = [];
+      const removedReadIds: string[] = [];
+      let remaining = files.length;
+      for (const entry of files) {
+        if (remaining <= MAX_MAILBOX_FILES) break;
+        const id = entry.name.replace(/^\d+_/, "").replace(/\.json$/, "");
+        if (!readIds.has(id)) continue; // never delete unread messages
+        try {
+          fs.unlinkSync(entry.file);
+        } catch (err) {
+          if (!isErrno(err) || err.code !== "ENOENT") continue;
+        }
+        deleted.push(id);
+        // Only after confirming the file is gone do we drop the read id.
+        readIds.delete(id);
+        removedReadIds.push(id);
+        remaining--;
+      }
+      if (removedReadIds.length > 0) {
+        const next: ReadStateFile = {
+          schema_version: 1,
+          member,
+          read_ids: [...readIds],
+          updated_at: new Date(this.now()).toISOString(),
+        };
+        this.writeReadStateUnlocked(team, member, next);
+      }
+      return { deleted, removed_read_ids: removedReadIds, remaining_files: remaining };
+    });
+  }
+
+  inbox(team: string, member: string, input: InboxInput = {}): InboxResult {
+    validateTeamName(team);
+    validateMemberName(member);
+    const unreadOnly = input.unread_only ?? true;
+    const markReadFlag = input.mark_read ?? true;
+    const readState = this.getReadState(team, member);
+    const readIds = new Set(readState.read_ids);
+
+    if (input.message_id !== undefined) {
+      const messageId = validateMessageId(input.message_id);
+      const found = this.findMessageById(team, messageId);
+      if (!found || found.to_member !== member) {
+        throw new PiBotError(`Message not found in ${member} mailbox: ${messageId}`, "not_found");
+      }
+      const offset = input.body_offset ?? 0;
+      if (!Number.isInteger(offset) || offset < 0) {
+        throw new PiBotError("body_offset must be a non-negative integer", "invalid_input");
+      }
+      const totalBytes = utf8ByteLength(found.body);
+      if (offset > totalBytes) {
+        throw new PiBotError("body_offset exceeds message body length", "invalid_input");
+      }
+      const slice = sliceUtf8ByBytes(found.body, offset, INBOX_BODY_BUDGET_BYTES);
+      const truncated = slice.next_offset !== null;
+      const outMessage: InboxMessage = {
+        ...found,
+        body: slice.text,
+        truncated,
+        total_bytes: totalBytes,
+      };
+      if (truncated) outMessage.next_offset = slice.next_offset ?? slice.end;
+      let markedCount = 0;
+      if (markReadFlag && !truncated) {
+        const result = this.markRead(team, member, [messageId]);
+        markedCount = result.marked.length;
+      }
+      const afterState = this.getReadState(team, member);
+      const afterRead = new Set(afterState.read_ids);
+      const remainingUnread = this.listMessages(team, member).filter((m) => !afterRead.has(m.id)).length;
+      return {
+        ok: true,
+        team,
+        member,
+        messages: [outMessage],
+        marked_read_count: markedCount,
+        remaining_unread: remainingUnread,
+      };
+    }
+
+    const limitRaw = input.limit ?? 20;
+    if (!Number.isFinite(limitRaw) || limitRaw < 1) {
+      throw new PiBotError("limit must be a positive integer", "invalid_input");
+    }
+    const limit = Math.min(50, Math.floor(limitRaw));
+    if (input.task_id !== undefined) validateTaskId(input.task_id);
+
+    const candidates = this.listMessages(team, member).filter((msg) => {
+      if (unreadOnly && readIds.has(msg.id)) return false;
+      if (input.task_id !== undefined && msg.task_id !== input.task_id) return false;
+      return true;
+    });
+
+    const messages: InboxMessage[] = [];
+    const fullIds: string[] = [];
+    let usedBytes = 0;
+    for (const msg of candidates) {
+      if (messages.length >= limit) break;
+      const remainingBudget = INBOX_BODY_BUDGET_BYTES - usedBytes;
+      if (remainingBudget <= 0) break;
+      const totalBytes = utf8ByteLength(msg.body);
+      if (totalBytes <= remainingBudget) {
+        messages.push({ ...msg });
+        usedBytes += totalBytes;
+        fullIds.push(msg.id);
+      } else {
+        const slice = sliceUtf8ByBytes(msg.body, 0, remainingBudget);
+        if (slice.text === "" && totalBytes > 0) break;
+        const truncatedMsg: InboxMessage = {
+          ...msg,
+          body: slice.text,
+          truncated: true,
+          next_offset: slice.next_offset ?? slice.end,
+          total_bytes: totalBytes,
+        };
+        messages.push(truncatedMsg);
+        usedBytes += slice.end;
+        break;
+      }
+    }
+
+    let markedCount = 0;
+    if (markReadFlag && fullIds.length > 0) {
+      const idsToMark = fullIds.filter((id) => !readIds.has(id));
+      if (idsToMark.length > 0) {
+        const result = this.markRead(team, member, idsToMark);
+        markedCount = result.marked.length;
+      }
+    }
+
+    const afterState = this.getReadState(team, member);
+    const afterRead = new Set(afterState.read_ids);
+    const remainingUnread = this.listMessages(team, member).filter((m) => !afterRead.has(m.id)).length;
+
+    return {
+      ok: true,
+      team,
+      member,
+      messages,
+      marked_read_count: markedCount,
+      remaining_unread: remainingUnread,
+    };
+  }
+
+  // ---- events ----
+
+  appendEvent(team: string, input: EventInput): EventFile {
+    validateTeamName(team);
+    const dir = this.eventsDir(team);
+    fs.mkdirSync(dir, { recursive: true });
+    const tsMs = input.ts_ms ?? this.now();
+    const event: EventFile = {
+      schema_version: 1,
+      id: `evt_${randomUUID()}`,
+      ts_ms: tsMs,
+      ts: new Date(tsMs).toISOString(),
+      team,
+      kind: input.kind,
+      actor: input.actor,
+      target: input.target ?? null,
+      task_id: input.task_id ?? null,
+      summary: input.summary ?? {},
+    };
+    let target = path.join(dir, `${String(tsMs).padStart(15, "0")}_${randomUUID().replace(/-/g, "").slice(0, 8)}.json`);
+    for (let i = 0; i < 5; i++) {
+      if (!fs.existsSync(target)) break;
+      target = path.join(dir, `${String(tsMs).padStart(15, "0")}_${randomUUID().replace(/-/g, "").slice(0, 8)}.json`);
+    }
+    this.writeJsonAtomic(target, event);
+    this.pruneEvents(team);
+    return event;
+  }
+
+  private listEventFiles(team: string): Array<{ name: string; file: string }> {
+    const dir = this.eventsDir(team);
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") return [];
+      throw err;
+    }
+    return entries
+      .filter((name) => !isIgnoredReadEntry(name) && name.endsWith(".json"))
+      .sort()
+      .map((name) => ({ name, file: path.join(dir, name) }));
+  }
+
+  pruneEvents(team: string): string[] {
+    const files = this.listEventFiles(team);
+    if (files.length <= MAX_EVENTS) return [];
+    const removeCount = files.length - MAX_EVENTS;
+    const removed: string[] = [];
+    for (const entry of files.slice(0, removeCount)) {
+      try {
+        fs.unlinkSync(entry.file);
+        removed.push(entry.name);
+      } catch (err) {
+        if (isErrno(err) && err.code === "ENOENT") removed.push(entry.name);
+      }
+    }
+    return removed;
+  }
+
+  listEvents(team: string): EventFile[] {
+    const out: EventFile[] = [];
+    for (const entry of this.listEventFiles(team)) {
+      const event = this.readJsonFile<EventFile>(entry.file);
+      if (event) out.push(event);
+    }
+    return out;
+  }
+}
+
+export function createBotStore(options?: string | StoreOptions): BotStore {
+  return new BotStore(options);
+}
