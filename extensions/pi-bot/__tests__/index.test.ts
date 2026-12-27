@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { BotStore, PiBotError } from "../store.ts";
+import { BotStore } from "../store.ts";
 import type { BotRecord, TeamFile } from "../store.ts";
 import { HcClient } from "../hc-client.ts";
 import { HerdrAppClient } from "../herdr-app-client.ts";
@@ -275,11 +275,12 @@ test("Worker identity via hc get labels injects pi_bot_worker prompt and memory,
   const beforeEvent: any = {
     type: "before_agent_start",
     systemPrompt: "BASE PROMPT",
-    systemPromptOptions: { sections: {} },
+    systemPromptOptions: { sections: { other_extension: "keep me" } },
   };
   for (const handler of mock.handlers.get("before_agent_start") ?? []) {
     handler(beforeEvent, mock.ctx);
   }
+  assert.equal(beforeEvent.systemPromptOptions.sections.other_extension, "keep me");
   const prompt = beforeEvent.systemPromptOptions.sections.pi_bot_worker;
   assert.equal(typeof prompt, "string");
   assert.match(prompt, /pi-bot worker "coder"/);
@@ -446,6 +447,14 @@ test("/bot command parses quoted args, --readonly, multi-word send, aliases, and
   assert.equal(sendCall.options?.resetPairGuard, true);
   assert.equal(sendCall.options?.human, true);
 
+  await handler("send coder Don't edit lockfile", mock.ctx);
+  assert.deepEqual(calls.at(-1)!.input, { to: "coder", body: "Don't edit lockfile" });
+  await handler('send coder "unbalanced quote stays literal', mock.ctx);
+  assert.deepEqual(calls.at(-1)!.input, {
+    to: "coder",
+    body: '"unbalanced quote stays literal',
+  });
+
   await handler("init myteam", mock.ctx);
   assert.deepEqual(calls.at(-1)!.input, { action: "init_team", team: "myteam" });
 
@@ -607,4 +616,594 @@ test("Coordinator watcher debounce, agent_end dedup, <=512B followUp, and sessio
     hcMock.calls.some((args) => args[0] === "kill" || args[0] === "rm"),
     false,
   );
+});
+
+test("workerIdlePoll enforces re-entrancy lock and checks ctx.isIdle after await", async (t) => {
+  const mod = await loadExtensionModule("../index.ts");
+  const register = mod.default;
+  const root = setupTempBotRoot(t, "pi-bot-index-poll-");
+
+  let resolveWake!: (value: any) => void;
+  const pending = new Promise<any>((resolve) => {
+    resolveWake = resolve;
+  });
+  let wakeCalls = 0;
+  const fakeManager: any = {
+    identity: {
+      kind: "worker",
+      team: "default",
+      member: "coder",
+      can_spawn: false,
+      terminal_id: "term_coder",
+    },
+    lastTeam: "default",
+    activeTeam: "default",
+    async discoverIdentity() {
+      return this.identity;
+    },
+    async checkWorkerWake() {
+      wakeCalls++;
+      return pending;
+    },
+    buildStatusBar() {
+      return "🤖 default";
+    },
+    dispose() {},
+  };
+
+  const mock = createPiMock(root);
+  register(mock.pi, { manager: fakeManager, workerPollIntervalMs: 5, enableWatchers: true });
+  for (const handler of mock.handlers.get("session_start") ?? []) {
+    await handler({ type: "session_start", reason: "startup" }, mock.ctx);
+  }
+  await waitFor(() => wakeCalls === 1, 500, "first worker idle poll");
+  await delay(40);
+  assert.equal(wakeCalls, 1, "poll timer must not re-enter while checkWorkerWake is pending");
+
+  resolveWake({ woke: true, content: "wake up worker" });
+  await waitFor(() => mock.sent.length >= 1, 500, "worker wake message");
+  assert.equal(mock.sent[0].message.content, "wake up worker");
+
+  for (const handler of mock.handlers.get("session_shutdown") ?? []) {
+    await handler({ type: "session_shutdown", reason: "quit" }, mock.ctx);
+  }
+});
+
+test("workerIdlePoll post-await ctx.isIdle check suppresses wake when the session became busy", async (t) => {
+  const mod = await loadExtensionModule("../index.ts");
+  const register = mod.default;
+  const root = setupTempBotRoot(t, "pi-bot-index-poll-idle-");
+  let idle = true;
+  let wakeCalls = 0;
+  const fakeManager: any = {
+    identity: {
+      kind: "worker",
+      team: "default",
+      member: "coder",
+      can_spawn: false,
+      terminal_id: "term_coder",
+    },
+    lastTeam: "default",
+    activeTeam: "default",
+    async discoverIdentity() {
+      return this.identity;
+    },
+    async checkWorkerWake() {
+      wakeCalls++;
+      idle = false;
+      return { woke: true, content: "must not be delivered while busy" };
+    },
+    buildStatusBar() {
+      return "🤖 default";
+    },
+    dispose() {},
+  };
+  const mock = createPiMock(root);
+  mock.ctx.isIdle = () => idle;
+  register(mock.pi, { manager: fakeManager, workerPollIntervalMs: 5, enableWatchers: true });
+  for (const handler of mock.handlers.get("session_start") ?? []) {
+    await handler({ type: "session_start", reason: "startup" }, mock.ctx);
+  }
+  await waitFor(() => wakeCalls === 1, 500, "worker idle poll start");
+  await delay(30);
+  assert.equal(wakeCalls, 1);
+  assert.equal(mock.sent.length, 0);
+  for (const handler of mock.handlers.get("session_shutdown") ?? []) {
+    await handler({ type: "session_shutdown", reason: "quit" }, mock.ctx);
+  }
+});
+
+test("workerGeneration guard drops an in-flight worker poll after session_shutdown", async (t) => {
+  const mod = await loadExtensionModule("../index.ts");
+  const register = mod.default;
+  const root = setupTempBotRoot(t, "pi-bot-index-poll-gen-");
+  let resolveWake!: (value: any) => void;
+  const pending = new Promise<any>((resolve) => {
+    resolveWake = resolve;
+  });
+  let wakeCalls = 0;
+  const fakeManager: any = {
+    identity: {
+      kind: "worker",
+      team: "default",
+      member: "coder",
+      can_spawn: false,
+      terminal_id: "term_coder",
+    },
+    lastTeam: "default",
+    activeTeam: "default",
+    async discoverIdentity() {
+      return this.identity;
+    },
+    async checkWorkerWake() {
+      wakeCalls++;
+      return pending;
+    },
+    buildStatusBar() {
+      return "🤖 default";
+    },
+    dispose() {},
+  };
+  const mock = createPiMock(root);
+  register(mock.pi, { manager: fakeManager, workerPollIntervalMs: 5, enableWatchers: true });
+  for (const handler of mock.handlers.get("session_start") ?? []) {
+    await handler({ type: "session_start", reason: "startup" }, mock.ctx);
+  }
+  await waitFor(() => wakeCalls === 1, 500, "in-flight worker poll");
+  for (const handler of mock.handlers.get("session_shutdown") ?? []) {
+    await handler({ type: "session_shutdown", reason: "reload" }, mock.ctx);
+  }
+  resolveWake({ woke: true, content: "stale wake after shutdown" });
+  await delay(30);
+  assert.equal(mock.sent.length, 0);
+});
+
+test("session_start skips team resolution, watcher, and status bar outside herdr-core and aborts mid-startup", async (t) => {
+  const mod = await loadExtensionModule("../index.ts");
+  const register = mod.default;
+  const root = setupTempBotRoot(t, "pi-bot-index-start-");
+  let resolveTeamCalls = 0;
+  let mailboxCalls = 0;
+  let statusBarCalls = 0;
+
+  const outsideManager: any = {
+    identity: {
+      kind: "coordinator",
+      team: "",
+      member: "coordinator",
+      can_spawn: true,
+      terminal_id: null,
+    },
+    lastTeam: "",
+    activeTeam: "",
+    store: {
+      mailboxDir(team: string, member: string) {
+        mailboxCalls++;
+        return path.join(root, `${team}-${member}`);
+      },
+    },
+    async discoverIdentity() {
+      return this.identity;
+    },
+    async resolveTeam() {
+      resolveTeamCalls++;
+      return "default";
+    },
+    buildStatusBar() {
+      statusBarCalls++;
+      return "bar";
+    },
+    dispose() {},
+  };
+  const outsideMock = createPiMock(root);
+  register(outsideMock.pi, { manager: outsideManager, enableWatchers: true, pollIntervalMs: 10 });
+  for (const handler of outsideMock.handlers.get("session_start") ?? []) {
+    await handler({ type: "session_start", reason: "startup" }, outsideMock.ctx);
+  }
+  assert.equal(resolveTeamCalls, 0);
+  assert.equal(mailboxCalls, 0);
+  assert.equal(statusBarCalls, 0);
+  assert.equal(outsideMock.statuses.length, 0);
+
+  // Shutdown while discoverIdentity is still pending.
+  let resolveIdentity!: (value: any) => void;
+  const pendingIdentity = new Promise<any>((resolve) => {
+    resolveIdentity = resolve;
+  });
+  const pendingIdentityManager: any = {
+    identity: {
+      kind: "coordinator",
+      team: "",
+      member: "coordinator",
+      can_spawn: true,
+      terminal_id: "term_coord",
+    },
+    lastTeam: "",
+    activeTeam: "",
+    store: {
+      mailboxDir() {
+        mailboxCalls++;
+        return path.join(root, "never-created");
+      },
+    },
+    async discoverIdentity() {
+      return pendingIdentity;
+    },
+    async resolveTeam() {
+      resolveTeamCalls++;
+      return "default";
+    },
+    buildStatusBar() {
+      statusBarCalls++;
+      return "bar";
+    },
+    dispose() {},
+  };
+  const pendingMock = createPiMock(root);
+  register(pendingMock.pi, { manager: pendingIdentityManager, enableWatchers: true });
+  const startPromise = (async () => {
+    for (const handler of pendingMock.handlers.get("session_start") ?? []) {
+      await handler({ type: "session_start", reason: "startup" }, pendingMock.ctx);
+    }
+  })();
+  await delay(0);
+  for (const handler of pendingMock.handlers.get("session_shutdown") ?? []) {
+    await handler({ type: "session_shutdown", reason: "reload" }, pendingMock.ctx);
+  }
+  resolveIdentity(pendingIdentityManager.identity);
+  await startPromise;
+  assert.equal(resolveTeamCalls, 0);
+  assert.equal(mailboxCalls, 0);
+  assert.equal(statusBarCalls, 0);
+  assert.ok(pendingMock.statuses.every((value) => value === undefined));
+
+  // Shutdown while resolveTeam is still pending.
+  let resolveTeam!: (value: string) => void;
+  const pendingTeam = new Promise<string>((resolve) => {
+    resolveTeam = resolve;
+  });
+  const pendingTeamManager: any = {
+    identity: {
+      kind: "coordinator",
+      team: "",
+      member: "coordinator",
+      can_spawn: true,
+      terminal_id: "term_coord",
+    },
+    lastTeam: "",
+    activeTeam: "",
+    store: {
+      mailboxDir() {
+        mailboxCalls++;
+        return path.join(root, "never-created-team");
+      },
+    },
+    async discoverIdentity() {
+      return this.identity;
+    },
+    async resolveTeam() {
+      resolveTeamCalls++;
+      return pendingTeam;
+    },
+    buildStatusBar() {
+      statusBarCalls++;
+      return "bar";
+    },
+    dispose() {},
+  };
+  const teamMock = createPiMock(root);
+  register(teamMock.pi, { manager: pendingTeamManager, enableWatchers: true });
+  const teamStartPromise = (async () => {
+    for (const handler of teamMock.handlers.get("session_start") ?? []) {
+      await handler({ type: "session_start", reason: "startup" }, teamMock.ctx);
+    }
+  })();
+  await delay(0);
+  for (const handler of teamMock.handlers.get("session_shutdown") ?? []) {
+    await handler({ type: "session_shutdown", reason: "reload" }, teamMock.ctx);
+  }
+  resolveTeam("default");
+  await teamStartPromise;
+  assert.equal(resolveTeamCalls, 1);
+  assert.equal(mailboxCalls, 0);
+  assert.equal(statusBarCalls, 0);
+  assert.ok(teamMock.statuses.every((value) => value === undefined));
+});
+
+test("/bot inbox/status/tasks/stop/close-team render rich output and status starts coordinator watcher", async (t) => {
+  const mod = await loadExtensionModule("../index.ts");
+  const register = mod.default;
+  const root = setupTempBotRoot(t, "pi-bot-index-rich-");
+  const calls: Array<{ method: string; input: any }> = [];
+  const mailboxCalls: Array<[string, string]> = [];
+  let inboxMessages: any[] = [];
+  const fakeManager: any = {
+    identity: {
+      kind: "coordinator",
+      team: "default",
+      member: "coordinator",
+      can_spawn: true,
+      terminal_id: "term_coord",
+    },
+    lastTeam: "default",
+    activeTeam: "default",
+    store: {
+      mailboxDir(team: string, member: string) {
+        mailboxCalls.push([team, member]);
+        return path.join(root, `mailbox-${team}-${member}`);
+      },
+    },
+    async discoverIdentity() {
+      return this.identity;
+    },
+    async resolveTeam() {
+      return "default";
+    },
+    async manage(input: any) {
+      calls.push({ method: "manage", input });
+      if (input.action === "status") {
+        return {
+          ok: true,
+          action: "status",
+          team: "default",
+          gui_mode: "herdr_app",
+          bots: [
+            {
+              name: "coder",
+              status: "live",
+              role: "builder",
+              current_task_id: "tsk_11112222",
+              worktree_path: "/wt/coder",
+            },
+            { name: "tester", status: "finished", role: "qa" },
+          ],
+          tasks_summary: { pending: 1 },
+        };
+      }
+      if (input.action === "stop") {
+        return {
+          ok: true,
+          action: "stop",
+          team: "default",
+          bot: { name: input.name, status: "stopped" },
+          retained_worktrees: [
+            { bot: input.name, worktree_path: "/wt/dirty", dirty: true, diff_stat: "1 file changed" },
+          ],
+        };
+      }
+      if (input.action === "close_team") {
+        return {
+          ok: true,
+          action: "close_team",
+          team: "default",
+          bots: [],
+          retained_worktrees: [
+            { bot: "coder", worktree_path: "/wt/keep", cleanup_error: "dirty worktree" },
+          ],
+        };
+      }
+      return { ok: true, action: input.action, team: "default" };
+    },
+    async task(input: any) {
+      calls.push({ method: "task", input });
+      return {
+        ok: true,
+        action: "list",
+        team: "default",
+        tasks: [
+          {
+            id: "tsk_11112222",
+            status: "pending",
+            assignee: "coder",
+            title: "Build core",
+            depends_on: ["tsk_aaaa0001", "tsk_bbbb0002"],
+          },
+        ],
+      };
+    },
+    async send() {
+      return {
+        ok: true,
+        team: "default",
+        message_ids: [],
+        thread_id: "thr_1",
+        hop: 1,
+        delivery: "queued_coordinator",
+      };
+    },
+    async inbox() {
+      calls.push({ method: "inbox", input: {} });
+      return {
+        ok: true,
+        team: "default",
+        member: "coordinator",
+        messages: inboxMessages,
+        marked_read_count: 0,
+        remaining_unread: 2,
+      };
+    },
+    buildStatusBar() {
+      return "🤖 default";
+    },
+    dispose() {},
+  };
+
+  const mock = createPiMock(root);
+  register(mock.pi, { manager: fakeManager, enableWatchers: true, pollIntervalMs: 1000 });
+  const handler = mock.commands.get("bot").handler;
+
+  await handler("status", mock.ctx);
+  const statusText = mock.notifications.at(-1)?.text ?? "";
+  assert.match(statusText, /worktree=\/wt\/coder/);
+  assert.match(statusText, /task=tsk_11112222/);
+  assert.ok(mailboxCalls.some(([team, member]) => team === "default" && member === "coordinator"));
+
+  await handler("tasks", mock.ctx);
+  assert.match(mock.notifications.at(-1)?.text ?? "", /deps=tsk_aaaa0001,tsk_bbbb0002/);
+
+  inboxMessages = [
+    {
+      id: "msg_12345678-1234-abcd-ef00-1234567890ab",
+      from_member: "coder",
+      type: "task",
+      task_id: "tsk_11112222",
+      body: "line one\n   line two with   spaces",
+      truncated: true,
+    },
+  ];
+  await handler("inbox", mock.ctx);
+  const inboxText = mock.notifications.at(-1)?.text ?? "";
+  assert.match(inboxText, /Inbox: 1 message\(s\), 2 unread remaining/);
+  assert.match(
+    inboxText,
+    /msg_12345678-1234-abcd-ef00-1234567890ab from=coder type=task task=tsk_11112222 :: line one line two with spaces \[truncated\]/,
+  );
+
+  await handler("stop coder", mock.ctx);
+  assert.match(mock.notifications.at(-1)?.text ?? "", /Retained worktrees: coder@\/wt\/dirty/);
+
+  await handler("close-team", mock.ctx);
+  assert.match(
+    mock.notifications.at(-1)?.text ?? "",
+    /Retained worktrees: coder@\/wt\/keep \(dirty worktree\)/,
+  );
+
+  for (const closeHandler of mock.handlers.get("session_shutdown") ?? []) {
+    await closeHandler({ type: "session_shutdown", reason: "quit" }, mock.ctx);
+  }
+});
+
+test("/bot rejects unknown flags/extra args and formats PiBotError with its code", async (t) => {
+  const mod = await loadExtensionModule("../index.ts");
+  const register = mod.default;
+  const root = setupTempBotRoot(t, "pi-bot-index-args-");
+  const calls: Array<{ method: string; input: any }> = [];
+  const fakeManager: any = {
+    identity: {
+      kind: "coordinator",
+      team: "default",
+      member: "coordinator",
+      can_spawn: true,
+      terminal_id: "term_coord",
+    },
+    lastTeam: "default",
+    activeTeam: "default",
+    store: { mailboxDir: () => path.join(root, "mailbox") },
+    async discoverIdentity() {
+      return this.identity;
+    },
+    async manage(input: any) {
+      calls.push({ method: "manage", input });
+      return { ok: true, action: input.action, team: "default" };
+    },
+    async task(input: any) {
+      calls.push({ method: "task", input });
+      return { ok: true, action: input.action, team: "default", tasks: [] };
+    },
+    async send() {
+      calls.push({ method: "send", input: {} });
+      return { ok: true, team: "default", message_ids: [], thread_id: "thr", hop: 1, delivery: "queued" };
+    },
+    async inbox() {
+      calls.push({ method: "inbox", input: {} });
+      const extManager = await loadExtensionModule("../manager.ts");
+      const ExtPiBotError = extManager.PiBotError;
+      throw new ExtPiBotError("Loop guard stopped delivery", "loop_guard_triggered");
+    },
+    buildStatusBar() {
+      return "🤖 default";
+    },
+    dispose() {},
+  };
+  const mock = createPiMock(root);
+  register(mock.pi, { manager: fakeManager, enableWatchers: false });
+  const handler = mock.commands.get("bot").handler;
+
+  const invalidCases: Array<[string, RegExp]> = [
+    ["status extra", /Unexpected argument for \/bot status: extra/],
+    ["init team extra", /Unexpected argument for \/bot init: extra/],
+    ["start coder --bogus", /Unknown start option: --bogus/],
+    ["start coder --profile", /--profile requires a value/],
+    ["start", /Usage: \/bot start/],
+    ["tasks extra", /Unexpected argument for \/bot tasks: extra/],
+    ["inbox extra", /Unexpected argument for \/bot inbox: extra/],
+    ["focus", /Usage: \/bot focus/],
+    ["focus coder extra", /Unexpected argument for \/bot focus: extra/],
+    ["stop", /Usage: \/bot stop/],
+    ["stop coder --bogus", /Unknown stop option: --bogus/],
+    ["close-team extra", /Unexpected argument for \/bot close-team: extra/],
+    ["destroy extra", /Unexpected argument for \/bot destroy: extra/],
+  ];
+  for (const [command, pattern] of invalidCases) {
+    const before = calls.length;
+    await handler(command, mock.ctx);
+    assert.equal(mock.notifications.at(-1)?.level, "error", command);
+    assert.match(mock.notifications.at(-1)?.text ?? "", pattern, command);
+    assert.equal(calls.length, before, `no manager call for ${command}`);
+  }
+
+  await handler("inbox", mock.ctx);
+  assert.equal(mock.notifications.at(-1)?.level, "error");
+  assert.equal(
+    mock.notifications.at(-1)?.text,
+    "loop_guard_triggered: Loop guard stopped delivery",
+  );
+});
+
+test("tool execute forwards AbortSignal to bot_send and bot_task returns structured content", async (t) => {
+  const mod = await loadExtensionModule("../index.ts");
+  const register = mod.default;
+  const root = setupTempBotRoot(t, "pi-bot-index-tools-");
+  const calls: Array<{ method: string; input: any; options?: any }> = [];
+  const fakeManager: any = {
+    identity: {
+      kind: "coordinator",
+      team: "default",
+      member: "coordinator",
+      can_spawn: true,
+      terminal_id: "term_coord",
+    },
+    lastTeam: "default",
+    activeTeam: "default",
+    store: { mailboxDir: () => path.join(root, "mailbox") },
+    async discoverIdentity() {
+      return this.identity;
+    },
+    async task(input: any) {
+      calls.push({ method: "task", input });
+      return { ok: true, action: input.action, team: "default", tasks: [] };
+    },
+    async send(input: any, options: any) {
+      calls.push({ method: "send", input, options });
+      return {
+        ok: true,
+        team: "default",
+        message_ids: [],
+        thread_id: "thr",
+        hop: 1,
+        delivery: "queued_coordinator",
+      };
+    },
+    buildStatusBar() {
+      return "🤖 default";
+    },
+    dispose() {},
+  };
+  const mock = createPiMock(root);
+  register(mock.pi, { manager: fakeManager, enableWatchers: false });
+
+  const controller = new AbortController();
+  const taskResult = await mock.tools
+    .get("bot_task")
+    .execute("call-task", { action: "list" }, controller.signal, undefined, mock.ctx);
+  assert.deepEqual(calls.at(-1), { method: "task", input: { action: "list" } });
+  assert.deepEqual(JSON.parse(taskResult.content[0].text), taskResult.structuredContent);
+
+  const sendResult = await mock.tools
+    .get("bot_send")
+    .execute("call-send", { to: "coder", body: "hello" }, controller.signal, undefined, mock.ctx);
+  assert.equal(calls.at(-1)?.method, "send");
+  assert.deepEqual(calls.at(-1)?.input, { to: "coder", body: "hello" });
+  assert.equal(calls.at(-1)?.options?.signal, controller.signal);
+  assert.deepEqual(JSON.parse(sendResult.content[0].text), sendResult.structuredContent);
 });

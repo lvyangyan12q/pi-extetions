@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -10,6 +11,7 @@ import {
   validateBotName,
   validateMemberName,
   validateTaskId,
+  MAX_MESSAGE_BODY_BYTES,
   utf8ByteLength,
   sliceUtf8ByBytes,
   isInside,
@@ -266,6 +268,10 @@ function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function defaultBotRoot(): string {
+  return path.resolve(path.join(os.homedir(), ".pi", "bots"));
+}
+
 function nowIsoFromMs(ms: number): string {
   return new Date(ms).toISOString();
 }
@@ -322,6 +328,8 @@ export class PiBotManager {
   identityRetryDelayMs: number;
   identityRetryAttempts: number;
   private workerWakeStates: Map<string, { attempts: number; next_allowed_at: number; alerted?: boolean }>;
+  private identityInFlight: Promise<ManagerIdentity> | null;
+  private workerIdleHcInFlight: boolean;
   private lastTeam: string;
 
   constructor(options: PiBotManagerOptions = {}) {
@@ -346,6 +354,8 @@ export class PiBotManager {
     this.identityRetryDelayMs = options.identityRetryDelayMs ?? 100;
     this.identityRetryAttempts = options.identityRetryAttempts ?? 10;
     this.workerWakeStates = new Map();
+    this.identityInFlight = null;
+    this.workerIdleHcInFlight = false;
     this.lastTeam = "";
   }
 
@@ -368,6 +378,17 @@ export class PiBotManager {
 
   async discoverIdentity(): Promise<ManagerIdentity> {
     if (this.identity) return this.identity;
+    if (this.identityInFlight) return this.identityInFlight;
+    const request = this.discoverIdentityInternal();
+    this.identityInFlight = request;
+    try {
+      return await request;
+    } finally {
+      if (this.identityInFlight === request) this.identityInFlight = null;
+    }
+  }
+
+  private async discoverIdentityInternal(): Promise<ManagerIdentity> {
     const terminalId = this.terminalId ?? this.env.HC_TERMINAL_ID ?? null;
     if (!terminalId) {
       this.identity = {
@@ -379,59 +400,83 @@ export class PiBotManager {
       };
       return this.identity;
     }
+    let info: HcTerminalInfo;
     try {
-      const info = await this.hc.get(terminalId);
-      const labels = info.labels ?? {};
-      if (
-        labels.pi_bot_managed === "true" &&
-        typeof labels.pi_bot_team === "string" &&
-        typeof labels.pi_bot_name === "string"
-      ) {
-        const team = labels.pi_bot_team;
-        const name = labels.pi_bot_name;
-        let coreId: string | undefined;
-        try {
-          const status = await this.hc.serverStatus();
-          coreId = status.core.id;
-        } catch {
-          coreId = undefined;
-        }
-        let record: BotRecord | null = null;
-        let teamFile = this.store.readTeam(team);
-        record = teamFile?.bots?.[name] ?? null;
-        for (
-          let i = 0;
-          record && record.status === "starting" && i < this.identityRetryAttempts;
-          i++
-        ) {
-          await delayMs(this.identityRetryDelayMs);
-          teamFile = this.store.readTeam(team);
-          record = teamFile?.bots?.[name] ?? null;
-        }
-        const verified = Boolean(record && (!coreId || record.core_id === coreId));
-        this.identity = {
-          kind: "worker",
-          team,
-          member: name,
-          role: record?.role ?? labels.pi_bot_role ?? name,
-          can_spawn: verified && record?.can_spawn === true,
-          terminal_id: terminalId,
-          core_id: coreId,
-          profile: record?.profile ?? null,
-        };
-        return this.identity;
-      }
-    } catch {
-      // Outside herdr-core or unmanaged terminal: default to Coordinator identity.
+      info = await this.hc.get(terminalId);
+    } catch (err) {
+      this.identity = null;
+      if (err instanceof PiBotError) throw err;
+      throw new PiBotError(
+        `Failed to verify terminal identity: ${err instanceof Error ? err.message : String(err)}`,
+        "gate_failed",
+      );
     }
-    this.identity = {
-      kind: "coordinator",
-      team: "",
-      member: "coordinator",
-      can_spawn: true,
-      terminal_id: terminalId,
-    };
-    return this.identity;
+    const labels = info.labels ?? {};
+    if (labels.pi_bot_managed !== "true") {
+      this.identity = {
+        kind: "coordinator",
+        team: "",
+        member: "coordinator",
+        can_spawn: true,
+        terminal_id: terminalId,
+      };
+      return this.identity;
+    }
+    const team = labels.pi_bot_team;
+    const name = labels.pi_bot_name;
+    if (typeof team !== "string" || !team || typeof name !== "string" || !name) {
+      this.identity = null;
+      throw new PiBotError("Managed worker terminal is missing pi_bot_team/pi_bot_name labels", "gate_failed");
+    }
+    try {
+      const labelRoot = typeof labels.pi_bot_root === "string" ? labels.pi_bot_root.trim() : "";
+      const envRoot = this.env.PI_BOT_ROOT?.trim();
+      if (
+        labelRoot &&
+        path.isAbsolute(labelRoot) &&
+        !envRoot &&
+        path.resolve(this.store.root) !== path.resolve(labelRoot)
+      ) {
+        this.store = new BotStore({ root: path.resolve(labelRoot), now: this.now });
+      }
+      const status = await this.hc.serverStatus();
+      const coreId = status.core.id;
+      if (!coreId) {
+        throw new PiBotError("hc server status response missing core.id", "gate_failed");
+      }
+      let teamFile = this.store.readTeam(team);
+      let record = teamFile?.bots?.[name] ?? null;
+      for (
+        let i = 0;
+        record && record.status === "starting" && i < this.identityRetryAttempts;
+        i++
+      ) {
+        await delayMs(this.identityRetryDelayMs);
+        teamFile = this.store.readTeam(team);
+        record = teamFile?.bots?.[name] ?? null;
+      }
+      const verified = Boolean(coreId && record && record.core_id === coreId);
+      const identity: ManagerIdentity = {
+        kind: "worker",
+        team,
+        member: name,
+        role: record?.role ?? labels.pi_bot_role ?? name,
+        can_spawn: verified && record?.can_spawn === true,
+        terminal_id: terminalId,
+        core_id: coreId,
+        profile: record?.profile ?? null,
+      };
+      this.identity = identity;
+      this.lastTeam = team;
+      return identity;
+    } catch (err) {
+      this.identity = null;
+      if (err instanceof PiBotError) throw err;
+      throw new PiBotError(
+        `Failed to verify worker identity: ${err instanceof Error ? err.message : String(err)}`,
+        "gate_failed",
+      );
+    }
   }
 
   setIdentity(identity: ManagerIdentity): void {
@@ -443,22 +488,10 @@ export class PiBotManager {
     return this.lastTeam || this.identity?.team || "";
   }
 
-  isWorker(): boolean {
-    return this.identity?.kind === "worker";
-  }
-
-  isCoordinator(): boolean {
-    return !this.identity || this.identity.kind === "coordinator";
-  }
-
-  private async deny(code: string, message: string): Promise<never> {
-    throw new PiBotError(message, code);
-  }
-
   private async requireCoordinator(action: string): Promise<ManagerIdentity> {
     const identity = await this.getIdentity();
     if (identity.kind !== "coordinator") {
-      await this.deny("permission_denied", `Only Coordinator may perform ${action}`);
+      throw new PiBotError(`Only Coordinator may perform ${action}`, "permission_denied");
     }
     return identity;
   }
@@ -466,7 +499,10 @@ export class PiBotManager {
   private async requireSpawnPrivilege(action: string): Promise<ManagerIdentity> {
     const identity = await this.getIdentity();
     if (identity.kind === "worker" && !identity.can_spawn) {
-      await this.deny("permission_denied", `Worker ${identity.member} is not authorized for ${action}`);
+      throw new PiBotError(
+        `Worker ${identity.member} is not authorized for ${action}`,
+        "permission_denied",
+      );
     }
     return identity;
   }
@@ -484,7 +520,7 @@ export class PiBotManager {
           "permission_denied",
         );
       }
-      if (identity.kind === "coordinator") {
+      if (identity.kind === "coordinator" && this.store.readTeam(explicit)) {
         identity.team = explicit;
         this.lastTeam = explicit;
       }
@@ -501,7 +537,10 @@ export class PiBotManager {
       const session = this.store.readSession(terminalId);
       if (session?.active_team) {
         try {
-          if (validateTeamName(session.active_team) === session.active_team) {
+          if (
+            validateTeamName(session.active_team) === session.active_team &&
+            this.store.readTeam(session.active_team)
+          ) {
             identity.team = session.active_team;
             this.lastTeam = session.active_team;
             return session.active_team;
@@ -542,8 +581,10 @@ export class PiBotManager {
       return cwdMatches[0];
     }
     if (options.forInit) {
-      identity.team = "default";
-      this.lastTeam = "default";
+      if (this.store.readTeam("default")) {
+        identity.team = "default";
+        this.lastTeam = "default";
+      }
       return "default";
     }
     const listed = known.length > 0 ? known.join(", ") : "(none)";
@@ -563,6 +604,15 @@ export class PiBotManager {
   dashboardArgv(team: string): string[] {
     const dashboardPath = fileURLToPath(new URL("./dashboard.ts", import.meta.url));
     return ["node", dashboardPath, "--team", team, "--root", this.store.root];
+  }
+
+  private async labelControlTerminal(terminalId: string | null | undefined, team: string): Promise<void> {
+    if (!terminalId) return;
+    try {
+      await this.hc.label(terminalId, { pi_bot_managed: "true", pi_bot_team: team });
+    } catch {
+      // Best-effort control terminal ownership label.
+    }
   }
 
   private async resolveGuiSpace(
@@ -623,6 +673,7 @@ export class PiBotManager {
       if (!spaceId) {
         return headless("herdr_app_unavailable");
       }
+      await this.labelControlTerminal(terminalId, team);
       return {
         mode: "herdr_app",
         space_id: spaceId,
@@ -758,14 +809,18 @@ export class PiBotManager {
     if (!teamFile) return;
     const ls = await this.hc.ls();
     const terminals = ls.terminals ?? [];
-    const dead: Array<{ name: string; reason: string }> = [];
+    const dead: Array<{ name: string; reason: string; terminal_id: string | null }> = [];
 
     for (const bot of Object.values(teamFile.bots)) {
       if (skipNames.has(bot.name)) continue;
       if (bot.status !== "live" && bot.status !== "starting") continue;
+      if (bot.status === "starting" && !bot.terminal_id) {
+        const createdAt = Date.parse(bot.created_at);
+        if (Number.isFinite(createdAt) && this.nowMs() - createdAt < 30_000) continue;
+      }
       const terminalId = bot.terminal_id;
       if (!terminalId) {
-        dead.push({ name: bot.name, reason: "missing terminal_id" });
+        dead.push({ name: bot.name, reason: "missing terminal_id", terminal_id: null });
         continue;
       }
       const found = terminals.find(
@@ -775,44 +830,67 @@ export class PiBotManager {
           (typeof t.address === "string" && t.address === terminalId),
       );
       if (!found) {
-        dead.push({ name: bot.name, reason: "terminal not found in hc ls" });
+        dead.push({
+          name: bot.name,
+          reason: "terminal not found in hc ls",
+          terminal_id: terminalId,
+        });
         continue;
       }
       if (typeof found.state === "string" && found.state !== "live") {
-        dead.push({ name: bot.name, reason: `terminal state is ${found.state}` });
+        dead.push({
+          name: bot.name,
+          reason: `terminal state is ${found.state}`,
+          terminal_id: terminalId,
+        });
         continue;
       }
       let labels = found.labels;
-      if (!labels || typeof labels !== "object") {
+      if (!labels || typeof labels !== "object" || !("pi_bot_managed" in labels)) {
         try {
           const detail = await this.hc.get(found.address ?? terminalId);
           labels = detail.labels;
         } catch (err) {
           if (err instanceof PiBotError && (err.code === "not_found" || err.code === "finished")) {
-            dead.push({ name: bot.name, reason: "hc get missing terminal" });
+            dead.push({
+              name: bot.name,
+              reason: "hc get missing terminal",
+              terminal_id: terminalId,
+            });
             continue;
           }
           throw err;
         }
       }
       if (!labels || labels.pi_bot_managed !== "true" || labels.pi_bot_team !== team) {
-        dead.push({ name: bot.name, reason: "managed ownership labels mismatch" });
+        dead.push({
+          name: bot.name,
+          reason: "managed ownership labels mismatch",
+          terminal_id: terminalId,
+        });
       }
     }
 
     if (dead.length === 0) return;
-    const deadMap = new Map(dead.map((d) => [d.name, d.reason]));
+    const transitioned: Array<{ name: string; reason: string; terminal_id: string | null }> = [];
     this.store.updateTeam(team, (current) => {
       if (!current) return teamFile;
       const bots = { ...current.bots };
-      for (const [name] of deadMap) {
-        const bot = bots[name];
+      for (const entry of dead) {
+        const bot = bots[entry.name];
         if (!bot) continue;
-        bots[name] = { ...bot, status: "crashed" };
+        if (
+          (bot.status !== "live" && bot.status !== "starting") ||
+          bot.terminal_id !== entry.terminal_id
+        ) {
+          continue;
+        }
+        bots[entry.name] = { ...bot, status: "crashed" };
+        transitioned.push(entry);
       }
       return { ...current, bots, updated_at: this.nowIso() };
     });
-    for (const entry of dead) {
+    for (const entry of transitioned) {
       await this.blockTasksAndAlert(team, entry.name, entry.reason);
     }
   }
@@ -885,7 +963,20 @@ export class PiBotManager {
         control_terminal_id: gui?.control_terminal_id ?? null,
         managed: true,
         cwd,
-        bots: {},
+        bots: (() => {
+          const preserved: Record<string, BotRecord> = {};
+          if (current && current.status === "closed") {
+            for (const [botName, bot] of Object.entries(current.bots ?? {})) {
+              if (
+                (bot.status === "stopped" || bot.status === "crashed") &&
+                bot.worktree_path !== null
+              ) {
+                preserved[botName] = { ...bot };
+              }
+            }
+          }
+          return preserved;
+        })(),
         pair_guard_reset_at: {},
         created_at: ts,
         updated_at: ts,
@@ -1011,6 +1102,16 @@ export class PiBotManager {
     if (!currentTeam || currentTeam.status !== "active") {
       throw new PiBotError(`Team ${team} is not active; run init_team first`, "invalid_input");
     }
+    if (currentTeam.core_id !== coreId) {
+      throw new PiBotError(
+        `Team ${team} core_id ${currentTeam.core_id} does not match live core ${coreId}; reconcile the team first`,
+        "invalid_input",
+      );
+    }
+    if (caller.kind === "coordinator") {
+      caller.team = team;
+      this.lastTeam = team;
+    }
     const mode = input.mode ?? profile?.mode ?? "edit";
     if (mode !== "readonly" && mode !== "edit") {
       throw new PiBotError(`Invalid mode: ${String(mode)}`, "invalid_input");
@@ -1094,18 +1195,37 @@ export class PiBotManager {
     let createdWorktree: CreatedWorktree | null = null;
     let runResult: { terminal_id: string };
     const rollbackPlaceholder = async (): Promise<void> => {
+      let worktreeRemovalFailed = false;
       if (createdWorktree) {
         try {
-          await removeWorktreeExplicit(createdWorktree.worktree_path, createdWorktree.repo_root);
+          const cleanup = await removeWorktreeExplicit(
+            createdWorktree.worktree_path,
+            createdWorktree.repo_root,
+          );
+          worktreeRemovalFailed = !cleanup.removed;
         } catch {
-          // best-effort worktree rollback
+          worktreeRemovalFailed = true;
         }
       }
       this.store.updateTeam(team, (current) => {
         if (!current) return current as unknown as TeamFile;
         const bots = { ...current.bots };
         const bot = bots[name];
-        if (bot && bot.status === "starting" && bot.terminal_id === null) delete bots[name];
+        if (bot) {
+          if (worktreeRemovalFailed && createdWorktree) {
+            bots[name] = {
+              ...bot,
+              status: "crashed",
+              worktree_path: bot.worktree_path ?? createdWorktree.worktree_path,
+              child_cwd: bot.child_cwd ?? createdWorktree.child_cwd,
+              base_head: bot.base_head ?? createdWorktree.base_head,
+              repo_root: bot.repo_root ?? createdWorktree.repo_root,
+              isolation: "worktree",
+            };
+          } else if (bot.status === "starting" && bot.terminal_id === null) {
+            delete bots[name];
+          }
+        }
         return { ...current, bots, updated_at: this.nowIso() };
       });
     };
@@ -1142,6 +1262,10 @@ export class PiBotManager {
         pi_bot_name: name,
         pi_bot_role: roleSlug(role),
       };
+      const resolvedStoreRoot = path.resolve(this.store.root);
+      if (resolvedStoreRoot !== defaultBotRoot()) {
+        labels.pi_bot_root = resolvedStoreRoot;
+      }
       if (teamFileReserved.space_id) labels["herdr.space"] = teamFileReserved.space_id;
 
       runResult = await this.hc.run({
@@ -1155,7 +1279,7 @@ export class PiBotManager {
       await rollbackPlaceholder();
       this.appendEventSafe(team, {
         kind: "bot",
-        actor: "coordinator",
+        actor: caller.member,
         target: name,
         task_id: null,
         summary: { action: "start_failed", error: err instanceof Error ? err.message : String(err) },
@@ -1179,7 +1303,7 @@ export class PiBotManager {
       });
       this.appendEventSafe(team, {
         kind: "bot",
-        actor: "coordinator",
+        actor: caller.member,
         target: name,
         task_id: null,
         summary: { action: "start", terminal_id: runResult.terminal_id, hc_name: hcName },
@@ -1208,7 +1332,14 @@ export class PiBotManager {
     teamFile: TeamFile,
     bot: BotRecord,
   ): Promise<{ ok: true; info: HcTerminalInfo } | { ok: false; reason: string }> {
-    if (!teamFile.managed || !bot.managed || bot.core_id !== teamFile.core_id) {
+    const gate = await this.hc.assertGate();
+    const liveCoreId = gate.core.id;
+    if (
+      !teamFile.managed ||
+      !bot.managed ||
+      bot.core_id !== teamFile.core_id ||
+      bot.core_id !== liveCoreId
+    ) {
       throw new PiBotError(
         `Ownership check failed for bot ${bot.name}: managed/core_id mismatch`,
         "permission_denied",
@@ -1230,7 +1361,8 @@ export class PiBotManager {
     if (
       !labels ||
       labels.pi_bot_managed !== "true" ||
-      labels.pi_bot_team !== team
+      labels.pi_bot_team !== team ||
+      labels.pi_bot_name !== bot.name
     ) {
       throw new PiBotError(
         `Ownership check failed for bot ${bot.name}: terminal labels do not match`,
@@ -1242,10 +1374,16 @@ export class PiBotManager {
 
   async killAndRemoveTerminal(terminalId: string): Promise<void> {
     if (!terminalId) return;
-    await this.hc.kill(terminalId);
+    try {
+      await this.hc.kill(terminalId);
+    } catch (err) {
+      if (!(err instanceof PiBotError && (err.code === "not_found" || err.code === "finished"))) {
+        throw err;
+      }
+    }
     const deadline = Date.now() + this.killWaitTimeoutMs;
+    let finishedOrMissing = false;
     for (;;) {
-      let finishedOrMissing = false;
       try {
         const info = await this.hc.get(terminalId);
         const state = typeof info.state === "string" ? info.state : "";
@@ -1262,6 +1400,9 @@ export class PiBotManager {
       if (remaining <= 0) break;
       await delayMs(Math.max(1, Math.min(this.killPollIntervalMs, remaining)));
     }
+    if (!finishedOrMissing) {
+      throw new PiBotError(`Timed out waiting for terminal ${terminalId} to finish`, "timeout");
+    }
     try {
       await this.hc.rm(terminalId);
     } catch (err) {
@@ -1272,8 +1413,16 @@ export class PiBotManager {
     }
   }
 
-  private assertRecordOwnership(teamFile: TeamFile, bot: BotRecord): void {
-    if (!teamFile.managed || !bot.managed || bot.core_id !== teamFile.core_id) {
+  private assertRecordOwnership(
+    teamFile: TeamFile,
+    bot: BotRecord,
+    allowHistoricalCore: boolean = false,
+  ): void {
+    if (
+      !teamFile.managed ||
+      !bot.managed ||
+      (!allowHistoricalCore && bot.core_id !== teamFile.core_id)
+    ) {
       throw new PiBotError(
         `Ownership check failed for bot ${bot.name}: managed/core_id mismatch`,
         "permission_denied",
@@ -1308,7 +1457,7 @@ export class PiBotManager {
   private async stopSingleBot(
     team: string,
     name: string,
-    options: { removeWorktree?: boolean } = {},
+    options: { removeWorktree?: boolean; actor?: string } = {},
   ): Promise<{
     bot: BotRecord;
     retained_worktrees: NonNullable<BotManageResult["retained_worktrees"]>;
@@ -1333,7 +1482,7 @@ export class PiBotManager {
     if (bot.status === "stopped" || bot.status === "crashed") {
       let clearFields = false;
       if (removeRequested) {
-        this.assertRecordOwnership(teamFile, bot);
+        this.assertRecordOwnership(teamFile, bot, true);
         if (bot.worktree_path) {
           let cleanup: WorktreeCleanupResult;
           try {
@@ -1404,7 +1553,7 @@ export class PiBotManager {
     });
     this.appendEventSafe(team, {
       kind: "bot",
-      actor: "coordinator",
+      actor: options.actor ?? "coordinator",
       target: name,
       task_id: null,
       summary: {
@@ -1418,7 +1567,7 @@ export class PiBotManager {
   }
 
   async stopBot(input: BotManageInput): Promise<BotManageResult> {
-    await this.requireSpawnPrivilege("bot_manage[stop]");
+    const caller = await this.requireSpawnPrivilege("bot_manage[stop]");
     if (input.remove_worktree === true && (!input.name || input.name === "all")) {
       throw new PiBotError(
         "remove_worktree is only allowed with stop for a single named bot",
@@ -1428,6 +1577,8 @@ export class PiBotManager {
     await this.hc.assertGate();
     const team = await this.resolveTeam(input.team);
     if (!input.name) throw new PiBotError("stop requires name or 'all'", "invalid_input");
+    this.lastTeam = team;
+    if (caller.kind === "coordinator") caller.team = team;
     const stopped: Record<string, unknown>[] = [];
     const retained: NonNullable<BotManageResult["retained_worktrees"]> = [];
     if (input.name === "all") {
@@ -1437,6 +1588,7 @@ export class PiBotManager {
         if (bot.status === "live" || bot.status === "starting") {
           const outcome = await this.stopSingleBot(team, bot.name, {
             removeWorktree: false,
+            actor: caller.member,
           });
           stopped.push(this.botView(team, outcome.bot));
           retained.push(...outcome.retained_worktrees);
@@ -1453,6 +1605,7 @@ export class PiBotManager {
     }
     const outcome = await this.stopSingleBot(team, input.name, {
       removeWorktree: input.remove_worktree,
+      actor: caller.member,
     });
     return {
       ok: true,
@@ -1531,6 +1684,7 @@ export class PiBotManager {
             updated_at: ts,
           };
         });
+        await this.labelControlTerminal(terminalId, team);
         await this.relabelLiveBotsSpace(team, spaceId);
         created = true;
       }
@@ -1566,10 +1720,15 @@ export class PiBotManager {
             updated_at: ts,
           };
         });
+        await this.labelControlTerminal(newTerminalId, team);
         try {
-          await this.herdrApp.tabSelect(newTabId);
-        } catch {
-          // The new tab was persisted; focus is best-effort if the window is racing.
+          const selectResult = await this.herdrApp.tabSelect(newTabId);
+          if (selectResult.available === false || selectResult.ok === false) {
+            return fail(String(selectResult.detail ?? selectResult.reason ?? "herdr_app_unavailable"));
+          }
+        } catch (err) {
+          if (err instanceof PiBotError && err.code === "invalid_input") throw err;
+          return fail(err instanceof Error ? err.message : String(err));
         }
         return { ok: true, teamFile: currentTeam };
       };
@@ -1609,8 +1768,11 @@ export class PiBotManager {
           if (!recreated.ok) return recreated.result;
           return { ok: true, teamFile: recreated.teamFile, created };
         }
-        if (!selected && selectError instanceof PiBotError && selectError.code === "invalid_input") {
-          throw selectError;
+        if (!selected) {
+          if (selectError instanceof PiBotError && selectError.code === "invalid_input") {
+            throw selectError;
+          }
+          return fail(selectError instanceof Error ? selectError.message : "tabSelect failed");
         }
       } else if (currentTeam.space_id) {
         try {
@@ -1649,8 +1811,14 @@ export class PiBotManager {
       };
     }
     validateBotName(name);
+    if (teamFile.status !== "active") {
+      throw new PiBotError(`Team ${team} is not active`, "invalid_input");
+    }
     const bot = teamFile.bots[name];
     if (!bot) throw new PiBotError(`Bot not found: ${name}`, "not_found");
+    if (bot.status !== "live") {
+      throw new PiBotError(`Bot ${name} is not live (status: ${bot.status})`, "invalid_input");
+    }
     if (!bot.terminal_id) {
       return {
         ok: false,
@@ -1716,23 +1884,38 @@ export class PiBotManager {
           retained.push(...outcome.retained_worktrees);
         }
       }
-      const { terminalId } = await this.discoverCoreAndTerminal();
-      void terminalId;
+      const { coreId: liveCoreId } = await this.discoverCoreAndTerminal();
+      let controlCleanupNeeded = false;
       if (teamFile.managed && teamFile.space_id) {
         try {
           const result = await this.herdrApp.spaceClose(teamFile.space_id);
-          if (result.available === false) {
-            // degrade silently; space may already be closed
+          if (result.available === false) controlCleanupNeeded = true;
+        } catch (err) {
+          if (err instanceof PiBotError && err.code === "invalid_input") throw err;
+          controlCleanupNeeded = true;
+        }
+      } else if (teamFile.managed && !teamFile.space_id && teamFile.control_terminal_id) {
+        controlCleanupNeeded = true;
+      }
+      if (
+        controlCleanupNeeded &&
+        teamFile.managed &&
+        teamFile.control_terminal_id &&
+        teamFile.core_id === liveCoreId
+      ) {
+        try {
+          const controlInfo = await this.hc.get(teamFile.control_terminal_id);
+          const labels = controlInfo.labels;
+          if (
+            labels &&
+            labels.pi_bot_managed === "true" &&
+            labels.pi_bot_team === team
+          ) {
+            await this.killAndRemoveTerminal(teamFile.control_terminal_id);
           }
         } catch (err) {
           if (err instanceof PiBotError && err.code === "invalid_input") throw err;
-          // window unavailable: degrade
-        }
-      } else if (teamFile.managed && !teamFile.space_id && teamFile.control_terminal_id) {
-        try {
-          await this.killAndRemoveTerminal(teamFile.control_terminal_id);
-        } catch {
-          // control terminal may already be gone
+          // control terminal may already be gone or window unavailable
         }
       }
     }
@@ -1753,7 +1936,10 @@ export class PiBotManager {
       this.terminalId ?? this.hc.terminalId ?? this.env.HC_TERMINAL_ID ?? null;
     if (coordinatorTerminalId) {
       try {
-        fs.unlinkSync(this.store.sessionPath(coordinatorTerminalId));
+        const session = this.store.readSession(coordinatorTerminalId);
+        if (session?.active_team === team) {
+          fs.unlinkSync(this.store.sessionPath(coordinatorTerminalId));
+        }
       } catch (err) {
         if (!isErrno(err) || err.code !== "ENOENT") {
           // ignore session cleanup problems
@@ -1780,9 +1966,11 @@ export class PiBotManager {
     const team = await this.resolveTeam(input.team);
     const identity = await this.getIdentity();
     let teamFile: TeamFile;
+    let reconciledGui: GuiSpaceState | null = null;
     if (identity.kind === "coordinator") {
       const reconciled = await this.reconcileTeamState(team, { input });
       teamFile = reconciled.teamFile;
+      reconciledGui = reconciled.gui;
     } else {
       const current = this.store.readTeam(team);
       if (!current) throw new PiBotError(`Team not found: ${team}`, "not_found");
@@ -1802,7 +1990,7 @@ export class PiBotManager {
           // worktree inspection is diagnostic for status output
         }
       }
-      if (input.include_output && bot.terminal_id) {
+      if (input.include_output && bot.terminal_id && bot.status === "live") {
         const read = await this.hc.read(bot.terminal_id, { lines: 80 });
         output = read.output;
       }
@@ -1811,7 +1999,10 @@ export class PiBotManager {
       ok: true,
       action: "status",
       team,
-      gui_mode: teamFile.space_id ? "herdr_app" : "headless",
+      gui_mode: reconciledGui?.mode ?? (teamFile.space_id ? "herdr_app" : "headless"),
+      ...(reconciledGui?.skipped_reason
+        ? { gui_skipped_reason: reconciledGui.skipped_reason }
+        : {}),
       space_id: teamFile.space_id,
       ...(singleBot ? { bot: singleBot } : { bots: this.botsList(team, teamFile) }),
       ...(output !== undefined ? { output } : {}),
@@ -1841,10 +2032,6 @@ export class PiBotManager {
       default:
         throw new PiBotError(`Unknown bot_manage action: ${String(input.action)}`, "invalid_input");
     }
-  }
-
-  async botManage(input: BotManageInput): Promise<BotManageResult> {
-    return this.manage(input);
   }
 
   // ---- tasks ----
@@ -1903,12 +2090,35 @@ export class PiBotManager {
     });
   }
 
+  private touchBotActivity(team: string, member: string): void {
+    if (!member || member === "coordinator") return;
+    try {
+      const teamFile = this.store.readTeam(team);
+      if (!teamFile?.bots?.[member]) return;
+      this.store.updateTeam(team, (current) => {
+        if (!current?.bots?.[member]) return current as unknown as TeamFile;
+        const bots = { ...current.bots };
+        bots[member] = { ...bots[member], last_active_at: this.nowIso() };
+        return { ...current, bots, updated_at: this.nowIso() };
+      });
+    } catch {
+      // activity timestamps are best-effort
+    }
+  }
+
   private async dispatchTaskAssignment(
     team: string,
     task: TaskFile,
     target: string,
   ): Promise<string> {
-    const body = `[task:${task.id}] ${task.title}\n${task.description}`;
+    let body = `[task:${task.id}] ${task.title}\n${task.description}`;
+    if (utf8ByteLength(body) > MAX_MESSAGE_BODY_BYTES) {
+      body = truncateUtf8(
+        body,
+        MAX_MESSAGE_BODY_BYTES,
+        `\n[truncated; see task ${task.id}]`,
+      );
+    }
     let delivery = "queued_coordinator";
     try {
       const result = await this.dispatchMessage(
@@ -1923,8 +2133,15 @@ export class PiBotManager {
       );
       delivery = result.delivery;
     } catch (err) {
-      if (err instanceof PiBotError && err.code === "loop_guard_triggered") throw err;
-      // Persisted task assignment still succeeds even if wake delivery fails.
+      if (
+        err instanceof PiBotError &&
+        (err.code === "loop_guard_triggered" ||
+          err.code === "invalid_input" ||
+          err.code === "permission_denied")
+      ) {
+        throw err;
+      }
+      // Persisted task assignment still succeeds if wake delivery fails.
       delivery = "queued_busy";
     }
     this.updateBotCurrentTask(team, target, task.id);
@@ -1945,10 +2162,15 @@ export class PiBotManager {
     await this.hc.assertGate();
     const identity = await this.getIdentity();
     const team = await this.resolveTeam(input.team);
-    this.lastTeam = team;
+    const initialTeamFile = this.store.readTeam(team);
+    if (initialTeamFile) {
+      this.lastTeam = team;
+      if (identity.kind === "coordinator") identity.team = team;
+    }
 
     if (input.action === "list") {
       const tasks = this.store.listTasks(team);
+      if (identity.kind === "worker") this.touchBotActivity(team, identity.member);
       return { ok: true, action: "list", team, tasks: tasks as unknown as Array<Record<string, unknown>> };
     }
     if (input.action === "get") {
@@ -1957,6 +2179,7 @@ export class PiBotManager {
       const task = this.store.readTask(team, taskId);
       if (!task) throw new PiBotError(`Task not found: ${taskId}`, "not_found");
       const blocked_by = task.depends_on.filter((dep) => this.store.readTask(team, dep)?.status !== "done");
+      if (identity.kind === "worker") this.touchBotActivity(team, identity.member);
       return {
         ok: true,
         action: "get",
@@ -1970,11 +2193,27 @@ export class PiBotManager {
       if (identity.kind === "worker" && !identity.can_spawn) {
         throw new PiBotError("Worker is not authorized for bot_task(create)", "permission_denied");
       }
+      const activeTeam = this.store.readTeam(team);
+      if (!activeTeam || activeTeam.status !== "active") {
+        throw new PiBotError(`Team ${team} is not active`, "invalid_input");
+      }
       const title = input.title?.trim();
       if (!title) throw new PiBotError("bot_task(create) requires title", "invalid_input");
       const description = input.description ?? "";
       const assignee = input.assignee !== undefined ? validateMemberName(input.assignee) : null;
       const dependsOn = [...new Set(input.depends_on ?? [])].map((dep) => validateTaskId(dep));
+      const validStatuses: TaskStatus[] = [
+        "pending",
+        "in_progress",
+        "review",
+        "blocked",
+        "done",
+        "cancelled",
+      ];
+      const createStatus = input.status ?? "pending";
+      if (!validStatuses.includes(createStatus)) {
+        throw new PiBotError(`Invalid task status: ${String(createStatus)}`, "invalid_input");
+      }
       const artifacts = input.artifacts ?? [];
       if (!Array.isArray(artifacts) || artifacts.some((a) => typeof a !== "string")) {
         throw new PiBotError("artifacts must be string[]", "invalid_input");
@@ -2012,7 +2251,7 @@ export class PiBotManager {
           description,
           assignee,
           depends_on: dependsOn,
-          status: input.status ?? "pending",
+          status: createStatus,
           pending_notify: pendingNotify,
           guard_reset_at: null,
           status_or_artifact_updated_at: ts,
@@ -2030,9 +2269,8 @@ export class PiBotManager {
       let delivery: string | undefined;
       if (created && immediateTaskId) {
         delivery = await this.dispatchTaskAssignment(team, created, created.assignee!);
-      } else if (created?.assignee) {
-        this.updateBotCurrentTask(team, created.assignee, created.id);
       }
+      if (identity.kind === "worker") this.touchBotActivity(team, identity.member);
       this.appendEventSafe(team, {
         kind: "task",
         actor: identity.member,
@@ -2052,6 +2290,10 @@ export class PiBotManager {
     if (input.action === "update") {
       if (!input.task_id) throw new PiBotError("bot_task(update) requires task_id", "invalid_input");
       const taskId = validateTaskId(input.task_id);
+      const activeTeam = this.store.readTeam(team);
+      if (!activeTeam || activeTeam.status !== "active") {
+        throw new PiBotError(`Team ${team} is not active`, "invalid_input");
+      }
       const existing = this.store.readTask(team, taskId);
       if (!existing) throw new PiBotError(`Task not found: ${taskId}`, "not_found");
 
@@ -2098,31 +2340,52 @@ export class PiBotManager {
         }
       }
 
+      let validatedPairReset: Record<string, string> | undefined;
+      if (!isWorker && input.pair_guard_reset_at !== undefined) {
+        const raw = input.pair_guard_reset_at;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          throw new PiBotError("pair_guard_reset_at must be an object", "invalid_input");
+        }
+        const out: Record<string, string> = {};
+        const memberRe = /^[a-z][a-z0-9_-]{0,19}$/;
+        for (const [key, value] of Object.entries(raw)) {
+          const parts = key.split("|");
+          if (
+            parts.length !== 2 ||
+            !memberRe.test(parts[0]) ||
+            !memberRe.test(parts[1]) ||
+            [parts[0], parts[1]].sort().join("|") !== key
+          ) {
+            throw new PiBotError(`Invalid pair_guard_reset_at key: ${key}`, "invalid_input");
+          }
+          if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) {
+            throw new PiBotError(`Invalid pair_guard_reset_at timestamp for ${key}`, "invalid_input");
+          }
+          out[key] = value;
+        }
+        validatedPairReset = out;
+      }
+
       const needsDag =
         input.depends_on !== undefined ||
         input.assignee !== undefined ||
         input.status === "done" ||
         Boolean(input.reset_guard || input.pair_guard_reset_at);
-      if (!isWorker && input.pair_guard_reset_at) {
-        this.store.updateTeam(team, (current) => {
-          if (!current) return current as unknown as TeamFile;
-          return {
-            ...current,
-            pair_guard_reset_at: {
-              ...current.pair_guard_reset_at,
-              ...input.pair_guard_reset_at,
-            },
-            updated_at: this.nowIso(),
-          };
-        });
-      }
 
       let updatedTask: TaskFile | undefined;
       let toDispatch: TaskFile[] = [];
+      const unblockedTaskIds: string[] = [];
+      let previousAssignee: string | null = existing.assignee;
+      let previousDependsOn: string[] = [...existing.depends_on];
       const applyUpdate = () => {
         this.store.withTaskLock(team, taskId, () => {
           const current = this.store.readTask(team, taskId);
           if (!current) throw new PiBotError(`Task not found: ${taskId}`, "not_found");
+          if (isWorker && current.assignee !== identity.member) {
+            throw new PiBotError("Worker may only update tasks assigned to itself", "permission_denied");
+          }
+          previousAssignee = current.assignee;
+          previousDependsOn = [...current.depends_on];
           const next: TaskFile = { ...current };
           const ts = this.nowIso();
           let statusOrArtifactChanged = false;
@@ -2198,13 +2461,22 @@ export class PiBotManager {
           ) {
             toDispatch.push(next);
           }
+          if (selfUnblocked) unblockedTaskIds.push(next.id);
         });
       };
 
       if (needsDag) {
         this.store.withDagLock(team, () => {
+          const latest = this.store.readTask(team, taskId);
+          if (!latest) throw new PiBotError(`Task not found: ${taskId}`, "not_found");
+          if (isWorker && latest.assignee !== identity.member) {
+            throw new PiBotError("Worker may only update tasks assigned to itself", "permission_denied");
+          }
+          previousAssignee = latest.assignee;
+          previousDependsOn = [...latest.depends_on];
           const tasksMap = new Map(this.store.listTasks(team).map((t) => [t.id, t]));
-          const nextDeps = input.depends_on !== undefined ? [...new Set(input.depends_on)] : existing.depends_on;
+          const nextDeps =
+            input.depends_on !== undefined ? [...new Set(input.depends_on)] : latest.depends_on;
           for (const dep of nextDeps) {
             if (!tasksMap.has(dep)) {
               throw new PiBotError(`Unknown depends_on task: ${dep}`, "invalid_input");
@@ -2215,7 +2487,11 @@ export class PiBotManager {
           }
           applyUpdate();
           if (updatedTask?.status === "done") {
-            toDispatch = toDispatch.concat(this.collectUnlockedTasks(team, toDispatch));
+            const unlocked = this.collectUnlockedTasks(team, toDispatch);
+            for (const task of unlocked) {
+              toDispatch.push(task);
+              unblockedTaskIds.push(task.id);
+            }
           }
         });
       } else {
@@ -2223,13 +2499,26 @@ export class PiBotManager {
       }
 
       const finalTask = updatedTask ?? this.store.readTask(team, taskId)!;
+      if (validatedPairReset) {
+        this.store.updateTeam(team, (current) => {
+          if (!current) return current as unknown as TeamFile;
+          return {
+            ...current,
+            pair_guard_reset_at: {
+              ...current.pair_guard_reset_at,
+              ...validatedPairReset,
+            },
+            updated_at: this.nowIso(),
+          };
+        });
+      }
       if (finalTask.status === "done" || finalTask.status === "cancelled") {
         await this.clearTaskFromBot(team, finalTask);
       }
-      if (finalTask.assignee && input.assignee !== undefined && input.assignee !== existing.assignee) {
-        if (existing.assignee && existing.assignee !== finalTask.assignee) {
-          this.updateBotCurrentTask(team, existing.assignee, taskId, true);
-          await this.updateTaskLabel(team, existing.assignee, null);
+      if (finalTask.assignee && input.assignee !== undefined && input.assignee !== previousAssignee) {
+        if (previousAssignee && previousAssignee !== finalTask.assignee) {
+          this.updateBotCurrentTask(team, previousAssignee, taskId, true);
+          await this.updateTaskLabel(team, previousAssignee, null);
         }
       }
       let delivery: string | undefined;
@@ -2238,6 +2527,7 @@ export class PiBotManager {
           delivery = await this.dispatchTaskAssignment(team, task, task.assignee);
         }
       }
+      if (identity.kind === "worker") this.touchBotActivity(team, identity.member);
       this.appendEventSafe(team, {
         kind: "task",
         actor: identity.member,
@@ -2250,8 +2540,8 @@ export class PiBotManager {
         action: "update",
         team,
         task: finalTask as unknown as Record<string, unknown>,
-        ...(toDispatch.length > 0
-          ? { unblocked_task_ids: toDispatch.map((t) => t.id) }
+        ...(unblockedTaskIds.length > 0
+          ? { unblocked_task_ids: unblockedTaskIds }
           : {}),
         ...(delivery ? { delivery } : {}),
       };
@@ -2265,13 +2555,23 @@ export class PiBotManager {
     const alreadyIds = new Set(already.map((t) => t.id));
     for (const task of this.store.listTasks(team)) {
       if (alreadyIds.has(task.id)) continue;
+      if (!task.assignee) continue;
+      if (task.status === "done" || task.status === "cancelled") continue;
       if (!task.pending_notify || task.depends_on.length === 0) continue;
       const allDone = task.depends_on.every((dep) => this.store.readTask(team, dep)?.status === "done");
       if (!allDone) continue;
       let flipped: TaskFile | null = null;
       this.store.withTaskLock(team, task.id, () => {
         const current = this.store.readTask(team, task.id);
-        if (!current || !current.pending_notify) return;
+        if (
+          !current ||
+          !current.assignee ||
+          current.status === "done" ||
+          current.status === "cancelled" ||
+          !current.pending_notify
+        ) {
+          return;
+        }
         const depsDone = current.depends_on.every(
           (dep) => this.store.readTask(team, dep)?.status === "done",
         );
@@ -2288,10 +2588,6 @@ export class PiBotManager {
       if (flipped) toDispatch.push(flipped);
     }
     return toDispatch;
-  }
-
-  async botTask(input: BotTaskInput): Promise<BotTaskResult> {
-    return this.task(input);
   }
 
   // ---- messaging ----
@@ -2314,18 +2610,20 @@ export class PiBotManager {
     }
   }
 
-  private resetPairGuard(team: string, a: string, b: string): void {
-    const pair = [a, b].sort().join("|");
+  private resetPairGuard(team: string, target: string): void {
+    const ts = this.nowIso();
     this.store.updateTeam(team, (current) => {
       if (!current) return current as unknown as TeamFile;
-      return {
-        ...current,
-        pair_guard_reset_at: {
-          ...current.pair_guard_reset_at,
-          [pair]: this.nowIso(),
-        },
-        updated_at: this.nowIso(),
-      };
+      const pairs: Record<string, string> = { ...current.pair_guard_reset_at };
+      const names = new Set<string>(["coordinator", ...Object.keys(current.bots ?? {})]);
+      for (const name of names) {
+        if (name === target) continue;
+        pairs[[name, target].sort().join("|")] = ts;
+      }
+      for (const key of Object.keys(current.pair_guard_reset_at ?? {})) {
+        if (key.split("|").includes(target)) pairs[key] = ts;
+      }
+      return { ...current, pair_guard_reset_at: pairs, updated_at: ts };
     });
   }
 
@@ -2333,15 +2631,18 @@ export class PiBotManager {
     const teamFile = this.store.readTeam(team);
     if (!teamFile) return;
     const bot = teamFile.bots[botName];
-    if (!bot) return;
-    const wasCrashed = bot.status === "crashed";
+    if (!bot || bot.status !== "live") return;
+    let transitioned = false;
     this.store.updateTeam(team, (current) => {
       if (!current) return teamFile;
       const bots = { ...current.bots };
-      if (bots[botName]) bots[botName] = { ...bots[botName], status: "crashed" };
+      const currentBot = bots[botName];
+      if (!currentBot || currentBot.status !== "live") return current;
+      bots[botName] = { ...currentBot, status: "crashed" };
+      transitioned = true;
       return { ...current, bots, updated_at: this.nowIso() };
     });
-    if (!wasCrashed) {
+    if (transitioned) {
       await this.blockTasksAndAlert(team, botName, reason);
     }
   }
@@ -2354,8 +2655,11 @@ export class PiBotManager {
     if (target === "coordinator") return "queued_coordinator";
     const teamFile = this.store.readTeam(team);
     const bot = teamFile?.bots?.[target];
-    if (!bot || !bot.terminal_id) {
-      if (bot && bot.status === "live") {
+    if (!bot) return "target_finished";
+    if (bot.status === "stopped" || bot.status === "crashed") return "target_finished";
+    if (bot.status === "starting") return "queued_busy";
+    if (!bot.terminal_id) {
+      if (bot.status === "live") {
         await this.markBotCrashed(team, target, "missing terminal_id");
       }
       return "target_finished";
@@ -2374,6 +2678,19 @@ export class PiBotManager {
     if (state !== "live") {
       await this.markBotCrashed(team, target, `terminal state is ${state}`);
       return "target_finished";
+    }
+    if (
+      !teamFile?.managed ||
+      !bot.managed ||
+      bot.core_id !== teamFile.core_id ||
+      info.labels?.pi_bot_managed !== "true" ||
+      info.labels?.pi_bot_team !== team ||
+      info.labels?.pi_bot_name !== bot.name
+    ) {
+      throw new PiBotError(
+        `Ownership check failed before send for bot ${target}`,
+        "permission_denied",
+      );
     }
     const status = info.status ?? null;
     if (status === "idle") {
@@ -2431,6 +2748,10 @@ export class PiBotManager {
       throw new PiBotError("bot_send requires to", "invalid_input");
     }
     this.validateWaitMs(input, identity);
+    const teamFile = this.store.readTeam(team);
+    if (!teamFile || teamFile.status !== "active") {
+      throw new PiBotError(`Team ${team} is not active`, "invalid_input");
+    }
     if (to === "all") {
       if (identity.kind !== "coordinator") {
         throw new PiBotError("Only Coordinator may broadcast to all", "permission_denied");
@@ -2444,11 +2765,15 @@ export class PiBotManager {
     } else if (to !== "all") {
       validateMemberName(to);
     }
+    if (to !== "all" && to !== "coordinator" && !teamFile.bots[to]) {
+      throw new PiBotError(`Bot not found in team: ${to}`, "not_found");
+    }
 
     if (options.resetPairGuard && input.to !== "all") {
-      const pair = [fromMember, input.to].sort().join("|");
-      this.resetPairGuard(team, fromMember, input.to);
-      void pair;
+      if (identity.kind !== "coordinator") {
+        throw new PiBotError("Only Coordinator may reset pair guard watermarks", "permission_denied");
+      }
+      this.resetPairGuard(team, input.to);
     }
 
     const defaultType: MessageType =
@@ -2463,6 +2788,9 @@ export class PiBotManager {
       artifacts: input.artifacts ?? [],
     });
     const sent = sendResult.messages[0];
+    if (identity.kind === "worker" && !options.overrideFrom) {
+      this.touchBotActivity(team, identity.member);
+    }
 
     if (input.to === "all") {
       for (const target of sendResult.targets) {
@@ -2517,6 +2845,7 @@ export class PiBotManager {
     const messages = this.store.listMessages(team, "coordinator");
     for (const message of messages) {
       if (message.id === sent.id) continue;
+      if (isSystemBlockedAlert(message)) continue;
       if (message.ts_ms < sent.ts_ms) continue;
       if (readIds.has(message.id)) continue;
       if (
@@ -2572,25 +2901,27 @@ export class PiBotManager {
 
   async send(input: BotSendInput, options: BotSendOptions = {}): Promise<BotSendResult> {
     const team = await this.resolveTeam(input.team);
-    this.lastTeam = team;
-    return this.dispatchMessage(team, input, options);
-  }
-
-  async botSend(input: BotSendInput, options: BotSendOptions = {}): Promise<BotSendResult> {
-    return this.send(input, options);
+    const result = await this.dispatchMessage(team, input, options);
+    if (this.store.readTeam(team)) {
+      this.lastTeam = team;
+      const identity = await this.getIdentity();
+      if (identity.kind === "coordinator") identity.team = team;
+    }
+    return result;
   }
 
   async inbox(input: BotInboxInput): Promise<BotInboxResult> {
     await this.hc.assertGate();
     const identity = await this.getIdentity();
     const team = await this.resolveTeam(input.team);
-    this.lastTeam = team;
+    if (this.store.readTeam(team)) {
+      this.lastTeam = team;
+      if (identity.kind === "coordinator") identity.team = team;
+    }
     const member = identity.kind === "worker" ? identity.member : "coordinator";
-    return this.store.inbox(team, member, input);
-  }
-
-  async botInbox(input: BotInboxInput): Promise<BotInboxResult> {
-    return this.inbox(input);
+    const result = this.store.inbox(team, member, input);
+    if (identity.kind === "worker") this.touchBotActivity(team, identity.member);
+    return result;
   }
 
   // ---- Worker wakeup ----
@@ -2622,9 +2953,10 @@ export class PiBotManager {
 
     if (options.trigger === "agent_end") {
       if (options.previousTurnFailed) {
-        if (now >= state.next_allowed_at) {
-          state.next_allowed_at = now + this.wakeBackoffForAttempt(Math.max(1, state.attempts));
-        }
+        state.next_allowed_at = Math.max(
+          state.next_allowed_at,
+          now + this.wakeBackoffForAttempt(Math.max(1, state.attempts)),
+        );
         return {
           woke: false,
           reason: "previous_turn_failed",
@@ -2634,7 +2966,18 @@ export class PiBotManager {
           message: oldest,
         };
       }
-      if (state.attempts > 0 && now < state.next_allowed_at) {
+      if (now < state.next_allowed_at) {
+        return {
+          woke: false,
+          reason: "backoff",
+          msg_id: oldest.id,
+          attempts: state.attempts,
+          next_allowed_at: state.next_allowed_at,
+          message: oldest,
+        };
+      }
+      if (state.attempts > 0 && state.attempts < this.workerWakeMaxAttempts) {
+        state.next_allowed_at = now + this.wakeBackoffForAttempt(state.attempts);
         return {
           woke: false,
           reason: "backoff",
@@ -2664,19 +3007,54 @@ export class PiBotManager {
       if (!identity.terminal_id) {
         return { woke: false, reason: "missing_terminal", msg_id: oldest.id, message: oldest };
       }
+      if (this.workerIdleHcInFlight) {
+        return { woke: false, reason: "in_flight", msg_id: oldest.id, message: oldest };
+      }
+      this.workerIdleHcInFlight = true;
+      let info: HcTerminalInfo;
       try {
-        const info = await this.hc.get(identity.terminal_id);
-        const status = info.status ?? null;
-        if (status === "blocked" || status === "error") {
-          return {
-            woke: false,
-            reason: status === "blocked" ? "self_blocked" : "self_error",
-            msg_id: oldest.id,
-            message: oldest,
-          };
-        }
+        info = await this.hc.get(identity.terminal_id);
       } catch {
         return { woke: false, reason: "self_check_failed", msg_id: oldest.id, message: oldest };
+      } finally {
+        this.workerIdleHcInFlight = false;
+      }
+      const status = info.status ?? null;
+      if (status === "blocked" || status === "error") {
+        return {
+          woke: false,
+          reason: status === "blocked" ? "self_blocked" : "self_error",
+          msg_id: oldest.id,
+          message: oldest,
+        };
+      }
+      const readAfter = new Set(this.store.getReadState(team, member).read_ids);
+      const unreadAfter = this.store
+        .listMessages(team, member)
+        .filter((m) => !readAfter.has(m.id));
+      if (unreadAfter.length === 0) {
+        this.workerWakeStates.clear();
+        return { woke: false, reason: "no_unread" };
+      }
+      if (unreadAfter[0].id !== oldest.id) {
+        return {
+          woke: false,
+          reason: "oldest_changed",
+          msg_id: unreadAfter[0].id,
+          message: unreadAfter[0],
+        };
+      }
+      const refreshedState = this.workerWakeStates.get(oldest.id);
+      if (refreshedState) state = refreshedState;
+      if (now < state.next_allowed_at) {
+        return {
+          woke: false,
+          reason: "backoff",
+          msg_id: oldest.id,
+          attempts: state.attempts,
+          next_allowed_at: state.next_allowed_at,
+          message: oldest,
+        };
       }
     }
 
@@ -2690,6 +3068,7 @@ export class PiBotManager {
           oldest.thread_id,
           `worker wake retry cap reached for ${oldest.id}`,
           { msg_id: oldest.id, attempts: state.attempts },
+          "wake_retry_cap",
         );
         state.alerted = true;
         alertWritten = true;
@@ -2807,15 +3186,18 @@ export class PiBotManager {
     const done = tasks.filter((task) => task.status === "done").length;
     const blockedTasks = tasks.filter((task) => task.status === "blocked").length;
     const crashedBots = bots.filter((bot) => bot.status === "crashed").length;
+    const idleStale = bots.filter((bot) => {
+      if (bot.status !== "live") return false;
+      const last = Date.parse(bot.last_active_at);
+      return Number.isFinite(last) && this.nowMs() - last > this.idleTtlMinutes * 60_000;
+    }).length;
     const warnings = blockedTasks + crashedBots;
     let text = `🤖 ${resolved}: ${working}/${live} bots · ${done}/${tasks.length} tasks`;
     if (warnings > 0) text += ` · ⚠ ${warnings} blocked`;
+    if (idleStale > 0) text += ` · ⏳ ${idleStale} idle-stale`;
     return text;
   }
 }
-
-export { PiBotManager as BotManager };
-export { PiBotManager as Manager };
 
 export function createPiBotManager(options: PiBotManagerOptions = {}): PiBotManager {
   return new PiBotManager(options);

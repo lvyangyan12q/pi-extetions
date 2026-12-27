@@ -6,10 +6,8 @@ import {
   PiBotManager,
   type BotInboxInput,
   type BotManageInput,
-  type BotManageResult,
   type BotSendInput,
   type BotTaskInput,
-  type BotTaskResult,
 } from "./manager.ts";
 
 const STATUS_KEY = "pi-bot";
@@ -188,6 +186,26 @@ function previousTurnFailed(event: any): boolean {
   return false;
 }
 
+function assertNoExtraArgs(tokens: string[], subcommand: string): void {
+  if (tokens.length > 0) {
+    throw new Error(`Unexpected argument for /bot ${subcommand}: ${tokens[0]}`);
+  }
+}
+
+function formatRetainedWorktrees(result: { retained_worktrees?: Array<Record<string, unknown>> }): string {
+  const retained = result.retained_worktrees ?? [];
+  if (retained.length === 0) return "";
+  const entries = retained
+    .map(
+      (entry) =>
+        `${String(entry.bot ?? "bot")}@${String(entry.worktree_path ?? "?")}${
+          entry.cleanup_error ? ` (${String(entry.cleanup_error)})` : ""
+        }`,
+    )
+    .join("; ");
+  return `\nRetained worktrees: ${entries}`;
+}
+
 export default function piBotExtension(
   pi: ExtensionAPI,
   options: PiBotExtensionOptions = {},
@@ -200,6 +218,8 @@ export default function piBotExtension(
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let workerTimer: ReturnType<typeof setInterval> | undefined;
   let watcherGeneration = 0;
+  let workerGeneration = 0;
+  let workerPollInFlight = false;
   const notifiedCoordinatorIds = new Set<string>();
 
   const fixedManager = options.manager;
@@ -229,6 +249,7 @@ export default function piBotExtension(
   };
 
   const clearWorkerRuntime = () => {
+    workerGeneration++;
     if (workerTimer) {
       clearInterval(workerTimer);
       workerTimer = undefined;
@@ -365,10 +386,20 @@ export default function piBotExtension(
 
   const workerIdlePoll = async (): Promise<void> => {
     if (!manager || manager.identity?.kind !== "worker") return;
+    if (workerPollInFlight) return;
+    const generation = workerGeneration;
     const ctx = uiCtx;
     if (ctx && typeof ctx.isIdle === "function" && !ctx.isIdle()) return;
-    const decision = await manager.checkWorkerWake({ trigger: "idle_poll", isIdle: true });
-    await sendWakeMessage(decision);
+    workerPollInFlight = true;
+    try {
+      const decision = await manager.checkWorkerWake({ trigger: "idle_poll", isIdle: true });
+      if (generation !== workerGeneration) return;
+      if (!manager || manager.identity?.kind !== "worker") return;
+      if (ctx && typeof ctx.isIdle === "function" && !ctx.isIdle()) return;
+      await sendWakeMessage(decision);
+    } finally {
+      if (workerGeneration === generation) workerPollInFlight = false;
+    }
   };
 
   const setupWorkerTimer = () => {
@@ -382,25 +413,30 @@ export default function piBotExtension(
 
   pi.on("session_start", async (_event, ctx) => {
     cleanupLocalState();
+    const generation = watcherGeneration;
     uiCtx = ctx;
     notifiedCoordinatorIds.clear();
     if (!fixedManager) manager = undefined;
     const instance = ensureManager(ctx);
     try {
       const identity = await instance.discoverIdentity();
+      if (generation !== watcherGeneration) return;
       if (identity.kind === "worker") {
         setupWorkerTimer();
-      } else {
-        let team = identity.team;
-        if (!team) {
-          try {
-            team = await instance.resolveTeam();
-          } catch {
-            team = "";
-          }
-        }
-        if (team) setupCoordinatorWatcher(team);
+        if (identity.terminal_id) refreshStatusBar(ctx);
+        return;
       }
+      if (!identity.terminal_id) return;
+      let team = identity.team;
+      if (!team) {
+        try {
+          team = await instance.resolveTeam();
+        } catch {
+          team = "";
+        }
+      }
+      if (generation !== watcherGeneration) return;
+      if (team) setupCoordinatorWatcher(team);
       refreshStatusBar(ctx);
     } catch {
       // Loading outside herdr-core must stay clean; control actions fail closed later.
@@ -529,9 +565,23 @@ export default function piBotExtension(
         const first = takeFirstToken(raw);
         const sub = (first.token || "status").toLowerCase();
         const restRaw = first.rest;
+        if (sub === "send") {
+          const target = takeFirstToken(restRaw);
+          const to = target.token;
+          const body = target.rest.trim();
+          if (!to || !body) throw new Error("Usage: /bot send <name> <message>");
+          const result = await instance.send(
+            { to, body },
+            { resetPairGuard: true, human: true },
+          );
+          ctx.ui.notify(`Sent to ${to} (${result.delivery})`, "info");
+          return;
+        }
         const tokens = parseBotCommandArgs(restRaw.trim());
         if (sub === "status") {
+          assertNoExtraArgs(tokens, "status");
           const result = await instance.manage({ action: "status" });
+          if (instance.identity?.kind !== "worker") setupCoordinatorWatcher(result.team);
           const bots = (result.bots ?? []) as Array<Record<string, unknown>>;
           const botLines = bots.length
             ? bots
@@ -541,6 +591,7 @@ export default function piBotExtension(
                     String(bot.status),
                     String(bot.role ?? ""),
                     bot.current_task_id ? `task=${String(bot.current_task_id)}` : "",
+                    bot.worktree_path ? `worktree=${String(bot.worktree_path)}` : "",
                     bot.idle_stale ? "idle-stale" : "",
                   ]
                     .filter(Boolean)
@@ -557,6 +608,9 @@ export default function piBotExtension(
           return;
         }
         if (sub === "init") {
+          if (tokens.length > 1) {
+            throw new Error(`Unexpected argument for /bot init: ${tokens[1]}`);
+          }
           const team = tokens[0];
           const result = await instance.manage({ action: "init_team", ...(team ? { team } : {}) });
           if (instance.identity?.kind !== "worker") setupCoordinatorWatcher(result.team);
@@ -600,6 +654,7 @@ export default function piBotExtension(
           return;
         }
         if (sub === "tasks") {
+          assertNoExtraArgs(tokens, "tasks");
           const result = await instance.task({ action: "list" });
           const tasks = (result.tasks ?? []) as Array<Record<string, unknown>>;
           const lines = tasks.length
@@ -608,29 +663,30 @@ export default function piBotExtension(
                   (task) =>
                     `${String(task.id)} [${String(task.status)}] ${
                       task.assignee ? `@${String(task.assignee)}` : "@unassigned"
-                    } ${String(task.title ?? "")}`,
+                    } ${String(task.title ?? "")}${
+                      Array.isArray(task.depends_on) && task.depends_on.length > 0
+                        ? ` deps=${task.depends_on.join(",")}`
+                        : ""
+                    }`,
                 )
                 .join("\n")
             : "(no tasks)";
           ctx.ui.notify(lines, "info");
           return;
         }
-        if (sub === "send") {
-          const target = takeFirstToken(restRaw);
-          const to = target.token;
-          const body = target.rest.trim();
-          if (!to || !body) throw new Error("Usage: /bot send <name> <message>");
-          const result = await instance.send(
-            { to, body },
-            { resetPairGuard: true, human: true },
-          );
-          ctx.ui.notify(`Sent to ${to} (${result.delivery})`, "info");
-          return;
-        }
         if (sub === "inbox") {
+          assertNoExtraArgs(tokens, "inbox");
           const result = await instance.inbox({});
+          const messageLines = result.messages.map((message: any) => {
+            const snippet = String(message.body ?? "").replace(/\s+/g, " ").slice(0, 160);
+            return `${message.id} from=${message.from_member} type=${message.type}${
+              message.task_id ? ` task=${message.task_id}` : ""
+            } :: ${snippet}${message.truncated ? " [truncated]" : ""}`;
+          });
           ctx.ui.notify(
-            `Inbox: ${result.messages.length} message(s), ${result.remaining_unread} unread remaining`,
+            `Inbox: ${result.messages.length} message(s), ${result.remaining_unread} unread remaining${
+              messageLines.length > 0 ? `\n${messageLines.join("\n")}` : ""
+            }`,
             "info",
           );
           return;
@@ -638,6 +694,9 @@ export default function piBotExtension(
         if (sub === "focus") {
           const target = tokens[0];
           if (!target) throw new Error("Usage: /bot focus <name|dashboard>");
+          if (tokens.length > 1) {
+            throw new Error(`Unexpected argument for /bot focus: ${tokens[1]}`);
+          }
           const result = await instance.manage({ action: "focus", name: target });
           ctx.ui.notify(
             result.ok ? `Focused ${target}` : `Focus unavailable: ${String(result.reason ?? "herdr_app_unavailable")}`,
@@ -663,18 +722,24 @@ export default function piBotExtension(
           });
           refreshStatusBar(ctx, result.team);
           ctx.ui.notify(
-            result.bots
-              ? `Stopped ${result.bots.length} bot(s)`
-              : `Stopped ${String(result.bot?.name ?? target)}`,
+            `${
+              result.bots
+                ? `Stopped ${result.bots.length} bot(s)`
+                : `Stopped ${String(result.bot?.name ?? target)}`
+            }${formatRetainedWorktrees(result as any)}`,
             "info",
           );
           return;
         }
         if (sub === "close-team" || sub === "destroy") {
+          assertNoExtraArgs(tokens, sub);
           const result = await instance.manage({ action: "close_team" });
           clearCoordinatorRuntime();
           refreshStatusBar(ctx, result.team, true);
-          ctx.ui.notify(`Team ${result.team} closed`, "info");
+          ctx.ui.notify(
+            `Team ${result.team} closed${formatRetainedWorktrees(result as any)}`,
+            "info",
+          );
           return;
         }
         ctx.ui.notify(

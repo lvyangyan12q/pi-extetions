@@ -205,8 +205,6 @@ export function setupTempBotRoot(t: CleanupCapable, prefix = "pi-bot-test-"): st
   return root;
 }
 
-export const createTempBotRoot = setupTempBotRoot;
-
 let lazyJitiPromise: Promise<any> | undefined;
 
 async function getLazyJiti(): Promise<any> {

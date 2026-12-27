@@ -53,7 +53,7 @@ npm test
 extensions/**/__tests__/*.test.ts
 ```
 
-当前 `shell-guard`、`mini-subagent` 与 `pi-bot` 均使用本机 Node.js 运行测试（共 119 项离线测试）。没有引入额外运行时依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK。
+当前 `shell-guard`、`mini-subagent` 与 `pi-bot` 均使用本机 Node.js 运行测试（共 161 项离线测试）。没有引入额外运行时依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK。
 
 ## 新增扩展约定
 

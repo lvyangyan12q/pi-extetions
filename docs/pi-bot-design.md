@@ -1,6 +1,6 @@
 # `pi-bot` 架构设计与实施规范（`herdr-core` + `herdr-app`）
 
-> 状态：Phase 1 + Phase 2 已实现；离线测试全部通过（`npm test` 119/119，`shell-guard` + `mini-subagent` + `pi-bot`）  
+> 状态：Phase 1 + Phase 2 已实现；离线测试全部通过（`npm test` 161/161，`shell-guard` + `mini-subagent` + `pi-bot`）  
 > 目标源码目录：`extensions/pi-bot/`（共享 worktree 模块抽离至 `extensions/_shared/worktree.ts`）  
 > 运行基线：Windows、Node.js v24+、`@earendil-works/pi-coding-agent@1.12.0`、`herdr-core`（`hc` `>= 0.1.23`）、`herdr-app`（`>= 0.1.21`）；主 Pi（Coordinator）运行在 `herdr-core` 托管终端内（存在 `HC_TERMINAL_ID` 与 `HC_TERMINAL_SOCKET`）。  
 > 范围边界：本扩展仅对接 `herdr-core`（`hc`）与 `herdr-app`，不兼容旧版独立 TUI 复用器 `herdr`（0.9.x）。
@@ -362,12 +362,12 @@ export interface EventFile {
 2. **防循环与防风暴三重守卫**：
    - **链路追踪不依赖可选 `reply_to`**：发送方若提供 `reply_to`，继承原消息的 `thread_id` 与 `hop + 1`；若省略 `reply_to` 但带有 `task_id`，复用该 `task_id` 对应默认 `thread_id` 并累计 `hop`；仅当 `reply_to` 与 `task_id` 均为空时开启新 `thread_id`（`hop = 1`）。
    - **单任务预算 + 点对点乒乓熔断（跨进程持久化水位线）**：
-     - 统计范围仅计入时间晚于水位线 `max(task.guard_reset_at, team.pair_guard_reset_at[pair])` 的消息；
+     - **水位线作用域**：Guard 1（单 `thread_id`）与 Guard 2（单 `task_id`）仅统计时间晚于 `task.guard_reset_at` 的消息；`team.pair_guard_reset_at[pair]` 仅作用于 Guard 3（点对点乒乓熔断），并与 `task.guard_reset_at`、`status_or_artifact_updated_at` 共同构成 Guard 3 的时间水位线；
      - 任一条件触发即拒绝投递并抛出带 `code = "loop_guard_triggered"` 的 `PiBotError`，同时向 `mailboxes/coordinator/` 写入一条 `blocked` 告警：
        1. 单 `thread_id` 超过 `max_hops`（默认 `6`）；
        2. 单 `task_id` 累计消息超过 `24` 条；
        3. 同一对 Bot（按字典序 `pair = [a, b].sort().join("|")`）在 `status_or_artifact_updated_at`（若 `task_id === null` 则仅看 `pair_guard_reset_at[pair]`）之后连续交替往返满 **4 个来回（即 8 条连续交替消息：`A->B, B->A, ...`）**。
-     - **重置权限**：仅人工通过 `/bot send` 或 Coordinator 调用 `bot_task(action="update")` 可写入 `guard_reset_at` / `pair_guard_reset_at[pair]` 重置计数；Worker 调用 `bot_task(update)` 不会重置防循环水位线（仅当实质变更 `status` 或追加新 `artifacts` 时刷新 `status_or_artifact_updated_at`）。
+     - **重置权限**：人工 `/bot send` 仅重置目标 Bot 相关 pair 的 `pair_guard_reset_at[pair]`；Coordinator 调用 `bot_task(action="update")` 可写入 `guard_reset_at` / `reset_guard` 与 `pair_guard_reset_at[pair]`；Worker 调用 `bot_task(update)` 既不能重置 `guard_reset_at` 也不能重置 `pair_guard_reset_at`（仅当实质变更 `status` 或追加新 `artifacts` 时刷新 `status_or_artifact_updated_at`）。
    - **广播约束（`to: "all"`）**：仅允许 Coordinator 发起（Worker 传 `"all"` 直接 fail-closed 拒绝）；自动排除发送者本人，为每个 `live` Bot 展开为独立不可变消息文件（`non_cascading = true`）；不允许与 `wait_ms` 同时使用。
 3. **`wait_ms` 约束与匹配规则**：
    - 仅允许 Coordinator 调用（Worker 传入 `wait_ms > 0` 直接拒绝，防止双 Bot 互相阻塞死锁），范围 `0..30000 ms`，响应 `AbortSignal` 取消等待而不中断目标 Bot。
@@ -471,6 +471,9 @@ export interface BotTaskInput {
                                     // 待全部前置变为 done 时，在 tasks/.dag.lock 与单任务锁内将 pending_notify 翻为 false，
                                     // 自动发送 from_member="coordinator", type="task", body="[task:<id>] <title>\n<description>" 并更新 hc label pi_bot_task=<id>；
                                     // 任务变为 done/cancelled 时清除对应 Bot 的 current_task_id 与 hc label pi_bot_task=（空值移除）
+  guard_reset_at?: string | null;   // 仅 Coordinator 可写：更新任务防循环重置水位线；传 null 或配合 reset_guard=true 时取当前时间
+  reset_guard?: boolean;            // 仅 Coordinator 可写：快捷重置任务 guard_reset_at（未显式提供 guard_reset_at 时取当前时间）
+  pair_guard_reset_at?: Record<string, string>; // 仅 Coordinator 可写：按字典序 "a|b" key 设置 pair 水位线；仅作用于 Guard 3（点对点乒乓熔断），value 须为合法时间戳
 }
 
 export interface BotTaskResult {
@@ -552,7 +555,7 @@ export interface BotInboxResult {
 | `bot_manage`: `status` | 允许 | 允许 | 允许 |
 | `bot_task`: `create` | 允许 | 拒绝（fail-closed） | 允许 |
 | `bot_task`: `list` / `get` | 允许 | 允许 | 允许 |
-| `bot_task`: `update` | 允许（全字段，可重置防循环水位线） | 仅允许更新**指派给自己**任务的 `status`（`in_progress`/`review`/`blocked`/`done`）、`note`、`artifacts`（禁止改 `assignee`/`depends_on`/`cancelled`，不重置 `guard_reset_at`） | 同左 |
+| `bot_task`: `update` | 允许（全字段，可重置 `guard_reset_at` 与 `pair_guard_reset_at` 防循环水位线） | 仅允许更新**指派给自己**任务的 `status`（`in_progress`/`review`/`blocked`/`done`）、`note`、`artifacts`（禁止改 `assignee`/`depends_on`/`cancelled`，不重置 `guard_reset_at` / `pair_guard_reset_at`） | 同左 |
 | `bot_send`: 单发 (`<bot>` / `coordinator`) | 允许 | 允许（禁 `wait_ms`） | 允许（禁 `wait_ms`） |
 | `bot_send`: 广播 (`to: "all"`) / `wait_ms` | 允许 | 拒绝（fail-closed） | 拒绝（fail-closed） |
 | `bot_inbox` | 允许 | 允许 | 允许 |

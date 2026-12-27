@@ -410,3 +410,261 @@ test("DashboardApp reports manager.stopBot ownership errors in notice", async (t
   assert.match(h.app.notice, /Ownership check failed/);
   h.app.stop();
 });
+
+test("renderDashboard budgets >40 events while keeping notice, confirm, modal, and footer visible", (t) => {
+  const { store } = setupDashboardStore(t);
+  for (let i = 0; i < 60; i++) {
+    store.appendEvent("team1", {
+      kind: "alert",
+      actor: "coordinator",
+      summary: { index: i },
+    });
+  }
+  const data = readDashboardData(store, "team1");
+  assert.ok(data.events.length > 40);
+  const output = renderDashboard(data, {
+    width: 80,
+    height: 24,
+    activePane: 2,
+    selected: { bots: 0, tasks: 0, events: data.events.length - 1 },
+    notice: "budget notice",
+    confirmStop: "coder",
+    modal: {
+      type: "task",
+      id: "tsk_11112222",
+      title: "Task Detail",
+      lines: ["detail line 1", "detail line 2"],
+    },
+  });
+  assert.match(output, /Keys: /);
+  assert.match(output, /\[notice\] budget notice/);
+  assert.match(output, /Stop bot "coder"\?/);
+  assert.match(output, /══ Task Detail ══/);
+  assert.match(output, /detail line 1/);
+  assert.match(output, /\[Esc\] close/);
+  assert.ok(output.split("\n").length <= 24);
+});
+
+test("renderDashboard splits multiline details and strips ANSI/control before width clipping", (t) => {
+  const { store } = setupDashboardStore(t);
+  const data = readDashboardData(store, "team1");
+  const output = renderDashboard(data, {
+    width: 30,
+    height: 40,
+    modal: {
+      type: "task",
+      id: "tsk_11112222",
+      title: "Detail",
+      lines: [
+        "first\r\nsecond line",
+        "third\nfourth line",
+        "ansi \x1b[31mred\x1b[0m\ttext",
+      ],
+    },
+  });
+  const lines = output.split("\n");
+  assert.ok(lines.includes("first"));
+  assert.ok(lines.includes("second line"));
+  assert.ok(lines.includes("third"));
+  assert.ok(lines.includes("fourth line"));
+  assert.ok(lines.includes("ansi red text"));
+  assert.equal(output.includes("\x1b"), false);
+  for (const line of lines) {
+    assert.ok(displayWidth(line) <= 30);
+  }
+
+  const clipped = renderDashboard(data, {
+    width: 20,
+    height: 40,
+    modal: {
+      type: "task",
+      id: "tsk_11112222",
+      title: "M",
+      lines: ["0123456789\x1b[31mABCDEFGHIJKLMNOP\x1b[0m"],
+    },
+  });
+  assert.equal(clipped.includes("\x1b"), false);
+  assert.match(clipped, /0123456789ABCDEFGHI…/);
+  for (const line of clipped.split("\n")) {
+    assert.ok(displayWidth(line) <= 20, line);
+  }
+});
+
+test("renderDashboard shows missing/closed team, terminal id, hc status, unread, worktree, and depends_on", (t) => {
+  const { store } = setupDashboardStore(t);
+  const missing = readDashboardData(store, "ghost");
+  assert.equal(missing.team_missing, true);
+  const missingOutput = renderDashboard(missing, { width: 120, height: 30 });
+  assert.match(missingOutput, /team ghost \(team missing\)/);
+
+  const team = store.readTeam("team1")!;
+  store.writeTeam("team1", { ...team, status: "closed" });
+  const closedOutput = renderDashboard(readDashboardData(store, "team1"), {
+    width: 120,
+    height: 30,
+  });
+  assert.match(closedOutput, /team team1 \(closed\)/);
+  store.writeTeam("team1", { ...team, status: "active" });
+
+  store.sendMessage("team1", {
+    from_member: "coordinator",
+    to: "coder",
+    body: "unread message for coder",
+  });
+  const data = readDashboardData(store, "team1");
+  assert.equal(data.bot_unread?.coder, 1);
+  data.bot_hc_status = { coder: "blocked", tester: "error" };
+  const coder = data.bots.find((bot) => bot.name === "coder")!;
+  coder.worktree_path = "/wt/coder";
+  const task = data.tasks.find((entry) => entry.id === "tsk_11112222")!;
+  task.depends_on = ["tsk_aaaa0001", "tsk_bbbb0002"];
+  const output = renderDashboard(data, { width: 200, height: 40 });
+  assert.match(output, /term=term_coder/);
+  assert.match(output, /hc=blocked ⚠/);
+  assert.match(output, /hc=error ⚠/);
+  assert.match(output, /unread=1/);
+  assert.match(output, /worktree=\/wt\/coder/);
+  assert.match(output, /deps=tsk_aaaa0001,tsk_bbbb0002/);
+});
+
+test("pressing m on a mail event resolves summary.message_id and shows the BotMessage body", async (t) => {
+  const h = createDashboardHarness(t);
+  const sent = h.store.sendMessage("team1", {
+    from_member: "coder",
+    to: "coordinator",
+    body: "specific mail body for modal",
+  });
+  const messageId = sent.messages[0].id;
+  await h.app.start();
+  const eventIndex = h.app.data.events.findIndex(
+    (event) => (event.summary as any)?.message_id === messageId,
+  );
+  assert.ok(eventIndex >= 0);
+  h.app.paneIndex = 2;
+  h.app.selected.events = eventIndex;
+  await h.app.handleInput("m");
+  assert.equal(h.app.modal?.type, "event");
+  assert.ok(
+    h.app.modal?.lines.some((line) => line.includes("body: specific mail body for modal")),
+  );
+  assert.match(h.app.lastFrame, /specific mail body for modal/);
+  h.app.stop();
+});
+
+test("DashboardApp catches transient store read errors in refresh without crashing", async (t) => {
+  const h = createDashboardHarness(t);
+  await h.app.start();
+  const originalReadTeam = h.store.readTeam.bind(h.store);
+  (h.store as any).readTeam = () => {
+    throw new Error("transient boom");
+  };
+  await h.app.refresh();
+  assert.match(h.app.notice, /Refresh error: transient boom/);
+  assert.match(h.app.lastFrame, /\[notice\] Refresh error: transient boom/);
+  assert.equal(h.app.running, true);
+  (h.store as any).readTeam = originalReadTeam;
+  await h.app.refresh();
+  assert.equal(h.app.running, true);
+  h.app.stop();
+});
+
+test("DashboardApp cleans up SIGINT and writeFrame is a no-op after stop", async (t) => {
+  const h = createDashboardHarness(t);
+  await h.app.start();
+  assert.equal(h.processRef.listenerCount("SIGINT"), 1);
+  h.processRef.emit("SIGINT");
+  assert.equal(h.app.running, false);
+  assert.equal(h.rawModes.at(-1), false);
+  assert.equal(h.processRef.listenerCount("SIGINT"), 0);
+  assert.equal(h.processRef.listenerCount("SIGTERM"), 0);
+  assert.ok(h.output.text.includes("\x1b[?1049l\x1b[?25h"));
+  const outputLength = h.output.text.length;
+  const frame = h.app.lastFrame;
+  h.app.writeFrame();
+  assert.equal(h.output.text.length, outputLength);
+  assert.equal(h.app.lastFrame, frame);
+});
+
+test("DashboardApp onError stops streamHandle and stop resets polling fallback", async (t) => {
+  const h = createDashboardHarness(t, { pollIntervalMs: 10 });
+  await h.app.start();
+  assert.equal(h.streamStopped, 0);
+  h.streamOptions.opts.onError(new Error("stream dropped"));
+  await delay(0);
+  assert.ok(h.streamStopped >= 1);
+  assert.equal(h.app.pollingFallback, true);
+  await waitFor(() => h.app.pollCount >= 1, 1000, "polling fallback after onError");
+  h.app.stop();
+  assert.equal(h.app.pollingFallback, false);
+  const pollCount = h.app.pollCount;
+  await delay(40);
+  assert.equal(h.app.pollCount, pollCount);
+});
+
+test("DashboardApp handles CSI, SS3, and mouse escape sequences without spurious keys", async (t) => {
+  const h = createDashboardHarness(t);
+  await h.app.start();
+  assert.equal(h.app.selected.bots, 0);
+
+  await h.app.handleInput("\x1b[C");
+  assert.equal(h.app.selected.bots, 0);
+  assert.equal(h.app.modal, null);
+  assert.equal(h.app.running, true);
+
+  await h.app.handleInput("\x1b[<0;10;5m");
+  assert.equal(h.app.modal, null);
+  assert.equal(h.app.confirmStop, null);
+  assert.equal(h.app.selected.bots, 0);
+  assert.equal(h.app.running, true);
+
+  await h.app.handleInput("\x1bOB");
+  assert.equal(h.app.selected.bots, 1);
+  await h.app.handleInput("\x1bOA");
+  assert.equal(h.app.selected.bots, 0);
+  assert.equal(h.app.modal, null);
+
+  await h.app.handleInput("k");
+  assert.equal(h.app.confirmStop, "coder");
+  await h.app.handleInput("\x1b[C");
+  await h.app.handleInput("\x1b[<0;10;5m");
+  await h.app.handleInput("\x1bOA");
+  await h.app.handleInput("\x1bOB");
+  assert.equal(h.app.confirmStop, "coder");
+  assert.equal(h.app.modal, null);
+  assert.equal(h.app.running, true);
+  await h.app.handleInput("\x1b");
+  assert.equal(h.app.confirmStop, null);
+  h.app.stop();
+});
+
+test("parseDashboardArgs rejects unknown flags, duplicate flags, and extra positional args", () => {
+  assert.throws(
+    () => parseDashboardArgs(["--team", "team1", "--bogus"]),
+    /Unknown option: --bogus/,
+  );
+  assert.throws(
+    () => parseDashboardArgs(["--team", "team1", "--team", "team2"]),
+    /--team specified more than once/,
+  );
+  assert.throws(
+    () => parseDashboardArgs(["--team", "team1", "--root", "/a", "--root", "/b"]),
+    /--root specified more than once/,
+  );
+  assert.throws(
+    () => parseDashboardArgs(["--team", "team1", "extra"]),
+    /Unexpected argument: extra/,
+  );
+  assert.throws(
+    () => parseDashboardArgs(["--team", "--root", "/a"]),
+    /--team requires a value/,
+  );
+  assert.throws(
+    () => parseDashboardArgs(["--team", "team1", "--root", "--team", "team2"]),
+    /--root requires a value/,
+  );
+  assert.throws(() => parseDashboardArgs(["-t", "team1"]), /Unknown option: -t/);
+  assert.deepEqual(parseDashboardArgs(["--root", "/r", "--team", "team1"]), {
+    team: "team1",
+    root: "/r",
+  });
+});

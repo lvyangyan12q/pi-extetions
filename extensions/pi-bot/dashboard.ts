@@ -13,6 +13,9 @@ export interface DashboardData {
   tasks: TaskFile[];
   events: EventFile[];
   messages: BotMessage[];
+  bot_unread?: Record<string, number>;
+  bot_hc_status?: Record<string, string>;
+  team_missing?: boolean;
 }
 
 export interface DashboardModal {
@@ -110,19 +113,38 @@ export function parseDashboardArgs(argv: string[]): { team: string; root?: strin
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--team") {
-      if (!argv[i + 1]) throw new Error("--team requires a value");
+      if (team) throw new Error("--team specified more than once");
+      if (!argv[i + 1] || argv[i + 1].startsWith("--")) throw new Error("--team requires a value");
       team = argv[++i];
     } else if (arg === "--root") {
-      if (!argv[i + 1]) throw new Error("--root requires a value");
+      if (root !== undefined) throw new Error("--root specified more than once");
+      if (!argv[i + 1] || argv[i + 1].startsWith("--")) throw new Error("--root requires a value");
       root = argv[++i];
-    } else if (!arg.startsWith("--") && !team) {
-      team = arg;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option: ${arg}`);
+    } else {
+      throw new Error(`Unexpected argument: ${arg}`);
     }
   }
   if (!team) {
     throw new Error("Usage: node dashboard.ts --team <team> [--root <PI_BOT_ROOT>]");
   }
   return { team, root };
+}
+
+function stripControlSequences(text: string): string {
+  return text
+    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-_]/g, "")
+    .replace(/\t/g, " ")
+    .replace(/\r/g, "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+    .replace(/[\x80-\x9f]/g, "");
+}
+
+function splitSanitizedLines(text: string): string[] {
+  return stripControlSequences(String(text)).split("\n");
 }
 
 export function readDashboardData(
@@ -142,7 +164,27 @@ export function readDashboardData(
   } catch {
     messages = [];
   }
-  return { team, teamFile, bots, tasks, events, messages };
+  const botUnread: Record<string, number> = {};
+  for (const bot of bots) {
+    try {
+      const read = new Set(store.getReadState(team, bot.name).read_ids);
+      botUnread[bot.name] = store
+        .listMessages(team, bot.name)
+        .filter((message) => !read.has(message.id)).length;
+    } catch {
+      botUnread[bot.name] = 0;
+    }
+  }
+  return {
+    team,
+    teamFile,
+    bots,
+    tasks,
+    events,
+    messages,
+    bot_unread: botUnread,
+    team_missing: teamFile === null,
+  };
 }
 
 function formatEventLine(event: EventFile): string {
@@ -193,67 +235,115 @@ export function renderDashboard(data: DashboardData, options: DashboardRenderOpt
   const height = Math.max(10, options.height ?? DEFAULT_ROWS);
   const activePane = options.activePane ?? 0;
   const selected = options.selected ?? { bots: 0, tasks: 0, events: 0 };
-  const fit = (line: string) => clipDisplayWidth(line, width);
-  const lines: string[] = [];
-
-  lines.push(
+  const fit = (line: string) => clipDisplayWidth(stripControlSequences(line), width);
+  const teamStatusSuffix =
+    data.teamFile === null || data.team_missing
+      ? " (team missing)"
+      : data.teamFile?.status === "closed"
+        ? " (closed)"
+        : "";
+  const headerLines = [
     fit(
-      `pi-bot dashboard · team ${data.team}${options.disconnected ? " · events: 3s poll fallback" : ""}`,
+      `pi-bot dashboard · team ${data.team}${teamStatusSuffix}${
+        options.disconnected ? " · events: 3s poll fallback" : ""
+      }`,
     ),
+    fit("═".repeat(Math.min(width, 80))),
+  ];
+  const footerLine = fit(
+    "Keys: ↑/↓ select · Tab pane · f focus · k stop · t task · m message · r refresh · q quit",
   );
-  lines.push(fit("═".repeat(Math.min(width, 80))));
-
-  lines.push(fit(`${activePane === 0 ? "▶" : " "} [BOTS] (${data.bots.length})`));
-  if (data.bots.length === 0) {
-    lines.push(fit("   (no bots)"));
-  } else {
-    data.bots.forEach((bot, index) => {
-      const marker = activePane === 0 && index === selected.bots ? ">" : " ";
-      const line = `${marker} ${bot.name} [${bot.status}] mode=${bot.mode}${
-        bot.isolation === "worktree" ? " isolation=worktree" : ""
-      } task=${bot.current_task_id ?? "-"} role=${bot.role}`;
-      lines.push(fit(line));
-    });
-  }
-
-  lines.push(fit(`${activePane === 1 ? "▶" : " "} [TASKS] (${data.tasks.length})`));
-  if (data.tasks.length === 0) {
-    lines.push(fit("   (no tasks)"));
-  } else {
-    data.tasks.forEach((task, index) => {
-      const marker = activePane === 1 && index === selected.tasks ? ">" : " ";
-      lines.push(
+  const noticeLines = options.notice
+    ? splitSanitizedLines(options.notice).map((line) => fit(`[notice] ${line}`))
+    : [];
+  const confirmLines = options.confirmStop
+    ? [
         fit(
-          `${marker} ${task.id} [${task.status}] @${task.assignee ?? "-"} ${task.title}`,
+          `Stop bot "${stripControlSequences(options.confirmStop)}"? Press y to confirm, n or Esc to cancel.`,
         ),
-      );
-    });
-  }
-
-  lines.push(fit(`${activePane === 2 ? "▶" : " "} [EVENTS] (${data.events.length})`));
-  if (data.events.length === 0) {
-    lines.push(fit("   (no events)"));
-  } else {
-    data.events.forEach((event, index) => {
-      const marker = activePane === 2 && index === selected.events ? ">" : " ";
-      lines.push(fit(`${marker} ${formatEventLine(event)}`));
-    });
-  }
-
-  if (options.notice) lines.push(fit(`[notice] ${options.notice}`));
-  if (options.confirmStop) {
-    lines.push(
-      fit(`Stop bot "${options.confirmStop}"? Press y to confirm, n or Esc to cancel.`),
-    );
-  }
+      ]
+    : [];
+  let modalLines: string[] = [];
   if (options.modal) {
-    lines.push(fit(`══ ${options.modal.title} ══`));
-    for (const detail of options.modal.lines) lines.push(fit(detail));
-    lines.push(fit("[Esc] close"));
+    modalLines.push(fit(`══ ${stripControlSequences(options.modal.title)} ══`));
+    for (const detail of options.modal.lines) {
+      for (const sub of splitSanitizedLines(detail)) modalLines.push(fit(sub));
+    }
+    modalLines.push(fit("[Esc] close"));
   }
-  lines.push(fit("Keys: ↑/↓ select · Tab pane · f focus · k stop · t task · m message · r refresh · q quit"));
+  const maxModalLines = Math.max(
+    0,
+    height - (headerLines.length + 1 + noticeLines.length + confirmLines.length),
+  );
+  if (modalLines.length > maxModalLines) {
+    if (maxModalLines <= 0) {
+      modalLines = [];
+    } else {
+      const shown = modalLines.slice(0, maxModalLines - 1);
+      shown.push(fit(`… (${modalLines.length - (maxModalLines - 1)} more modal lines)`));
+      modalLines = shown;
+    }
+  }
 
-  if (lines.length > height) return lines.slice(0, height).join("\n");
+  const reservedOverlay = noticeLines.length + confirmLines.length + modalLines.length;
+  const availableForPanes = Math.max(0, height - (headerLines.length + 1 + reservedOverlay));
+  const paneBudgets = [0, 0, 0];
+  if (availableForPanes >= 3) {
+    const rowBudget = availableForPanes - 3;
+    const base = Math.floor(rowBudget / 3);
+    const remainder = rowBudget % 3;
+    paneBudgets[0] = base + (remainder > 0 ? 1 : 0);
+    paneBudgets[1] = base + (remainder > 1 ? 1 : 0);
+    paneBudgets[2] = base;
+  }
+  const lines: string[] = [...headerLines];
+
+  const renderPane = <T>(
+    paneIndex: number,
+    label: string,
+    items: T[],
+    renderItem: (item: T, marker: string) => string,
+  ) => {
+    if (availableForPanes < 3) return;
+    lines.push(fit(`${activePane === paneIndex ? "▶" : " "} [${label}] (${items.length})`));
+    const rows = paneBudgets[paneIndex] ?? 0;
+    if (rows <= 0) return;
+    if (items.length === 0) {
+      lines.push(fit(`   (no ${label.toLowerCase()})`));
+      return;
+    }
+    const key = PANE_KEYS[paneIndex];
+    const selectedIndex = Math.max(0, Math.min(selected[key], items.length - 1));
+    const start =
+      items.length <= rows
+        ? 0
+        : Math.max(0, Math.min(selectedIndex - Math.floor(rows / 2), items.length - rows));
+    const visible = items.slice(start, start + rows);
+    visible.forEach((item, offset) => {
+      const globalIndex = start + offset;
+      const marker = activePane === paneIndex && globalIndex === selectedIndex ? ">" : " ";
+      lines.push(fit(renderItem(item, marker)));
+    });
+  };
+
+  renderPane(0, "BOTS", data.bots, (bot, marker) => {
+    const hcStatus = data.bot_hc_status?.[bot.name];
+    const hcText = hcStatus
+      ? ` hc=${hcStatus}${hcStatus === "blocked" || hcStatus === "error" ? " ⚠" : ""}`
+      : "";
+    const unread = data.bot_unread?.[bot.name] ?? 0;
+    return `${marker} ${bot.name} [${bot.status}] term=${bot.terminal_id ?? "-"}${hcText} unread=${unread} mode=${bot.mode}${
+      bot.isolation === "worktree" ? " isolation=worktree" : ""
+    } task=${bot.current_task_id ?? "-"}${bot.worktree_path ? ` worktree=${bot.worktree_path}` : ""} role=${bot.role}`;
+  });
+  renderPane(1, "TASKS", data.tasks, (task, marker) => {
+    const deps = task.depends_on.length > 0 ? ` deps=${task.depends_on.join(",")}` : "";
+    return `${marker} ${task.id} [${task.status}] @${task.assignee ?? "-"}${deps} ${task.title}`;
+  });
+  renderPane(2, "EVENTS", data.events, (event, marker) => `${marker} ${formatEventLine(event)}`);
+
+  lines.push(...noticeLines, ...confirmLines, ...modalLines, footerLine);
+  if (lines.length > height) return lines.slice(lines.length - height).join("\n");
   return lines.join("\n");
 }
 
@@ -287,6 +377,7 @@ export class DashboardApp {
   private inputListener: ((chunk: any) => void) | null;
   private resizeListener: (() => void) | null;
   private sigtermListener: (() => void) | null;
+  private sigintListener: (() => void) | null;
   private stopping: boolean;
 
   constructor(options: DashboardAppOptions) {
@@ -335,6 +426,7 @@ export class DashboardApp {
     this.inputListener = null;
     this.resizeListener = null;
     this.sigtermListener = null;
+    this.sigintListener = null;
     this.stopping = false;
   }
 
@@ -362,8 +454,28 @@ export class DashboardApp {
     }
   }
 
-  refresh(writeFrame = true): void {
-    this.data = readDashboardData(this.store, this.team);
+  async refresh(writeFrame = true): Promise<void> {
+    try {
+      const next = readDashboardData(this.store, this.team);
+      const statuses: Record<string, string> = {};
+      if (typeof (this.hc as any)?.get === "function") {
+        for (const bot of next.bots) {
+          if (bot.status !== "live" || !bot.terminal_id) continue;
+          try {
+            const info = await this.hc.get(bot.terminal_id);
+            if (typeof info.status === "string" && info.status) {
+              statuses[bot.name] = info.status;
+            }
+          } catch {
+            // best-effort live status
+          }
+        }
+      }
+      next.bot_hc_status = statuses;
+      this.data = next;
+    } catch (err) {
+      this.notice = `Refresh error: ${err instanceof Error ? err.message : String(err)}`;
+    }
     this.clampSelection();
     if (writeFrame && this.running) this.writeFrame();
   }
@@ -382,6 +494,7 @@ export class DashboardApp {
   }
 
   writeFrame(): void {
+    if (!this.running) return;
     const frame = this.frameText();
     this.lastFrame = frame;
     this.output?.write?.(`\x1b[H\x1b[2J${frame}`);
@@ -422,8 +535,10 @@ export class DashboardApp {
       this.output.on("resize", this.resizeListener);
     }
     this.sigtermListener = this.onSigterm;
+    this.sigintListener = this.onSigterm;
     this.processRef.on("SIGTERM", this.sigtermListener);
-    this.refresh(false);
+    this.processRef.on("SIGINT", this.sigintListener);
+    await this.refresh(false);
     this.writeFrame();
     this.startEventStream();
   }
@@ -433,32 +548,71 @@ export class DashboardApp {
     this.pollingFallback = true;
     this.pollingTimer = setInterval(() => {
       this.pollCount++;
-      this.refresh();
+      void this.refresh().catch(() => undefined);
     }, this.pollIntervalMs);
     this.pollingTimer.unref?.();
-    this.refresh();
+    void this.refresh().catch(() => undefined);
   }
 
   private startEventStream(): void {
+    let handle: { stop: () => void; done: Promise<void> } | null = null;
+    let failedBeforeAssign = false;
+    const fallback = () => {
+      if (handle) {
+        try {
+          handle.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (this.streamHandle) {
+        try {
+          this.streamHandle.stop();
+        } catch {
+          // ignore
+        }
+        this.streamHandle = null;
+      }
+      if (this.streamController) {
+        try {
+          this.streamController.abort();
+        } catch {
+          // ignore
+        }
+        this.streamController = null;
+      }
+      if (this.running) this.enterPollingFallback();
+    };
     try {
       this.streamController = new AbortController();
-      const handle = this.hc.spawnEvents(this.team, {
+      handle = this.hc.spawnEvents(this.team, {
         signal: this.streamController.signal,
         onEvent: () => {
-          this.refresh();
+          if (this.running) void this.refresh().catch(() => undefined);
         },
         onError: () => {
-          this.enterPollingFallback();
+          if (!handle) failedBeforeAssign = true;
+          fallback();
         },
       });
       this.streamHandle = handle;
+      if (failedBeforeAssign) {
+        try {
+          handle.stop();
+        } catch {
+          // ignore
+        }
+        this.streamHandle = null;
+        if (this.running) this.enterPollingFallback();
+        return;
+      }
       void handle.done.then(() => {
         if (this.running && this.streamHandle === handle) {
-          this.enterPollingFallback();
+          fallback();
         }
       });
     } catch {
-      this.enterPollingFallback();
+      fallback();
     }
   }
 
@@ -471,6 +625,7 @@ export class DashboardApp {
       clearInterval(this.pollingTimer);
       this.pollingTimer = null;
     }
+    this.pollingFallback = false;
     if (this.streamHandle) {
       try {
         this.streamHandle.stop();
@@ -505,6 +660,14 @@ export class DashboardApp {
       }
       this.sigtermListener = null;
     }
+    if (this.sigintListener) {
+      if (typeof this.processRef.off === "function") {
+        this.processRef.off("SIGINT", this.sigintListener);
+      } else if (typeof this.processRef.removeListener === "function") {
+        this.processRef.removeListener("SIGINT", this.sigintListener);
+      }
+      this.sigintListener = null;
+    }
     if (typeof this.input?.setRawMode === "function") {
       try {
         this.input.setRawMode(false);
@@ -523,23 +686,59 @@ export class DashboardApp {
     const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
     let i = 0;
     while (i < text.length) {
-      if (text.startsWith("\x1b[A", i)) {
-        await this.handleKey("up");
-        i += 3;
-      } else if (text.startsWith("\x1b[B", i)) {
-        await this.handleKey("down");
-        i += 3;
-      } else if (text[i] === "\x1b") {
-        await this.handleKey("escape");
+      if (text[i] === "\x1b") {
+        if (i + 1 >= text.length) {
+          await this.handleKey("escape");
+          i += 1;
+          continue;
+        }
+        const next = text[i + 1];
+        if (next === "[") {
+          let j = i + 2;
+          while (j < text.length) {
+            const code = text.charCodeAt(j);
+            if (code >= 0x20 && code <= 0x3f) {
+              j++;
+              continue;
+            }
+            break;
+          }
+          if (j < text.length) {
+            const code = text.charCodeAt(j);
+            if (code >= 0x40 && code <= 0x7e) {
+              const sequence = text.slice(i, j + 1);
+              if (sequence === "\x1b[A") await this.handleKey("up");
+              else if (sequence === "\x1b[B") await this.handleKey("down");
+              i = j + 1;
+              continue;
+            }
+          }
+          // Incomplete/non-CSI escape sequence: consume it without spurious keys.
+          break;
+        }
+        if (next === "O") {
+          if (i + 2 < text.length) {
+            const third = text[i + 2];
+            if (third === "A") await this.handleKey("up");
+            else if (third === "B") await this.handleKey("down");
+            i += 3;
+            continue;
+          }
+          break;
+        }
+        // ESC followed by another character is not a standalone Escape.
         i += 1;
-      } else if (text[i] === "\t") {
+        continue;
+      }
+      const ch = text[i];
+      if (ch === "\t") {
         await this.handleKey("tab");
         i += 1;
-      } else if (text[i] === "\x03") {
+      } else if (ch === "\x03") {
         await this.handleKey("ctrl_c");
         i += 1;
       } else {
-        await this.handleKey(text[i]);
+        await this.handleKey(ch);
         i += 1;
       }
     }
@@ -630,11 +829,20 @@ export class DashboardApp {
     if (key === "m") {
       const event = this.data.events[this.selected.events];
       if (event) {
+        const lines = eventDetailLines(event);
+        const messageId =
+          event.kind === "mail" && event.summary && typeof event.summary === "object"
+            ? (event.summary as Record<string, unknown>).message_id
+            : undefined;
+        if (typeof messageId === "string") {
+          const message = this.data.messages.find((entry) => entry.id === messageId);
+          if (message) lines.push(...messageDetailLines(message));
+        }
         this.modal = {
           type: "event",
           id: event.id,
           title: `Event ${event.id}`,
-          lines: eventDetailLines(event),
+          lines,
         };
       } else {
         const message = this.data.messages[this.data.messages.length - 1];
@@ -654,7 +862,7 @@ export class DashboardApp {
     }
     if (key === "r") {
       this.notice = "Refreshed";
-      this.refresh(false);
+      await this.refresh(false);
       this.writeFrame();
       return;
     }
@@ -679,7 +887,7 @@ export class DashboardApp {
         this.notice = err instanceof Error ? err.message : String(err);
       }
     }
-    this.refresh(false);
+    await this.refresh(false);
   }
 }
 
