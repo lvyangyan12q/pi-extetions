@@ -98,6 +98,7 @@
 
 | 优先级 | 问题 / 规划能力 | 建议载体 | 触发条件（满足再立项） | 核心边界与验收要求 |
 |---|---|---|---|---|
+| P1 | `pi-bot` 多团队总控与已关闭团队可视化管理（Phase 3） | 现有 `extensions/pi-bot/` | 团队 `close-team` 后从 `herdr-app` 左侧 Space 消失，难以查看历史任务/事件/保留 worktree 或跨团队启停 | 新增 `herdr-app` 全局只读/总控看板（如 `dashboard.ts --all` / 常驻 `bot:hub` 视图，支持切换查看 `active`/`closing`/`closed` 团队的任务、信箱、事件与脏 worktree 并一键重启/清理）；补齐 `/bot status [team]`、`/bot close-team [team]`、`/bot open-dashboard [team]`（支持只读查看已关闭团队）与 `/bot prune-team <team>`（仅清理无脏 worktree 的已关闭团队目录）；不增加工具 Schema 体积 |
 | P1 | 早期大工具输出微压缩 | `extensions/context-trim/` | 新会话仍频繁撞 180k 压缩，或 `usage.jsonl` 缓存命中率明显下降 | 通过 `context` 钩子按批替换早期超阈值 `toolResult`，不改磁盘日志，不每轮逐条破坏缓存 |
 | P1 | 单文件结构大纲定位 | `extensions/file-outline/` | 阅读大 Java / SQL / OpenAPI / Markdown 时频繁连续翻页 `read` | 独立只读单工具、零 npm 依赖、零常驻进程、与 `shell-guard` 零耦合，单次输出 <= 3 KB |
 | P1 | 本轮变更追踪与选择性恢复 | `extensions/pi-changes/` | 工作区含人工未提交修改时，需要精确区分 AI 改动并按文件/片段安全回滚 | 不依赖全局 `git stash`；恢复前展示差异并检测并发修改冲突 |
