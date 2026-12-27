@@ -8,7 +8,7 @@ Pi coding agent 的本地扩展集合。**所有自研扩展源码统一放在 `
 |---|---|---|---|
 | [shell-guard](extensions/shell-guard/) | Phase 1 + Phase 2 已实现 | [shell-guard-design.md](docs/shell-guard-design.md) | 全盘扫描保护、分层超时、Bash 后台任务、状态查询、取消与 stdin 交互 |
 | [mini-subagent](extensions/mini-subagent/) | 已实现 | [mini-subagent-design.md](docs/mini-subagent-design.md) | 进程内轻量异步子 Agent（4 工具 + `/agents` + `git worktree` 隔离，替代 `pi-subagents`） |
-| `pi-bot` | 设计草案 | [pi-bot-design.md](docs/pi-bot-design.md) | 基于 `herdr-core` (`hc`) + `herdr-app` 独立 Space 的多 Bot 联动扩展（任务看板、Bot 管理与结构化信箱通信） |
+| [pi-bot](extensions/pi-bot/) | Phase 1 + Phase 2 已实现 | [pi-bot-design.md](docs/pi-bot-design.md) | 基于 `herdr-core` (`hc`) + `herdr-app` 独立 Space 的多 Bot 联动扩展（4 工具 + `/bot`、分片信箱与任务 DAG、6 Bot 护栏、Profile/MEMORY、`git worktree` 隔离与回收、`dashboard.ts` 终端看板） |
 | `pi-changes` | 规划中 | [maintenance-log.md](docs/maintenance-log.md) | 本轮变更追踪、Diff、检查点与选择性恢复 |
 | `pi-permissions` | 规划中 | [maintenance-log.md](docs/maintenance-log.md) | 统一权限模式与执行边界 |
 | `pi-ask-user` | 规划中 | [maintenance-log.md](docs/maintenance-log.md) | 结构化用户提问工具 |
@@ -53,7 +53,7 @@ npm test
 extensions/**/__tests__/*.test.ts
 ```
 
-当前 `shell-guard` 与 `mini-subagent` 均使用本机 Node.js 运行测试（共 59 项离线测试）。没有引入额外运行时依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力。
+当前 `shell-guard`、`mini-subagent` 与 `pi-bot` 均使用本机 Node.js 运行测试（共 119 项离线测试）。没有引入额外运行时依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK。
 
 ## 新增扩展约定
 

@@ -364,7 +364,7 @@ test("/bot command parses quoted args, --readonly, multi-word send, aliases, and
         };
       }
       if (input.action === "focus" && input.name === "dashboard") {
-        throw new PiBotError("Dashboard focus is available in Phase 2", "invalid_input");
+        return { ok: true, action: "focus", team: "default", gui_mode: "herdr_app", space_id: "sp_1" };
       }
       if (input.action === "start") {
         return { ok: true, action: "start", team: "default", bot: { name: input.name, mode: input.mode ?? "edit" } };
@@ -479,8 +479,18 @@ test("/bot command parses quoted args, --readonly, multi-word send, aliases, and
   assert.equal(calls.at(-1)!.input.action, "close_team");
 
   await handler("focus dashboard", mock.ctx);
-  assert.equal(mock.notifications.at(-1)?.level, "error");
-  assert.match(mock.notifications.at(-1)?.text ?? "", /Phase 2/i);
+  assert.equal(calls.at(-1)?.input?.action, "focus");
+  assert.equal(calls.at(-1)?.input?.name, "dashboard");
+  assert.equal(mock.notifications.at(-1)?.level, "info");
+  assert.match(mock.notifications.at(-1)?.text ?? "", /Focused dashboard/i);
+
+  await handler("start workerbot --profile coder --worktree --role \"Work Tree\"", mock.ctx);
+  const worktreeStart = calls.at(-1)!;
+  assert.equal(worktreeStart.input.action, "start");
+  assert.equal(worktreeStart.input.name, "workerbot");
+  assert.equal(worktreeStart.input.profile, "coder");
+  assert.equal(worktreeStart.input.isolation, "worktree");
+  assert.equal(worktreeStart.input.role, "Work Tree");
 
   await handler('start coder --role "unterminated', mock.ctx);
   assert.equal(mock.notifications.at(-1)?.level, "error");

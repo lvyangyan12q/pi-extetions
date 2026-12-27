@@ -11,6 +11,7 @@ export const MAX_MESSAGE_BODY_BYTES = 16 * 1024;
 export const INBOX_BODY_BUDGET_BYTES = 8 * 1024;
 export const MAX_MAILBOX_FILES = 500;
 export const MAX_EVENTS = 2000;
+export const MAX_MEMORY_BYTES = 8 * 1024;
 export const DEFAULT_MAX_HOPS = 6;
 export const MAX_TASK_MESSAGES = 24;
 export const MAX_PAIR_ALTERNATIONS = 8;
@@ -84,6 +85,27 @@ export interface ProfileConfig {
   isolation?: "none" | "worktree";
   can_spawn?: boolean;
 }
+
+export const PROFILE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "name",
+  "role",
+  "mode",
+  "system_prompt",
+  "model",
+  "thinking",
+  "isolation",
+  "can_spawn",
+]);
+
+export const PROFILE_THINKING_LEVELS: ReadonlySet<string> = new Set([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
 
 export interface BotRecord {
   name: string;
@@ -378,6 +400,66 @@ export function validateBotName(name: unknown): string {
 
 export function validateProfileName(profile: unknown): string {
   return assertIdentifier(profile, PROFILE_RE, "profile name");
+}
+
+export function validateProfileConfig(raw: unknown, expectedName?: string): ProfileConfig {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PiBotError("Profile JSON must be an object", "invalid_input");
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!PROFILE_ALLOWED_KEYS.has(key)) {
+      throw new PiBotError(`Unknown profile field: ${key}`, "invalid_input");
+    }
+  }
+  const name = validateProfileName(obj.name);
+  if (expectedName !== undefined && name !== expectedName) {
+    throw new PiBotError(
+      `Profile name mismatch: file ${expectedName}.json declares ${name}`,
+      "invalid_input",
+    );
+  }
+  if (typeof obj.role !== "string" || obj.role.trim() === "") {
+    throw new PiBotError("Profile role must be a non-empty string", "invalid_input");
+  }
+  const profile: ProfileConfig = { name, role: obj.role };
+  if (obj.mode !== undefined) {
+    if (obj.mode !== "readonly" && obj.mode !== "edit") {
+      throw new PiBotError(`Invalid profile mode: ${String(obj.mode)}`, "invalid_input");
+    }
+    profile.mode = obj.mode;
+  }
+  if (obj.system_prompt !== undefined) {
+    if (typeof obj.system_prompt !== "string") {
+      throw new PiBotError("Profile system_prompt must be a string", "invalid_input");
+    }
+    profile.system_prompt = obj.system_prompt;
+  }
+  if (obj.model !== undefined) {
+    if (typeof obj.model !== "string") {
+      throw new PiBotError("Profile model must be a string", "invalid_input");
+    }
+    profile.model = obj.model;
+  }
+  if (obj.thinking !== undefined) {
+    if (typeof obj.thinking !== "string" || !PROFILE_THINKING_LEVELS.has(obj.thinking)) {
+      throw new PiBotError(`Invalid profile thinking level: ${String(obj.thinking)}`, "invalid_input");
+    }
+    profile.thinking = obj.thinking as ProfileConfig["thinking"];
+  }
+  if (obj.isolation !== undefined) {
+    if (obj.isolation !== "none" && obj.isolation !== "worktree") {
+      throw new PiBotError(`Invalid profile isolation: ${String(obj.isolation)}`, "invalid_input");
+    }
+    profile.isolation = obj.isolation;
+  }
+  if (obj.can_spawn !== undefined) {
+    if (typeof obj.can_spawn !== "boolean") {
+      throw new PiBotError("Profile can_spawn must be a boolean", "invalid_input");
+    }
+    profile.can_spawn = obj.can_spawn;
+  }
+  return profile;
 }
 
 export function validateTaskId(taskId: unknown): string {
@@ -726,6 +808,88 @@ export class BotStore {
       fs.mkdirSync(this.readDir(team), { recursive: true });
       fs.mkdirSync(this.eventsDir(team), { recursive: true });
     }
+  }
+
+  // ---- profiles & memory ----
+
+  profilePath(profile: string): string {
+    const valid = validateProfileName(profile);
+    const target = path.join(this.profilesDir(), `${valid}.json`);
+    if (!isInside(this.root, target)) {
+      throw new PiBotError(`Profile path escapes root: ${profile}`, "invalid_input");
+    }
+    return target;
+  }
+
+  loadProfile(profile: string): ProfileConfig {
+    const valid = validateProfileName(profile);
+    const file = this.profilePath(valid);
+    let text: string;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") {
+        throw new PiBotError(`Profile not found: ${valid}`, "not_found", { profile: valid });
+      }
+      throw new PiBotError(
+        `Failed to read profile ${valid}: ${err instanceof Error ? err.message : String(err)}`,
+        "storage_error",
+        { profile: valid },
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new PiBotError(`Invalid JSON in profile ${valid}`, "invalid_input", { profile: valid });
+    }
+    return validateProfileConfig(parsed, valid);
+  }
+
+  memoryPath(team: string, name: string, profile?: string | null): string {
+    validateTeamName(team);
+    validateBotName(name);
+    let target: string;
+    if (profile !== undefined && profile !== null) {
+      const validProfile = validateProfileName(profile);
+      target = path.join(this.memoryDir(), "profiles", validProfile, "MEMORY.md");
+    } else {
+      target = path.join(this.memoryDir(), "teams", team, name, "MEMORY.md");
+    }
+    if (!isInside(this.root, target)) {
+      throw new PiBotError(`Memory path escapes root: ${name}`, "invalid_input");
+    }
+    return target;
+  }
+
+  readMemory(
+    team: string,
+    name: string,
+    profile?: string | null,
+  ): { path: string; exists: boolean; text: string; truncated: boolean; bytes: number } {
+    const file = this.memoryPath(team, name, profile);
+    let raw: string;
+    try {
+      raw = fs.readFileSync(file, "utf8");
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") {
+        return { path: file, exists: false, text: "", truncated: false, bytes: 0 };
+      }
+      throw new PiBotError(
+        `Failed to read memory ${file}: ${err instanceof Error ? err.message : String(err)}`,
+        "storage_error",
+        { file },
+      );
+    }
+    const bytes = utf8ByteLength(raw);
+    if (bytes <= MAX_MEMORY_BYTES) {
+      return { path: file, exists: true, text: raw, truncated: false, bytes };
+    }
+    const suffix = "\n[truncated to 8 KB]";
+    const budget = Math.max(0, MAX_MEMORY_BYTES - utf8ByteLength(suffix));
+    const slice = sliceUtf8ByBytes(raw, 0, budget);
+    const text = `${slice.text}${suffix}`;
+    return { path: file, exists: true, text, truncated: true, bytes };
   }
 
   // ---- generic JSON helpers ----

@@ -1,0 +1,412 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { test, type TestContext } from "node:test";
+import {
+  DashboardApp,
+  clipDisplayWidth,
+  displayWidth,
+  parseDashboardArgs,
+  readDashboardData,
+  renderDashboard,
+} from "../dashboard.ts";
+import { BotStore } from "../store.ts";
+import type { BotRecord, TeamFile } from "../store.ts";
+import { delay, setupTempBotRoot, waitFor } from "./test-utils.ts";
+
+function makeTeam(team: string, root: string, cwd: string, bots: Record<string, BotRecord> = {}): TeamFile {
+  const now = new Date().toISOString();
+  return {
+    schema_version: 1,
+    team,
+    status: "active",
+    core_id: "core-1",
+    coordinator_terminal_id: "term_coord",
+    space_id: "sp_1",
+    control_tab_id: "tab_1",
+    control_terminal_id: "term_ctrl",
+    managed: true,
+    cwd,
+    bots,
+    pair_guard_reset_at: {},
+    created_at: now,
+    updated_at: now,
+  };
+}
+
+function makeBot(name: string, team: string, cwd: string, overrides: Partial<BotRecord> = {}): BotRecord {
+  const now = new Date().toISOString();
+  return {
+    name,
+    hc_name: `bot-${team}-${name}`,
+    terminal_id: `term_${name}`,
+    core_id: "core-1",
+    role: "coder",
+    mode: "edit",
+    profile: null,
+    model: null,
+    thinking: null,
+    can_spawn: false,
+    isolation: "none",
+    cwd,
+    worktree_path: null,
+    child_cwd: cwd,
+    base_head: null,
+    repo_root: null,
+    managed: true,
+    status: "live",
+    current_task_id: null,
+    last_active_at: now,
+    created_at: now,
+    ...overrides,
+  };
+}
+
+function setupDashboardStore(t: TestContext) {
+  const root = setupTempBotRoot(t, "pi-bot-dashboard-");
+  const cwd = path.join(root, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  const store = new BotStore({ root });
+  store.ensureLayout("team1");
+  store.writeTeam(
+    "team1",
+    makeTeam("team1", root, cwd, {
+      coder: makeBot("coder", "team1", cwd, { current_task_id: "tsk_11112222" }),
+      tester: makeBot("tester", "team1", cwd, { mode: "readonly", status: "stopped" }),
+    }),
+  );
+  const ts1 = new Date().toISOString();
+  store.writeTask("team1", "tsk_11112222", {
+    schema_version: 1,
+    id: "tsk_11112222",
+    team: "team1",
+    title: "实现核心模块与中文标题裁剪验证",
+    description: "详情描述",
+    assignee: "coder",
+    depends_on: [],
+    status: "in_progress",
+    pending_notify: false,
+    guard_reset_at: null,
+    status_or_artifact_updated_at: ts1,
+    notes: [{ ts: ts1, by: "coder", text: "working" }],
+    artifacts: ["src/a.ts"],
+    created_at: ts1,
+    updated_at: ts1,
+  });
+  store.writeTask("team1", "tsk_33334444", {
+    schema_version: 1,
+    id: "tsk_33334444",
+    team: "team1",
+    title: "已取消任务",
+    description: "cancel me",
+    assignee: null,
+    depends_on: [],
+    status: "cancelled",
+    pending_notify: false,
+    guard_reset_at: null,
+    status_or_artifact_updated_at: ts1,
+    notes: [],
+    artifacts: [],
+    created_at: ts1,
+    updated_at: ts1,
+  });
+  store.appendEvent("team1", {
+    kind: "mail",
+    actor: "coder",
+    target: "coordinator",
+    summary: { message: "hello event" },
+  });
+  store.appendEvent("team1", {
+    kind: "task",
+    actor: "coordinator",
+    target: "tsk_11112222",
+    task_id: "tsk_11112222",
+    summary: { status: "in_progress" },
+  });
+  store.sendMessage("team1", {
+    from_member: "coder",
+    to: "coordinator",
+    body: "message body for dashboard detail",
+  });
+  return { root, cwd, store };
+}
+
+test("dashboard renders bots/tasks/events with cancelled status and CJK-safe width clipping", (t) => {
+  const { store } = setupDashboardStore(t);
+  const data = readDashboardData(store, "team1");
+  assert.equal(data.bots.length, 2);
+  assert.equal(data.tasks.some((task) => task.status === "cancelled"), true);
+  assert.ok(data.events.length >= 2);
+  assert.ok(data.messages.length >= 1);
+
+  const output = renderDashboard(data, {
+    width: 30,
+    height: 60,
+    activePane: 1,
+    selected: { bots: 0, tasks: 1, events: 0 },
+  });
+  assert.match(output, /\[BOTS\]/);
+  assert.match(output, /\[TASKS\]/);
+  assert.match(output, /\[EVENTS\]/);
+  assert.match(output, /\[cancelled\]/);
+  assert.match(output, /tsk_33334444/);
+  assert.match(output, /▶ \[TASKS\]/);
+  for (const line of output.split("\n")) {
+    assert.ok(displayWidth(line) <= 30, `line exceeds width: ${line} (${displayWidth(line)})`);
+    assert.equal(line.includes("\uFFFD"), false);
+  }
+
+  assert.equal(displayWidth("中文ab"), 6);
+  const clipped = clipDisplayWidth("中文测试文本很长很长", 7);
+  assert.ok(displayWidth(clipped) <= 7);
+  assert.equal(clipped.includes("\uFFFD"), false);
+  assert.ok(clipped.endsWith("…"));
+  const emoji = clipDisplayWidth("😀😀😀", 3);
+  assert.ok(displayWidth(emoji) <= 3);
+
+  assert.deepEqual(parseDashboardArgs(["--team", "team1", "--root", "/tmp/bots"]), {
+    team: "team1",
+    root: "/tmp/bots",
+  });
+  assert.throws(() => parseDashboardArgs([]), /--team/);
+});
+
+class MemoryOutput extends EventEmitter {
+  columns = 100;
+  rows = 60;
+  text = "";
+  isTTY = false;
+  write(chunk: string | Buffer) {
+    this.text += String(chunk);
+    return true;
+  }
+}
+
+function createDashboardHarness(t: TestContext, options: { pollIntervalMs?: number } = {}) {
+  const { root, cwd, store } = setupDashboardStore(t);
+  let streamOptions: any = null;
+  let resolveDone!: () => void;
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+  let streamStopped = 0;
+  const hc: any = {
+    spawnEvents(team: string, opts: any) {
+      streamOptions = { team, opts };
+      return {
+        stop() {
+          streamStopped++;
+        },
+        done,
+      };
+    },
+  };
+  const focusCalls: string[] = [];
+  const herdrApp: any = {
+    async agentFocus(terminal: string) {
+      focusCalls.push(terminal);
+      return { ok: true, available: true };
+    },
+  };
+  const stopCalls: any[] = [];
+  const manager: any = {
+    async stopBot(input: any) {
+      stopCalls.push(input);
+      return {
+        ok: true,
+        action: "stop",
+        team: "team1",
+        bot: { name: input.name, status: "stopped" },
+        retained_worktrees: [
+          { bot: input.name, worktree_path: "/wt/dirty", dirty: true, diff_stat: "1 file changed" },
+        ],
+      };
+    },
+  };
+  const input = new PassThrough() as any;
+  const rawModes: boolean[] = [];
+  input.setRawMode = (raw: boolean) => {
+    rawModes.push(raw);
+    return input;
+  };
+  const output = new MemoryOutput();
+  const processRef = new EventEmitter();
+  const app = new DashboardApp({
+    team: "team1",
+    root,
+    store,
+    hc,
+    herdrApp,
+    manager,
+    input,
+    output,
+    process: processRef as any,
+    pollIntervalMs: options.pollIntervalMs ?? 15,
+  });
+  return {
+    app,
+    root,
+    cwd,
+    store,
+    input,
+    output,
+    processRef,
+    rawModes,
+    focusCalls,
+    stopCalls,
+    get streamOptions() {
+      return streamOptions;
+    },
+    resolveStreamDone: () => resolveDone(),
+    get streamStopped() {
+      return streamStopped;
+    },
+  };
+}
+
+test("DashboardApp supports navigation, modals, focus, confirm-stop, refresh, and stream fallback", async (t) => {
+  const h = createDashboardHarness(t);
+  const { app, output, input, rawModes, focusCalls, stopCalls } = h;
+  await app.start();
+  assert.equal(app.running, true);
+  assert.equal(rawModes.at(-1), true);
+  assert.ok(output.text.includes("\x1b[?1049h"));
+  assert.match(app.lastFrame, /\[BOTS\]/);
+  assert.equal(h.streamOptions.team, "team1");
+  assert.equal(app.data.bots[0].name, "coder");
+
+  // stdout resize redraws the frame.
+  const framesBeforeResize = output.text.split("\x1b[H\x1b[2J").length;
+  output.emit("resize");
+  assert.ok(output.text.split("\x1b[H\x1b[2J").length > framesBeforeResize);
+
+  // Up/Down and Tab across three panes.
+  await app.handleInput("\x1b[B");
+  assert.equal(app.selected.bots, 1);
+  await app.handleInput("\x1b[A");
+  assert.equal(app.selected.bots, 0);
+  await app.handleInput("\t");
+  assert.equal(app.paneIndex, 1);
+  assert.match(app.lastFrame, /▶ \[TASKS\]/);
+  await app.handleInput("\t");
+  assert.equal(app.paneIndex, 2);
+  assert.match(app.lastFrame, /▶ \[EVENTS\]/);
+
+  // Task detail modal and Esc close.
+  await app.handleInput("\t");
+  assert.equal(app.paneIndex, 0);
+  await app.handleInput("\t");
+  await app.handleInput("\x1b[B");
+  assert.equal(app.selected.tasks, 1);
+  await app.handleInput("t");
+  assert.equal(app.modal?.type, "task");
+  assert.match(app.lastFrame, /已取消任务/);
+  assert.match(app.lastFrame, /status: cancelled/);
+  await app.handleInput("\x1b");
+  assert.equal(app.modal, null);
+
+  // Event detail modal and Esc close.
+  await app.handleInput("\t");
+  assert.equal(app.paneIndex, 2);
+  await app.handleInput("m");
+  assert.equal(app.modal?.type, "event");
+  assert.match(app.lastFrame, /Event evt_/);
+  await app.handleInput("\x1b");
+  assert.equal(app.modal, null);
+
+  // Focus selected bot uses herdr-app agent.focus with terminal id.
+  await app.handleInput("\t");
+  assert.equal(app.paneIndex, 0);
+  await app.handleInput("f");
+  assert.deepEqual(focusCalls, ["term_coder"]);
+
+  // k confirmation: n/Esc cancels, y delegates to manager.stopBot.
+  await app.handleInput("k");
+  assert.equal(app.confirmStop, "coder");
+  assert.match(app.lastFrame, /Stop bot "coder"\?/);
+  await app.handleInput("n");
+  assert.equal(app.confirmStop, null);
+  assert.equal(stopCalls.length, 0);
+  await app.handleInput("k");
+  await app.handleInput("\x1b");
+  assert.equal(app.confirmStop, null);
+  assert.equal(stopCalls.length, 0);
+  await app.handleInput("k");
+  await app.handleInput("y");
+  assert.equal(stopCalls.length, 1);
+  assert.deepEqual(stopCalls[0], { action: "stop", team: "team1", name: "coder" });
+  assert.match(app.notice, /retained 1 worktree/);
+
+  // r force refresh picks up new store data.
+  h.store.writeTask("team1", "tsk_55556666", {
+    schema_version: 1,
+    id: "tsk_55556666",
+    team: "team1",
+    title: "new task after refresh",
+    description: "",
+    assignee: null,
+    depends_on: [],
+    status: "pending",
+    pending_notify: false,
+    guard_reset_at: null,
+    status_or_artifact_updated_at: new Date().toISOString(),
+    notes: [],
+    artifacts: [],
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  });
+  await app.handleInput("r");
+  assert.equal(app.notice, "Refreshed");
+  assert.ok(app.data.tasks.some((task) => task.id === "tsk_55556666"));
+
+  // Disconnect/close of hc.spawnEvents falls back to 3s-style polling.
+  h.resolveStreamDone();
+  await delay(0);
+  assert.equal(app.pollingFallback, true);
+  assert.match(app.lastFrame, /3s poll fallback/);
+  h.store.appendEvent("team1", {
+    kind: "alert",
+    actor: "coordinator",
+    summary: { polled: "after-fallback" },
+  });
+  await waitFor(() => app.pollCount >= 1, 1000, "dashboard polling fallback");
+  assert.ok(app.data.events.some((evt) => JSON.stringify(evt.summary).includes("after-fallback")));
+
+  // q restores terminal mode and stops stream/timers.
+  await app.handleInput("q");
+  assert.equal(app.running, false);
+  assert.equal(rawModes.at(-1), false);
+  assert.ok(output.text.includes("\x1b[?1049l\x1b[?25h"));
+  assert.ok(h.streamStopped >= 1);
+  assert.equal(h.processRef.listenerCount("SIGTERM"), 0);
+
+  // Ctrl+C and SIGTERM both restore terminal cleanly.
+  const ctrl = createDashboardHarness(t);
+  await ctrl.app.start();
+  await ctrl.app.handleInput("\x03");
+  assert.equal(ctrl.app.running, false);
+  assert.equal(ctrl.rawModes.at(-1), false);
+  assert.ok(ctrl.output.text.includes("\x1b[?1049l\x1b[?25h"));
+
+  const term = createDashboardHarness(t);
+  await term.app.start();
+  assert.equal(term.processRef.listenerCount("SIGTERM"), 1);
+  term.processRef.emit("SIGTERM");
+  assert.equal(term.app.running, false);
+  assert.equal(term.rawModes.at(-1), false);
+  assert.ok(term.output.text.includes("\x1b[?1049l\x1b[?25h"));
+});
+
+test("DashboardApp reports manager.stopBot ownership errors in notice", async (t) => {
+  const h = createDashboardHarness(t);
+  h.app.manager.stopBot = async () => {
+    throw new Error("Ownership check failed");
+  };
+  await h.app.start();
+  await h.app.handleInput("k");
+  await h.app.handleInput("y");
+  assert.match(h.app.notice, /Ownership check failed/);
+  h.app.stop();
+});

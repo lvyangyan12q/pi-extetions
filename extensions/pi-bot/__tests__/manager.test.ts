@@ -160,8 +160,11 @@ interface HerdrMockState {
   statusOk: boolean;
   spaces: any[];
   spaceNewPayloads: any[];
+  tabNewPayloads: any[];
   spaceClosePayloads: any[];
   focusCalls: string[];
+  tabSelectCalls: string[];
+  failTabSelectIds: Set<string>;
   doCalls: Array<{ command: string; payload: any }>;
   nextSpace: number;
   nextTab: number;
@@ -177,8 +180,11 @@ function createHerdrMock(options: { version?: string; statusOk?: boolean } = {})
     statusOk: options.statusOk ?? true,
     spaces: [],
     spaceNewPayloads: [],
+    tabNewPayloads: [],
     spaceClosePayloads: [],
     focusCalls: [],
+    tabSelectCalls: [],
+    failTabSelectIds: new Set(),
     doCalls: [],
     nextSpace: 1,
     nextTab: 1,
@@ -211,7 +217,7 @@ function createHerdrMock(options: { version?: string; statusOk?: boolean } = {})
         const tab = `tab_${state.nextTab++}`;
         const terminal = `term_ctrl_${state.nextTerm++}`;
         state.spaceNewPayloads.push(payload);
-        state.spaces.push({ id, name: payload.name, terminal });
+        state.spaces.push({ id, name: payload.name, terminal, tabs: [{ id: tab }] });
         return ok({ space: id, tab, pane: `pane_${id}`, terminal });
       }
       if (command === "space.close") {
@@ -219,11 +225,32 @@ function createHerdrMock(options: { version?: string; statusOk?: boolean } = {})
         state.spaces = state.spaces.filter((space) => space.id !== payload.id);
         return ok({ closed: true });
       }
+      if (command === "tab.new") {
+        state.tabNewPayloads.push(payload);
+        const tab = `tab_${state.nextTab++}`;
+        const terminal = `term_ctrl_${state.nextTerm++}`;
+        const space = state.spaces.find((entry) => entry.id === payload.space);
+        if (space) {
+          if (!Array.isArray(space.tabs)) space.tabs = [];
+          space.tabs.push({ id: tab });
+        }
+        return ok({ tab, pane: `pane_${tab}`, terminal });
+      }
       if (command === "agent.focus") {
         state.focusCalls.push(payload.terminal);
         return ok({ focused: payload.terminal });
       }
-      if (command === "tab.select") return ok({ selected: payload.id });
+      if (command === "tab.select") {
+        state.tabSelectCalls.push(payload.id);
+        if (state.failTabSelectIds.has(payload.id)) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ error: "unknown command: tab.select" }),
+            stderr: "",
+          };
+        }
+        return ok({ selected: payload.id });
+      }
       return ok({});
     }
     return ok({});
@@ -391,7 +418,7 @@ function startCoordinatorFixture(t: TestContext, herdrOptions?: { version?: stri
   return fixture.manager.initTeam({ action: "init_team" }).then(() => fixture);
 }
 
-test("init_team creates default team + Space with control shell, resolves teams, and fails closed for Phase 2 features", async (t) => {
+test("init_team creates default team + dashboard control Space, resolves teams, and validates Phase 2 inputs", async (t) => {
   const f = await startCoordinatorFixture(t);
   const team = f.store.readTeam("default")!;
   assert.equal(team.status, "active");
@@ -400,14 +427,14 @@ test("init_team creates default team + Space with control shell, resolves teams,
   assert.equal(team.control_tab_id, "tab_1");
   assert.equal(team.control_terminal_id, "term_ctrl_1");
   assert.equal(f.herdrMock.state.spaceNewPayloads.length, 1);
+  const dashboardPath = path.resolve(import.meta.dirname, "../dashboard.ts");
   assert.deepEqual(f.herdrMock.state.spaceNewPayloads[0], {
     name: "bot:default",
     folder: f.cwd,
     tab: "control",
+    argv: ["node", dashboardPath, "--team", "default", "--root", f.root],
     focus: false,
   });
-  // No dashboard.ts argv is ever spawned in Phase 1B.
-  assert.equal(JSON.stringify(f.herdrMock.state.spaceNewPayloads).includes("dashboard"), false);
   const session = f.store.readSession("term_coord");
   assert.equal(session?.active_team, "default");
 
@@ -448,23 +475,12 @@ test("init_team creates default team + Space with control shell, resolves teams,
   // session for term_other is absent, cwd match is unique among active teams.
   assert.equal(await cwdManager.resolveTeam(), "cwdteam");
 
-  // Phase 2 features fail closed with clear message.
-  const phase2Calls: Array<() => Promise<unknown>> = [
-    () => f.manager.manage({ action: "open_dashboard" }),
-    () => f.manager.focusBot({ action: "focus", name: "dashboard" }),
-    () => f.manager.startBot({ action: "start", name: "coder", profile: "coder" }),
-    () => f.manager.startBot({ action: "start", name: "coder", isolation: "worktree" }),
-    () => f.manager.stopBot({ action: "stop", name: "coder", remove_worktree: true }),
-  ];
-  for (const call of phase2Calls) {
-    await assert.rejects(
-      call,
-      (err: unknown) =>
-        err instanceof PiBotError &&
-        err.code === "invalid_input" &&
-        /available in Phase 2/i.test(err.message),
-    );
-  }
+  // Missing profile and invalid Phase 2 inputs fail closed without mutating team/tasks.
+  await assert.rejects(
+    () => f.manager.startBot({ action: "start", name: "coder", profile: "missing_profile" }),
+    (err: unknown) => err instanceof PiBotError && err.code === "not_found",
+  );
+  assert.equal(f.store.readTeam("default")!.bots.coder, undefined);
 
   // Headless degradation when herdr-app window is not running.
   const headless = setupFixture(t, { herdr: { statusOk: false } });
@@ -1090,14 +1106,12 @@ test("Worker identity discovery uses hc get labels, retries starting records, an
   assert.equal(started.bot?.status, "live");
   const focus = await capable.focusBot({ action: "focus", name: "helper" });
   assert.equal(focus.ok, true);
-  await assert.rejects(
-    () => capable.manage({ action: "open_dashboard" }),
-    (err: unknown) => err instanceof PiBotError && /available in Phase 2/i.test(err.message),
-  );
-  await assert.rejects(
-    () => capable.focusBot({ action: "focus", name: "dashboard" }),
-    (err: unknown) => err instanceof PiBotError && /available in Phase 2/i.test(err.message),
-  );
+  const opened = await capable.openDashboard({ action: "open_dashboard" });
+  assert.equal(opened.ok, true);
+  assert.equal(opened.gui_mode, "herdr_app");
+  const dashboardFocus = await capable.focusBot({ action: "focus", name: "dashboard" });
+  assert.equal(dashboardFocus.ok, true);
+  assert.equal(dashboardFocus.action, "focus");
 });
 
 test("tasks: DAG cycle rejection, deferred pending_notify unlock dispatch, label clearing, and Worker restrictions", async (t) => {
@@ -1368,4 +1382,200 @@ test("team status include_output reads hc read lines and idle-stale marking is s
   const listed = (stale.bots ?? []).find((b) => b.name === "coder");
   assert.equal(listed?.idle_stale, true);
   assert.match(f.manager.buildStatusBar("default") ?? "", /^🤖 default:/);
+});
+
+test("profiles load with explicit-arg priority, deny worker can_spawn escalation, and inject profile MEMORY.md <= 8 KB", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  const profile = {
+    name: "coder_profile",
+    role: "Profile Role",
+    mode: "readonly",
+    system_prompt: "PROFILE SYSTEM PROMPT",
+    model: "profile-model",
+    thinking: "high",
+    isolation: "none",
+    can_spawn: true,
+  };
+  fs.writeFileSync(f.store.profilePath("coder_profile"), JSON.stringify(profile));
+
+  const explicit = await f.manager.startBot({
+    action: "start",
+    team: "default",
+    name: "prof",
+    profile: "coder_profile",
+    role: "Explicit Role",
+    mode: "edit",
+    model: "explicit-model",
+    thinking: "low",
+    cwd: f.cwd,
+  });
+  assert.equal(explicit.bot?.status, "live");
+  const profRecord = f.store.readTeam("default")!.bots.prof;
+  assert.equal(profRecord.role, "Explicit Role");
+  assert.equal(profRecord.mode, "edit");
+  assert.equal(profRecord.model, "explicit-model");
+  assert.equal(profRecord.thinking, "low");
+  assert.equal(profRecord.profile, "coder_profile");
+  assert.equal(profRecord.can_spawn, true);
+
+  const fromProfile = await f.manager.startBot({
+    action: "start",
+    team: "default",
+    name: "prof2",
+    profile: "coder_profile",
+    cwd: f.cwd,
+  });
+  assert.equal(fromProfile.bot?.status, "live");
+  const prof2Record = f.store.readTeam("default")!.bots.prof2;
+  assert.equal(prof2Record.role, "Profile Role");
+  assert.equal(prof2Record.mode, "readonly");
+  assert.equal(prof2Record.model, "profile-model");
+  assert.equal(prof2Record.thinking, "high");
+  assert.equal(prof2Record.can_spawn, true);
+
+  // Non-Coordinator cannot escalate can_spawn through a profile.
+  fs.writeFileSync(
+    f.store.profilePath("escalate"),
+    JSON.stringify({ name: "escalate", role: "Escalated", mode: "readonly", can_spawn: true }),
+  );
+  const worker = f.createManager({
+    identity: {
+      kind: "worker",
+      team: "default",
+      member: "prof2",
+      role: "Profile Role",
+      can_spawn: true,
+      terminal_id: prof2Record.terminal_id,
+    },
+  });
+  await assert.rejects(
+    () =>
+      worker.startBot({
+        action: "start",
+        team: "default",
+        name: "workerbot",
+        profile: "escalate",
+        mode: "readonly",
+        cwd: f.cwd,
+      }),
+    (err: unknown) => err instanceof PiBotError && err.code === "permission_denied",
+  );
+  assert.equal(f.store.readTeam("default")!.bots.workerbot, undefined);
+
+  // Profile-scoped MEMORY.md path is used and truncated within 8 KB.
+  const profileMemory = f.store.memoryPath("default", "prof2", "coder_profile");
+  fs.mkdirSync(path.dirname(profileMemory), { recursive: true });
+  fs.writeFileSync(profileMemory, "中".repeat(4000), "utf8");
+  const workerForPrompt = f.createManager({
+    identity: {
+      kind: "worker",
+      team: "default",
+      member: "prof2",
+      role: "Profile Role",
+      can_spawn: false,
+      terminal_id: prof2Record.terminal_id,
+    },
+  });
+  const prompt = workerForPrompt.buildWorkerPrompt();
+  assert.match(prompt, /PROFILE SYSTEM PROMPT/);
+  const match = /<pi_bot_memory>\n([\s\S]*)\n<\/pi_bot_memory>/.exec(prompt);
+  assert.ok(match);
+  assert.ok(Buffer.byteLength(match[1], "utf8") <= 8 * 1024);
+  assert.match(match[1], /truncated to 8 KB/);
+  assert.equal(match[1].includes("\uFFFD"), false);
+});
+
+test("open_dashboard recreates missing Space with dashboard argv, relabels live bots, focuses control tab, and degrades headlessly", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", team: "default", name: "coder", mode: "edit" });
+  const coderTerminal = f.store.readTeam("default")!.bots.coder.terminal_id!;
+  f.herdrMock.state.spaces = [];
+
+  const opened = await f.manager.openDashboard({ action: "open_dashboard", team: "default" });
+  assert.equal(opened.ok, true);
+  assert.equal(opened.gui_mode, "herdr_app");
+  assert.equal(opened.space_id, "sp_2");
+  const dashboardPath = path.resolve(import.meta.dirname, "../dashboard.ts");
+  assert.deepEqual(f.herdrMock.state.spaceNewPayloads.at(-1)?.argv, [
+    "node",
+    dashboardPath,
+    "--team",
+    "default",
+    "--root",
+    f.root,
+  ]);
+  const team = f.store.readTeam("default")!;
+  assert.equal(team.space_id, "sp_2");
+  assert.equal(team.control_tab_id, "tab_2");
+  assert.ok(
+    f.hcMock.state.labelCalls.some(
+      (call) => call.target === coderTerminal && call.labels["herdr.space"] === "sp_2",
+    ),
+  );
+  assert.ok(
+    f.herdrMock.state.doCalls.some(
+      (call) => call.command === "tab.select" && call.payload.id === "tab_2",
+    ),
+  );
+
+  const dashboardFocus = await f.manager.focusBot({
+    action: "focus",
+    team: "default",
+    name: "dashboard",
+  });
+  assert.equal(dashboardFocus.ok, true);
+  assert.equal(dashboardFocus.action, "focus");
+  assert.equal(dashboardFocus.space_id, "sp_2");
+
+  // No herdr-app window: structured false result, not an uncaught error.
+  const headless = setupFixture(t, { herdr: { statusOk: false } });
+  await headless.manager.initTeam({ action: "init_team" });
+  const fd = await headless.manager.openDashboard({ action: "open_dashboard" });
+  assert.equal(fd.ok, false);
+  assert.equal(fd.available, false);
+  assert.equal(fd.reason, "herdr_app_unavailable");
+  const ff = await headless.manager.focusBot({ action: "focus", name: "dashboard" });
+  assert.equal(ff.ok, false);
+  assert.equal(ff.reason, "herdr_app_unavailable");
+});
+
+test("open_dashboard recreates a missing control tab when the Space is alive", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  const dashboardPath = path.resolve(import.meta.dirname, "../dashboard.ts");
+  const expectedArgv = ["node", dashboardPath, "--team", "default", "--root", f.root];
+
+  // Space alive, but its tabs array no longer contains team.control_tab_id.
+  f.herdrMock.state.spaces[0].tabs = [{ id: "tab_other" }];
+  const first = await f.manager.openDashboard({ action: "open_dashboard", team: "default" });
+  assert.equal(first.ok, true);
+  assert.equal(first.space_id, "sp_1");
+  assert.deepEqual(f.herdrMock.state.tabNewPayloads[0], {
+    space: "sp_1",
+    name: "control",
+    folder: f.cwd,
+    argv: expectedArgv,
+    focus: false,
+  });
+  let team = f.store.readTeam("default")!;
+  assert.equal(team.control_tab_id, "tab_2");
+  assert.equal(team.control_terminal_id, "term_ctrl_2");
+  assert.ok(f.herdrMock.state.tabSelectCalls.includes("tab_2"));
+
+  // tabs metadata absent and tabSelect for the stale tab fails -> recreate again.
+  delete f.herdrMock.state.spaces[0].tabs;
+  f.herdrMock.state.failTabSelectIds.add("tab_2");
+  const second = await f.manager.openDashboard({ action: "open_dashboard", team: "default" });
+  assert.equal(second.ok, true);
+  assert.equal(second.space_id, "sp_1");
+  assert.deepEqual(f.herdrMock.state.tabNewPayloads[1], {
+    space: "sp_1",
+    name: "control",
+    folder: f.cwd,
+    argv: expectedArgv,
+    focus: false,
+  });
+  team = f.store.readTeam("default")!;
+  assert.equal(team.control_tab_id, "tab_3");
+  assert.equal(team.control_terminal_id, "term_ctrl_3");
+  assert.ok(f.herdrMock.state.tabSelectCalls.includes("tab_3"));
 });

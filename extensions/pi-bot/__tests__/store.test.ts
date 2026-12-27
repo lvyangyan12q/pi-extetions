@@ -9,6 +9,7 @@ import {
   INBOX_BODY_BUDGET_BYTES,
   MAX_EVENTS,
   MAX_MAILBOX_FILES,
+  MAX_MEMORY_BYTES,
   MAX_MESSAGE_BODY_BYTES,
   PiBotError,
   acquireFileLock,
@@ -958,4 +959,119 @@ test("broadcast requires coordinator, expands to live bots excluding sender, and
   assert.ok(sent.messages.every((m) => m.non_cascading === true));
   assert.equal(store.listMessages("team1", "old").length, 0);
   assert.equal(store.listMessages("team1", "coder").length, 1);
+});
+
+test("profiles validate strict snake_case schema, paths, enums, and missing files", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-profiles-");
+  const store = new BotStore({ root });
+  store.ensureLayout();
+
+  const valid = {
+    name: "coder",
+    role: "Backend Reviewer",
+    mode: "readonly",
+    system_prompt: "review carefully",
+    model: "provider/model",
+    thinking: "high",
+    isolation: "worktree",
+    can_spawn: true,
+  };
+  assert.equal(store.profilePath("coder"), path.join(store.profilesDir(), "coder.json"));
+  assert.equal(isInside(root, store.profilePath("coder")), true);
+  fs.writeFileSync(store.profilePath("coder"), JSON.stringify(valid));
+  assert.deepEqual(store.loadProfile("coder"), valid);
+
+  assert.throws(
+    () => store.loadProfile("missing"),
+    (err: unknown) => err instanceof PiBotError && err.code === "not_found",
+  );
+  for (const badName of ["../escape", "Upper", "a/b", ""]) {
+    assert.throws(
+      () => store.loadProfile(badName),
+      (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+    );
+    assert.throws(
+      () => store.profilePath(badName),
+      (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+    );
+  }
+
+  const invalidCases: Array<[string, string]> = [
+    ["camel_field", JSON.stringify({ name: "camel_field", role: "x", systemPrompt: "nope" })],
+    ["wrong_name", JSON.stringify({ name: "other", role: "x" })],
+    ["no_role", JSON.stringify({ name: "no_role" })],
+    ["bad_mode", JSON.stringify({ name: "bad_mode", role: "x", mode: "write" })],
+    ["bad_thinking", JSON.stringify({ name: "bad_thinking", role: "x", thinking: "super" })],
+    ["bad_isolation", JSON.stringify({ name: "bad_isolation", role: "x", isolation: "container" })],
+    ["bad_can_spawn", JSON.stringify({ name: "bad_can_spawn", role: "x", can_spawn: "yes" })],
+    ["bad_model", JSON.stringify({ name: "bad_model", role: "x", model: 42 })],
+    ["bad_prompt", JSON.stringify({ name: "bad_prompt", role: "x", system_prompt: [] })],
+    ["bad_json", "{not json"],
+  ];
+  for (const [name, text] of invalidCases) {
+    fs.writeFileSync(store.profilePath(name), text);
+    assert.throws(
+      () => store.loadProfile(name),
+      (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+      `expected invalid_input for profile ${name}`,
+    );
+  }
+});
+
+test("memory paths are deterministic, isolated, and truncate to <= 8 KB on UTF-8 boundaries", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-memory-");
+  const store = new BotStore({ root });
+  store.ensureLayout("team1");
+
+  const teamMemory = store.memoryPath("team1", "coder");
+  assert.equal(
+    teamMemory,
+    path.join(root, "memory", "teams", "team1", "coder", "MEMORY.md"),
+  );
+  assert.equal(isInside(root, teamMemory), true);
+  const profileMemory = store.memoryPath("team1", "coder", "reviewer_profile");
+  assert.equal(
+    profileMemory,
+    path.join(root, "memory", "profiles", "reviewer_profile", "MEMORY.md"),
+  );
+  assert.equal(isInside(root, profileMemory), true);
+
+  for (const bad of [
+    () => store.memoryPath("../bad", "coder"),
+    () => store.memoryPath("team1", "../bad"),
+    () => store.memoryPath("team1", "coder", "../bad"),
+    () => store.memoryPath("team1", "coordinator"),
+  ]) {
+    assert.throws(bad, (err: unknown) => err instanceof PiBotError && err.code === "invalid_input");
+  }
+
+  const missing = store.readMemory("team1", "coder");
+  assert.equal(missing.exists, false);
+  assert.equal(missing.text, "");
+  assert.equal(missing.truncated, false);
+
+  fs.mkdirSync(path.dirname(teamMemory), { recursive: true });
+  fs.writeFileSync(teamMemory, "small memory", "utf8");
+  const small = store.readMemory("team1", "coder");
+  assert.equal(small.exists, true);
+  assert.equal(small.text, "small memory");
+  assert.equal(small.truncated, false);
+
+  const big = "中".repeat(4000); // 12,000 UTF-8 bytes
+  fs.writeFileSync(teamMemory, big, "utf8");
+  const truncated = store.readMemory("team1", "coder");
+  assert.equal(truncated.exists, true);
+  assert.equal(truncated.truncated, true);
+  assert.equal(truncated.bytes, 12000);
+  assert.ok(utf8ByteLength(truncated.text) <= MAX_MEMORY_BYTES);
+  assert.ok(truncated.text.includes("truncated to 8 KB"));
+  assert.equal(truncated.text.includes("\uFFFD"), false);
+  assert.ok(truncated.text.startsWith("中"));
+
+  fs.mkdirSync(path.dirname(profileMemory), { recursive: true });
+  fs.writeFileSync(profileMemory, big, "utf8");
+  const profileRead = store.readMemory("team1", "coder", "reviewer_profile");
+  assert.equal(profileRead.path, profileMemory);
+  assert.equal(profileRead.truncated, true);
+  assert.ok(utf8ByteLength(profileRead.text) <= MAX_MEMORY_BYTES);
 });

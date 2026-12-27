@@ -456,12 +456,16 @@ export default function piBotExtension(
     name: "bot_manage",
     label: "Bot manage",
     description:
-      "Manage pi-bot teams: init_team, start, stop, status, focus, open_dashboard, close_team. Profile/worktree/dashboard actions fail closed as available in Phase 2.",
+      "Manage pi-bot teams: init_team, start, stop, status, focus, open_dashboard, close_team. Supports profiles, git worktree isolation, safe worktree cleanup, and the herdr-app dashboard control tab.",
     parameters: manageSchema,
     async execute(_callId, params, _signal, _onUpdate, ctx) {
       const instance = ensureManager(ctx);
       const result = await instance.manage(params as BotManageInput);
-      if (result.action === "init_team" || result.action === "status") {
+      if (
+        result.action === "init_team" ||
+        result.action === "status" ||
+        result.action === "open_dashboard"
+      ) {
         if (instance.identity?.kind !== "worker") setupCoordinatorWatcher(result.team);
       }
       if (result.action === "close_team") {
@@ -517,7 +521,7 @@ export default function piBotExtension(
 
   pi.registerCommand("bot", {
     description:
-      "Manage pi-bot: /bot [status|init [team]|start <name> [--role ...] [--readonly] [--model ...] [--thinking ...]|tasks|send <name> <message>|inbox|focus <name|dashboard>|stop <name|all>|close-team|destroy]",
+      "Manage pi-bot: /bot [status|init [team]|start <name> [--profile <p>] [--role ...] [--readonly] [--worktree] [--model ...] [--thinking ...]|tasks|send <name> <message>|inbox|focus <name|dashboard>|stop <name|all> [--remove-worktree]|close-team|destroy]",
     async handler(args: unknown, ctx: ExtensionContext) {
       const instance = ensureManager(ctx);
       try {
