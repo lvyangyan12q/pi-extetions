@@ -1245,7 +1245,17 @@ test("tool_call guard blocks mutating tools only for readonly worker identities"
   const toolCallHandlers = mock.handlers.get("tool_call") ?? [];
   assert.ok(toolCallHandlers.length >= 1);
 
-  for (const toolName of ["edit", "write", "bash", "powershell"]) {
+  for (const toolName of [
+    "edit",
+    "write",
+    "bash",
+    "powershell",
+    "agent_spawn",
+    "agent_send",
+    "agent_close",
+    "shell_task",
+    "codemode",
+  ]) {
     let result: any;
     for (const handler of toolCallHandlers) {
       result = await handler({ type: "tool_call", toolName, toolCallId: "tc", input: {} }, mock.ctx);

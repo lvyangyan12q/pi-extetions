@@ -1101,6 +1101,13 @@ test("Worker identity discovery uses hc get labels, retries starting records, an
   assert.equal((await manager.teamStatus({ action: "status" })).ok, true);
 
   // can_spawn=true allows start/stop/focus/create but still forbids team destroy.
+  store.updateTeam("default", (current) => ({
+    ...current!,
+    bots: {
+      ...current!.bots,
+      coder: { ...current!.bots.coder, can_spawn: true },
+    },
+  }));
   const capable = new PiBotManager({
     store,
     hc,
@@ -1238,6 +1245,7 @@ test("tasks: DAG cycle rejection, deferred pending_notify unlock dispatch, label
       role: "coder",
       can_spawn: false,
       terminal_id: coderTerminal,
+      instance_id: f.store.readTeam("default")!.bots.coder.instance_id,
     },
   });
   const updated = await worker.task({
@@ -1323,6 +1331,7 @@ test("Worker-completed prerequisite dispatches the unlocked task with from_membe
       role: "coder",
       can_spawn: false,
       terminal_id: coderTerminal,
+      instance_id: f.store.readTeam("default")!.bots.coder.instance_id,
     },
   });
   const updated = await workerA.task({ action: "update", task_id: prereqId, status: "done" });
@@ -1469,6 +1478,8 @@ test("profiles load with explicit-arg priority, deny worker can_spawn escalation
       role: "Profile Role",
       can_spawn: true,
       terminal_id: prof2Record.terminal_id,
+      instance_id: prof2Record.instance_id,
+      mode: "readonly",
     },
   });
   await assert.rejects(
@@ -2107,6 +2118,7 @@ test("resetPairGuard is coordinator-only and resets all pairs containing the tar
       role: "coder",
       can_spawn: true,
       terminal_id: coderTerminal,
+      instance_id: f.store.readTeam("default")!.bots.coder.instance_id,
     },
   });
   await assert.rejects(
@@ -2148,7 +2160,7 @@ test("killAndRemoveTerminal tolerates finished on kill and times out without rm 
     (err: unknown) => err instanceof PiBotError && err.code === "timeout",
   );
   assert.equal(f.hcMock.state.removed.includes(target), false);
-  assert.equal(f.store.readTeam("default")!.bots.coder.status, "live");
+  assert.equal(f.store.readTeam("default")!.bots.coder.status, "cleanup_pending");
 
   f.hcMock.state.killResult = {
     exitCode: 11,
@@ -2266,7 +2278,7 @@ test("lifecycle state: headless gui status, live-only read output, idle-stale ba
   );
 
   const f = await startCoordinatorFixture(t);
-  await f.manager.startBot({ action: "start", name: "coder", mode: "readonly" });
+  await f.manager.startBot({ action: "start", name: "coder", mode: "readonly", can_spawn: true });
   f.advance(61 * 60_000);
   assert.match(f.manager.buildStatusBar("default") ?? "", /idle-stale/);
   const coderTerminal = f.store.readTeam("default")!.bots.coder.terminal_id!;
@@ -2278,6 +2290,8 @@ test("lifecycle state: headless gui status, live-only read output, idle-stale ba
       role: "coder",
       can_spawn: true,
       terminal_id: coderTerminal,
+      instance_id: f.store.readTeam("default")!.bots.coder.instance_id,
+      mode: "readonly",
     },
   });
   const beforeLast = f.store.readTeam("default")!.bots.coder.last_active_at;
@@ -2422,7 +2436,7 @@ test("startBot rollback keeps crashed bot with worktree_path when worktree remov
   );
   assert.ok(worktreePath);
   const bot = f.store.readTeam("default")!.bots.coder;
-  assert.equal(bot.status, "crashed");
+  assert.equal(bot.status, "stopped");
   assert.equal(bot.worktree_path, worktreePath);
 });
 
@@ -2745,7 +2759,7 @@ test("closeTeam rethrows real control-terminal cleanup errors and only ignores n
     () => f.manager.closeTeam({ action: "close_team", team: "default" }),
     (err: unknown) => err instanceof PiBotError && err.code === "timeout",
   );
-  assert.equal(f.store.readTeam("default")!.status, "active");
+  assert.equal(f.store.readTeam("default")!.status, "closing");
 
   f.hcMock.state.killResult = {
     exitCode: 1,
@@ -2756,7 +2770,7 @@ test("closeTeam rethrows real control-terminal cleanup errors and only ignores n
     () => f.manager.closeTeam({ action: "close_team", team: "default" }),
     (err: unknown) => err instanceof PiBotError && err.code === "permission_denied",
   );
-  assert.equal(f.store.readTeam("default")!.status, "active");
+  assert.equal(f.store.readTeam("default")!.status, "closing");
 
   f.hcMock.state.killResult = null;
   f.hcMock.state.terminals.delete("term_ctrl_cleanup");
@@ -2774,7 +2788,7 @@ test("startBot enforces readonly labels and --exclude-tools at runtime while edi
   assert.ok(readonlyPiIdx > 0);
   assert.deepEqual(readonlyRun.args.slice(readonlyPiIdx + 1), [
     "--exclude-tools",
-    "edit,write,bash,powershell",
+    "edit,write,bash,powershell,agent_spawn,agent_send,agent_close,shell_task,codemode",
   ]);
 
   await f.manager.startBot({ action: "start", name: "coder", mode: "edit" });
@@ -2782,4 +2796,283 @@ test("startBot enforces readonly labels and --exclude-tools at runtime while edi
   assert.equal(editRun.labels.pi_bot_mode, "edit");
   assert.equal(editRun.args.includes("--exclude-tools"), false);
   assert.equal(editRun.args.includes("edit,write,bash,powershell"), false);
+});
+
+test("team lifecycle defaults epoch to 1, increments on closed re-init, and rejects closing teams", async (t) => {
+  const f = setupFixture(t);
+  f.store.ensureLayout("default");
+  f.store.writeTeam("default", makeTeam("default", f.root, f.cwd));
+  assert.equal(f.store.readTeam("default")!.team_epoch, undefined);
+
+  await f.manager.initTeam({ action: "init_team", team: "default" });
+  assert.equal(f.store.readTeam("default")!.team_epoch, 1);
+  await f.manager.closeTeam({ action: "close_team", team: "default" });
+  assert.equal(f.store.readTeam("default")!.status, "closed");
+  assert.equal(f.store.readTeam("default")!.team_epoch, 1);
+
+  await f.manager.initTeam({ action: "init_team", team: "default" });
+  const reopened = f.store.readTeam("default")!;
+  assert.equal(reopened.status, "active");
+  assert.equal(reopened.team_epoch, 2);
+  assert.deepEqual(reopened.bots, {});
+
+  f.store.updateTeam("default", (current) => ({ ...current!, status: "closing" }));
+  await assert.rejects(
+    () => f.manager.initTeam({ action: "init_team", team: "default" }),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+  const runsBefore = f.hcMock.state.runCalls.length;
+  await assert.rejects(
+    () => f.manager.startBot({ action: "start", name: "late", mode: "readonly" }),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+  assert.equal(f.hcMock.state.runCalls.length, runsBefore);
+});
+
+test("startBot counts cleanup_pending toward cap, duplicate names, and edit-mode repo conflicts", async (t) => {
+  const f = setupFixture(t);
+  f.store.ensureLayout("default");
+  const bots: Record<string, BotRecord> = {};
+  for (let i = 0; i < 5; i++) {
+    const name = `slot${i}`;
+    bots[name] = makeBot(name, "default", f.cwd, {
+      status: "cleanup_pending",
+      terminal_id: null,
+      instance_id: `bot_${name}`,
+      isolation: "worktree",
+      worktree_path: path.join(f.root, `wt-${name}`),
+    });
+  }
+  f.store.writeTeam("default", makeTeam("default", f.root, f.cwd, { bots }));
+  const started = await f.manager.startBot({
+    action: "start",
+    name: "fresh",
+    mode: "readonly",
+  });
+  assert.equal(started.bot?.status, "live");
+  await assert.rejects(
+    () => f.manager.startBot({ action: "start", name: "extra", mode: "readonly" }),
+    (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+  await assert.rejects(
+    () => f.manager.startBot({ action: "start", name: "slot0", mode: "readonly" }),
+    (err: unknown) =>
+      err instanceof PiBotError &&
+      err.code === "invalid_input" &&
+      /already cleanup_pending/.test(err.message),
+  );
+
+  // A cleanup_pending edit bot still occupies the same repo without worktree isolation.
+  f.store.writeTeam(
+    "default",
+    makeTeam("default", f.root, f.cwd, {
+      bots: {
+        blocker: makeBot("blocker", "default", f.cwd, {
+          status: "cleanup_pending",
+          terminal_id: null,
+          mode: "edit",
+          isolation: "none",
+          cwd: f.cwd,
+          repo_root: f.cwd,
+        }),
+      },
+    }),
+  );
+  await assert.rejects(
+    () =>
+      f.manager.startBot({
+        action: "start",
+        name: "conflict",
+        mode: "edit",
+        cwd: f.cwd,
+      }),
+    (err: unknown) =>
+      err instanceof PiBotError &&
+      err.code === "invalid_input" &&
+      /Another edit-mode Bot \(blocker\)/.test(err.message),
+  );
+});
+
+test("stop refuses to clear cleanup_pending until the instance terminal is confirmed stopped", async (t) => {
+  const f = setupFixture(t);
+  f.store.ensureLayout("default");
+  const bot = makeBot("lost", "default", f.cwd, {
+    status: "cleanup_pending",
+    terminal_id: null,
+    instance_id: "bot_lost_instance",
+  });
+  f.store.writeTeam("default", makeTeam("default", f.root, f.cwd, { bots: { lost: bot } }));
+  f.hcMock.state.terminals.set("term_lost", {
+    address: "term_lost",
+    state: "live",
+    status: { app: "pi", state: "idle" },
+    labels: {
+      pi_bot_managed: "true",
+      pi_bot_team: "default",
+      pi_bot_name: "lost",
+      pi_bot_instance: "bot_lost_instance",
+    },
+  });
+  f.hcMock.state.killResult = { timedOut: true, exitCode: null, stdout: "", stderr: "" };
+  const fast = f.createManager({ killWaitTimeoutMs: 30, killPollIntervalMs: 5 });
+  await assert.rejects(
+    () => fast.stopBot({ action: "stop", name: "lost" }),
+    (err: unknown) => err instanceof PiBotError && err.code === "timeout",
+  );
+  let record = f.store.readTeam("default")!.bots.lost;
+  assert.equal(record.status, "cleanup_pending");
+  assert.equal(record.terminal_id, "term_lost");
+
+  f.hcMock.state.killResult = null;
+  await fast.stopBot({ action: "stop", name: "lost" });
+  record = f.store.readTeam("default")!.bots.lost;
+  assert.equal(record.status, "stopped");
+});
+
+test("retrying a done task delivers an already-written pending_dispatch message exactly once", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "edit" });
+  const a = await f.manager.task({ action: "create", title: "A" });
+  const aId = String(a.task!.id);
+  const b = await f.manager.task({
+    action: "create",
+    title: "B",
+    assignee: "coder",
+    depends_on: [aId],
+  });
+  const bId = String(b.task!.id);
+  const coder = f.store.readTeam("default")!.bots.coder;
+  const messageId = "msg_11111111-1111-4111-8111-111111111111";
+  const tsMs = f.now() + 1_000;
+  f.store.sendMessage("default", {
+    from_member: "coordinator",
+    to: "coder",
+    body: `[task:${bId}] B`,
+    type: "task",
+    task_id: bId,
+    id: messageId,
+    ts_ms: tsMs,
+  });
+  const pendingTask = f.store.readTask("default", bId)!;
+  f.store.writeTask("default", bId, {
+    ...pendingTask,
+    pending_notify: false,
+    dispatch_version: 1,
+    pending_dispatch: {
+      message_id: messageId,
+      ts_ms: tsMs,
+      target: "coder",
+      target_instance_id: coder.instance_id ?? null,
+      dispatch_version: 1,
+    },
+  });
+
+  await f.manager.task({ action: "update", task_id: aId, status: "done" });
+  const messages = f.store
+    .listMessages("default", "coder")
+    .filter((m) => m.task_id === bId && m.type === "task");
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].id, messageId);
+  const after = f.store.readTask("default", bId)!;
+  assert.equal(after.pending_dispatch ?? null, null);
+  assert.equal(f.store.readTeam("default")!.bots.coder.current_task_id, bId);
+});
+
+test("guard_reset_at refresh regenerates an unpersisted pending_dispatch with a new version", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "edit" });
+  const a = await f.manager.task({ action: "create", title: "A" });
+  const aId = String(a.task!.id);
+  const b = await f.manager.task({
+    action: "create",
+    title: "B",
+    assignee: "coder",
+    depends_on: [aId],
+  });
+  const bId = String(b.task!.id);
+  const oldId = "msg_22222222-2222-4222-8222-222222222222";
+  const oldTs = f.now() + 500;
+  const task = f.store.readTask("default", bId)!;
+  f.store.writeTask("default", bId, {
+    ...task,
+    pending_notify: false,
+    dispatch_version: 1,
+    pending_dispatch: {
+      message_id: oldId,
+      ts_ms: oldTs,
+      target: "coder",
+      target_instance_id: f.store.readTeam("default")!.bots.coder.instance_id ?? null,
+      dispatch_version: 1,
+    },
+  });
+
+  await f.manager.task({ action: "update", task_id: bId, reset_guard: true });
+  const refreshed = f.store.readTask("default", bId)!;
+  assert.ok(refreshed.pending_dispatch);
+  assert.notEqual(refreshed.pending_dispatch!.message_id, oldId);
+  assert.equal(refreshed.dispatch_version, 2);
+  assert.equal(refreshed.pending_dispatch!.dispatch_version, 2);
+});
+
+test("readonly worker cannot start an edit child and loses cached spawn privilege after demotion", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({
+    action: "start",
+    name: "reader",
+    mode: "readonly",
+    can_spawn: true,
+  });
+  const record = f.store.readTeam("default")!.bots.reader;
+  const worker = f.createManager({
+    identity: {
+      kind: "worker",
+      team: "default",
+      member: "reader",
+      role: "reader",
+      can_spawn: true,
+      terminal_id: record.terminal_id,
+      instance_id: record.instance_id,
+      mode: "readonly",
+    },
+  });
+  const runsBefore = f.hcMock.state.runCalls.length;
+  await assert.rejects(
+    () =>
+      worker.startBot({
+        action: "start",
+        team: "default",
+        name: "writer",
+        mode: "edit",
+      }),
+    (err: unknown) => err instanceof PiBotError && err.code === "permission_denied",
+  );
+  assert.equal(f.hcMock.state.runCalls.length, runsBefore);
+
+  const readonlyChild = await worker.startBot({
+    action: "start",
+    team: "default",
+    name: "helper",
+    mode: "readonly",
+  });
+  assert.equal(readonlyChild.bot?.status, "live");
+
+  f.store.updateTeam("default", (current) => ({
+    ...current!,
+    bots: {
+      ...current!.bots,
+      reader: { ...current!.bots.reader, can_spawn: false },
+    },
+  }));
+  const runsAfterDemotion = f.hcMock.state.runCalls.length;
+  await assert.rejects(
+    () =>
+      worker.startBot({
+        action: "start",
+        team: "default",
+        name: "blocked",
+        mode: "readonly",
+      }),
+    (err: unknown) => err instanceof PiBotError && err.code === "permission_denied",
+  );
+  assert.equal(f.hcMock.state.runCalls.length, runsAfterDemotion);
 });

@@ -15,7 +15,17 @@ const WORKER_PROMPT_SECTION = "pi_bot_worker";
 const DEFAULT_DEBOUNCE_MS = 200;
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_WORKER_POLL_MS = 5000;
-const READONLY_BLOCKED_TOOLS = new Set(["edit", "write", "bash", "powershell"]);
+const READONLY_BLOCKED_TOOLS = new Set([
+  "edit",
+  "write",
+  "bash",
+  "powershell",
+  "agent_spawn",
+  "agent_send",
+  "agent_close",
+  "shell_task",
+  "codemode",
+]);
 
 export interface PiBotExtensionOptions {
   manager?: PiBotManager;

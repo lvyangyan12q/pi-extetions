@@ -16,7 +16,7 @@ export const DEFAULT_MAX_HOPS = 6;
 export const MAX_TASK_MESSAGES = 24;
 export const MAX_PAIR_ALTERNATIONS = 8;
 
-export const LOCK_TTL_MS = 10_000;
+export const LOCK_TTL_MS = 60_000;
 export const EMPTY_LOCK_GRACE_MS = 1_000;
 export const LOCK_TIMEOUT_MS = 3_000;
 export const LOCK_POLL_MIN_MS = 15;
@@ -125,7 +125,8 @@ export interface BotRecord {
   base_head: string | null;
   repo_root: string | null;
   managed: boolean;
-  status: "starting" | "live" | "stopped" | "crashed";
+  status: "starting" | "live" | "stopped" | "crashed" | "cleanup_pending";
+  instance_id?: string | null;
   current_task_id: string | null;
   last_active_at: string;
   created_at: string;
@@ -134,7 +135,8 @@ export interface BotRecord {
 export interface TeamFile {
   schema_version: 1;
   team: string;
-  status: "active" | "closed";
+  status: "active" | "closing" | "closed";
+  team_epoch?: number;
   core_id: string;
   coordinator_terminal_id: string;
   space_id: string | null;
@@ -166,6 +168,14 @@ export interface TaskFile {
   depends_on: string[];
   status: TaskStatus;
   pending_notify: boolean;
+  dispatch_version?: number;
+  pending_dispatch?: {
+    message_id: string;
+    ts_ms: number;
+    target: string;
+    target_instance_id: string | null;
+    dispatch_version: number;
+  } | null;
   guard_reset_at: string | null;
   status_or_artifact_updated_at: string;
   notes: Array<{ ts: string; by: string; text: string }>;
@@ -246,6 +256,8 @@ export interface InboxResult {
 }
 
 export interface SendMessageInput {
+  id?: string;
+  ts_ms?: number;
   from_member?: string;
   from?: string;
   to?: string;
@@ -532,6 +544,8 @@ interface LockInspection {
   stale: boolean;
   token: string | null;
   kind: "missing" | "empty" | "parsed" | "unreadable";
+  pid: number | null;
+  age_ms: number | null;
 }
 
 function inspectLockState(
@@ -546,18 +560,18 @@ function inspectLockState(
     stat = fs.statSync(lockPath);
   } catch (err) {
     if (isErrno(err) && err.code === "ENOENT") {
-      return { exists: false, stale: false, token: null, kind: "missing" };
+      return { exists: false, stale: false, token: null, kind: "missing", pid: null, age_ms: null };
     }
-    return { exists: true, stale: false, token: null, kind: "unreadable" };
+    return { exists: true, stale: false, token: null, kind: "unreadable", pid: null, age_ms: null };
   }
   let raw = "";
   try {
     raw = fs.readFileSync(lockPath, "utf8");
   } catch (err) {
     if (isErrno(err) && err.code === "ENOENT") {
-      return { exists: false, stale: false, token: null, kind: "missing" };
+      return { exists: false, stale: false, token: null, kind: "missing", pid: null, age_ms: null };
     }
-    return { exists: true, stale: false, token: null, kind: "unreadable" };
+    return { exists: true, stale: false, token: null, kind: "unreadable", pid: null, age_ms: null };
   }
   let parsed: { pid?: unknown; token?: unknown; acquired_at?: unknown } | null = null;
   if (raw.trim() !== "") {
@@ -571,19 +585,87 @@ function inspectLockState(
     }
   }
   if (!parsed || typeof parsed.pid !== "number" || typeof parsed.acquired_at !== "number") {
+    const age = nowMs - stat.mtimeMs;
     return {
       exists: true,
-      stale: nowMs - stat.mtimeMs > emptyGraceMs,
+      stale: age > emptyGraceMs,
       token: null,
       kind: "empty",
+      pid: null,
+      age_ms: age,
     };
   }
+  const age = nowMs - parsed.acquired_at;
   return {
     exists: true,
-    stale: nowMs - parsed.acquired_at > ttlMs || !pidAlive(parsed.pid),
+    stale: age > ttlMs || !pidAlive(parsed.pid),
     token: typeof parsed.token === "string" ? parsed.token : null,
     kind: "parsed",
+    pid: parsed.pid,
+    age_ms: age,
   };
+}
+
+function sameObservedLockState(current: LockInspection, observed: LockInspection): boolean {
+  if (!current.exists || !current.stale) return false;
+  if (current.kind !== observed.kind) return false;
+  return observed.token === null ? current.token === null : current.token === observed.token;
+}
+
+function reclaimStaleGuard(
+  guardPath: string,
+  guardState: LockInspection,
+  context: {
+    nowMs: number;
+    pid: number;
+    pidAlive: (pid: number) => boolean;
+  },
+): boolean {
+  const claimPath = `${guardPath}.stale.${context.pid}.${randomUUID().slice(0, 8)}`;
+  try {
+    fs.renameSync(guardPath, claimPath);
+  } catch (err) {
+    if (isErrno(err) && (err.code === "ENOENT" || isRetryableRenameError(err))) return false;
+    throw new PiBotError(
+      `Failed to reclaim stale guard lock ${guardPath}: ${err instanceof Error ? err.message : String(err)}`,
+      "storage_error",
+      { guardPath },
+    );
+  }
+  try {
+    const claimed = inspectLockState(
+      claimPath,
+      context.nowMs,
+      RECLAIM_LOCK_TTL_MS,
+      RECLAIM_LOCK_TTL_MS,
+      context.pidAlive,
+    );
+    if (sameObservedLockState(claimed, guardState)) {
+      try {
+        fs.unlinkSync(claimPath);
+      } catch (err) {
+        if (!isErrno(err) || err.code !== "ENOENT") {
+          // The claim is already isolated from guardPath; leave cleanup best-effort.
+        }
+      }
+      return true;
+    }
+    // The observed stale guard was already replaced; preserve the newer guard if possible.
+    try {
+      if (!fs.existsSync(guardPath)) {
+        fs.renameSync(claimPath, guardPath);
+      }
+    } catch {
+      // best effort restore
+    }
+    return false;
+  } finally {
+    try {
+      if (fs.existsSync(claimPath)) fs.unlinkSync(claimPath);
+    } catch {
+      // best effort claim cleanup
+    }
+  }
 }
 
 function tryAcquireReclaimGuard(
@@ -592,9 +674,12 @@ function tryAcquireReclaimGuard(
     nowMs: number;
     pid: number;
     pidAlive: (pid: number) => boolean;
+    sleep: (ms: number) => void;
   },
-): boolean {
+): AcquiredLock | null {
   const guardPath = `${lockPath}.reclaim.lock`;
+  const guardToken = randomUUID();
+  const acquiredAt = context.nowMs;
   let fd: number | null = null;
   let created = false;
   try {
@@ -602,14 +687,14 @@ function tryAcquireReclaimGuard(
     created = true;
     const payload = JSON.stringify({
       pid: context.pid,
-      token: randomUUID(),
-      acquired_at: context.nowMs,
+      token: guardToken,
+      acquired_at: acquiredAt,
     });
     fs.writeSync(fd, payload);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
-    return true;
+    return { lockPath: guardPath, token: guardToken, pid: context.pid, acquiredAt };
   } catch (err) {
     if (fd !== null) {
       try {
@@ -619,8 +704,12 @@ function tryAcquireReclaimGuard(
       }
     }
     if (created) {
+      // Never bare-unlink the guard; use token-checked release even on partial creation.
       try {
-        fs.unlinkSync(guardPath);
+        releaseFileLock(
+          { lockPath: guardPath, token: guardToken, pid: context.pid, acquiredAt },
+          { sleep: context.sleep },
+        );
       } catch {
         // best effort cleanup
       }
@@ -641,15 +730,11 @@ function tryAcquireReclaimGuard(
         context.pidAlive,
       );
       if (guardState.exists && guardState.stale) {
-        try {
-          fs.unlinkSync(guardPath);
-        } catch {
-          // another reclaimer may have cleaned it up first
-        }
+        reclaimStaleGuard(guardPath, guardState, context);
       }
-      return false;
+      return null;
     }
-    if (isRetryableRenameError(err)) return false;
+    if (isRetryableRenameError(err)) return null;
     throw new PiBotError(
       `Failed to acquire reclaim lock for ${lockPath}: ${err instanceof Error ? err.message : String(err)}`,
       "storage_error",
@@ -709,7 +794,11 @@ export function acquireFileLock(lockPath: string, options: LockOptions = {}): Ac
     }
 
     if (now() >= deadline) {
-      throw new PiBotError(`Timed out acquiring lock: ${lockPath}`, "lock_timeout", { lockPath });
+      const timedOut = inspectLockState(lockPath, now(), ttlMs, emptyGraceMs, pidAlive);
+      const details: Record<string, unknown> = { lockPath };
+      if (timedOut.pid !== null) details.holder_pid = timedOut.pid;
+      if (timedOut.age_ms !== null) details.age_ms = timedOut.age_ms;
+      throw new PiBotError(`Timed out acquiring lock: ${lockPath}`, "lock_timeout", details);
     }
     if (retryableBusy) {
       sleep(randomBetween(pollMinMs, pollMaxMs, random));
@@ -723,8 +812,13 @@ export function acquireFileLock(lockPath: string, options: LockOptions = {}): Ac
       continue;
     }
 
-    const guardPath = `${lockPath}.reclaim.lock`;
-    if (!tryAcquireReclaimGuard(lockPath, { nowMs: now(), pid, pidAlive })) {
+    const guardLock = tryAcquireReclaimGuard(lockPath, {
+      nowMs: now(),
+      pid,
+      pidAlive,
+      sleep,
+    });
+    if (!guardLock) {
       sleep(randomBetween(pollMinMs, pollMaxMs, random));
       continue;
     }
@@ -734,12 +828,7 @@ export function acquireFileLock(lockPath: string, options: LockOptions = {}): Ac
       // Re-read while holding the sibling reclaim lock; only unlink if still stale
       // with the exact same token/state observed before reclaiming.
       const current = inspectLockState(lockPath, now(), ttlMs, emptyGraceMs, pidAlive);
-      const sameStale =
-        current.exists &&
-        current.stale &&
-        current.kind === inspection.kind &&
-        (inspection.token === null ? current.token === null : current.token === inspection.token);
-      if (sameStale) {
+      if (sameObservedLockState(current, inspection)) {
         try {
           fs.unlinkSync(lockPath);
           reclaimed = true;
@@ -748,11 +837,8 @@ export function acquireFileLock(lockPath: string, options: LockOptions = {}): Ac
         }
       }
     } finally {
-      try {
-        fs.unlinkSync(guardPath);
-      } catch {
-        // best effort reclaim lock release
-      }
+      // Token-checked release: a successor guard created after TTL takeover is never deleted.
+      releaseFileLock(guardLock, { sleep });
     }
     if (reclaimed) continue;
     sleep(randomBetween(pollMinMs, pollMaxMs, random));
@@ -1604,203 +1690,274 @@ export class BotStore {
         throw new PiBotError("Message artifacts must be string[]", "invalid_input");
       }
     }
+    const requestedId = input.id !== undefined ? validateMessageId(input.id) : undefined;
+    let requestedTs: number | undefined;
+    if (input.ts_ms !== undefined) {
+      if (
+        typeof input.ts_ms !== "number" ||
+        !Number.isFinite(input.ts_ms) ||
+        !Number.isInteger(input.ts_ms) ||
+        input.ts_ms < 0
+      ) {
+        throw new PiBotError("Message ts_ms must be a non-negative integer", "invalid_input");
+      }
+      requestedTs = input.ts_ms;
+    }
 
     const type: MessageType = input.type ?? "reply";
-    let taskId = input.task_id ?? null;
     const replyTo = input.reply_to ?? null;
     const artifacts = input.artifacts ?? [];
-    const teamFile = this.readTeam(team);
-    const allMessages = this.listAllMessages(team);
     const isBroadcast = rawTo === "all";
-    if (isBroadcast && fromMember !== "coordinator") {
-      throw new PiBotError("Only coordinator may broadcast to all", "permission_denied");
-    }
 
-    let original: BotMessage | null = null;
-    if (replyTo !== null) {
-      original = this.findMessageById(team, replyTo);
-      if (!original) {
-        throw new PiBotError(`reply_to message not found: ${replyTo}`, "invalid_input");
+    return this.withLockPath(path.join(this.mailboxesDir(team), ".send.lock"), () => {
+      // Inside .send.lock we only read team.json/tasks/*.json; never acquire team/task/dag locks.
+      if (isBroadcast && fromMember !== "coordinator") {
+        throw new PiBotError("Only coordinator may broadcast to all", "permission_denied");
       }
-      if (taskId === null) {
-        taskId = original.task_id ?? null;
-      } else if (original.task_id !== null && taskId !== original.task_id) {
-        throw new PiBotError(
-          `task_id ${taskId} does not match reply_to task ${original.task_id}`,
-          "invalid_input",
+
+      if (!isBroadcast && requestedId !== undefined && requestedTs !== undefined) {
+        const toMemberExisting = validateMemberName(rawTo);
+        const existingFile = path.join(
+          this.mailboxDir(team, toMemberExisting),
+          this.messageFileName({ ts_ms: requestedTs, id: requestedId }),
         );
+        if (fs.existsSync(existingFile)) {
+          const existing = this.readJsonFile<BotMessage>(existingFile);
+          if (existing) {
+            return {
+              ok: true as const,
+              team,
+              message_ids: [existing.id],
+              messages: [existing],
+              thread_id: existing.thread_id,
+              hop: existing.hop,
+              targets: [existing.to_member],
+            };
+          }
+        }
       }
-    }
 
-    if (isBroadcast) {
-      const targets = Object.values(teamFile?.bots ?? {})
-        .filter((bot) => bot.status === "live" && bot.name !== fromMember)
-        .map((bot) => bot.name);
+      let taskId = input.task_id ?? null;
+      const teamFile = this.readTeam(team);
+      const allMessages = this.listAllMessages(team);
+
+      let original: BotMessage | null = null;
+      if (replyTo !== null) {
+        original = this.findMessageById(team, replyTo);
+        if (!original) {
+          throw new PiBotError(`reply_to message not found: ${replyTo}`, "invalid_input");
+        }
+        if (taskId === null) {
+          taskId = original.task_id ?? null;
+        } else if (original.task_id !== null && taskId !== original.task_id) {
+          throw new PiBotError(
+            `task_id ${taskId} does not match reply_to task ${original.task_id}`,
+            "invalid_input",
+          );
+        }
+      }
+
+      if (isBroadcast) {
+        const targets = Object.values(teamFile?.bots ?? {})
+          .filter((bot) => bot.status === "live" && bot.name !== fromMember)
+          .map((bot) => bot.name);
+        const taskFile = taskId !== null ? this.readTask(team, taskId) : null;
+        const taskResetMs = this.timeMs(taskFile?.guard_reset_at);
+        if (taskId !== null) {
+          const taskMessages = allMessages.filter(
+            (msg) =>
+              !isSystemBlockedAlert(msg) &&
+              msg.task_id === taskId &&
+              msg.ts_ms > taskResetMs,
+          );
+          if (targets.length > 0 && taskMessages.length + targets.length > MAX_TASK_MESSAGES) {
+            const reason = `task ${taskId} exceeds ${MAX_TASK_MESSAGES} messages`;
+            const alertThread = original?.thread_id ?? input.thread_id ?? `thr_${randomUUID()}`;
+            this.writeBlockedAlert(team, fromMember, taskId, alertThread, reason, {
+              guard: "task_budget",
+              count: taskMessages.length + targets.length,
+              limit: MAX_TASK_MESSAGES,
+            });
+            throw new PiBotError(reason, "loop_guard_triggered", {
+              guard: "task_budget",
+              count: taskMessages.length + targets.length,
+              limit: MAX_TASK_MESSAGES,
+            });
+          }
+        }
+        const hop =
+          input.hop ??
+          (original
+            ? original.ts_ms > taskResetMs
+              ? original.hop + 1
+              : 1
+            : 1);
+        const maxHops = input.max_hops ?? original?.max_hops ?? DEFAULT_MAX_HOPS;
+        const broadcastThreadId = original?.thread_id ?? input.thread_id ?? `thr_${randomUUID()}`;
+        if (hop > maxHops) {
+          const reason = `hop ${hop} exceeds max_hops=${maxHops}`;
+          this.writeBlockedAlert(team, fromMember, taskId, broadcastThreadId, reason, {
+            guard: "max_hops",
+            hop,
+            max_hops: maxHops,
+          });
+          throw new PiBotError(reason, "loop_guard_triggered", { guard: "max_hops", hop });
+        }
+        if (original) {
+          const threadCount = allMessages.filter(
+            (msg) =>
+              !isSystemBlockedAlert(msg) &&
+              msg.thread_id === original.thread_id &&
+              msg.ts_ms > taskResetMs,
+          ).length;
+          if (threadCount >= maxHops) {
+            const reason = `thread ${original.thread_id} exceeds max_hops=${maxHops}`;
+            this.writeBlockedAlert(team, fromMember, taskId, broadcastThreadId, reason, {
+              guard: "max_hops",
+              count: threadCount + 1,
+              max_hops: maxHops,
+            });
+            throw new PiBotError(reason, "loop_guard_triggered", {
+              guard: "max_hops",
+              count: threadCount + 1,
+              max_hops: maxHops,
+            });
+          }
+        }
+        const tsMs = requestedTs ?? this.now();
+        const messages: BotMessage[] = [];
+        for (const target of targets) {
+          const recipientThreadId = input.thread_id
+            ? `${input.thread_id}:${target}`
+            : `thr_${randomUUID()}`;
+          const message: BotMessage = {
+            schema_version: 1,
+            id: `msg_${randomUUID()}`,
+            ts_ms: tsMs,
+            ts: new Date(tsMs).toISOString(),
+            team,
+            from_member: fromMember,
+            to_member: target,
+            thread_id: recipientThreadId,
+            task_id: taskId,
+            reply_to: replyTo,
+            type,
+            body: input.body,
+            artifacts: [...artifacts],
+            hop,
+            max_hops: maxHops,
+            non_cascading: true,
+          };
+          this.writeImmutableMessage(team, message);
+          messages.push(message);
+        }
+        const topThreadId = messages[0]?.thread_id ?? input.thread_id ?? `thr_${randomUUID()}`;
+        if (messages.length > 0) {
+          try {
+            this.appendEvent(team, {
+              kind: "mail",
+              actor: fromMember,
+              target: "all",
+              task_id: taskId,
+              summary: {
+                broadcast: true,
+                targets,
+                message_ids: messages.map((m) => m.id),
+                thread_id: topThreadId,
+                thread_ids: messages.map((m) => m.thread_id),
+              },
+            });
+          } catch {
+            // Diagnostic event failure must never fail already-persisted messages.
+          }
+        }
+        return {
+          ok: true as const,
+          team,
+          message_ids: messages.map((m) => m.id),
+          messages,
+          thread_id: topThreadId,
+          hop,
+          targets,
+        };
+      }
+
+      const toMember = validateMemberName(rawTo);
       const taskFile = taskId !== null ? this.readTask(team, taskId) : null;
       const taskResetMs = this.timeMs(taskFile?.guard_reset_at);
-      if (taskId !== null) {
-        const taskMessages = allMessages.filter(
+
+      let threadId = input.thread_id;
+      let hop = input.hop;
+      let maxHops = input.max_hops;
+
+      if (replyTo !== null && original) {
+        threadId = threadId ?? original.thread_id;
+        hop = hop ?? (original.ts_ms > taskResetMs ? original.hop + 1 : 1);
+        maxHops = maxHops ?? original.max_hops;
+      } else if (taskId !== null) {
+        const prior = allMessages.filter(
           (msg) =>
-            !isSystemBlockedAlert(msg) &&
             msg.task_id === taskId &&
+            !isSystemBlockedAlert(msg) &&
             msg.ts_ms > taskResetMs,
         );
-        if (targets.length > 0 && taskMessages.length + targets.length > MAX_TASK_MESSAGES) {
-          const reason = `task ${taskId} exceeds ${MAX_TASK_MESSAGES} messages`;
-          const alertThread = original?.thread_id ?? input.thread_id ?? `thr_${randomUUID()}`;
-          this.writeBlockedAlert(team, fromMember, taskId, alertThread, reason, {
-            guard: "task_budget",
-            count: taskMessages.length + targets.length,
-            limit: MAX_TASK_MESSAGES,
-          });
-          throw new PiBotError(reason, "loop_guard_triggered", {
-            guard: "task_budget",
-            count: taskMessages.length + targets.length,
-            limit: MAX_TASK_MESSAGES,
-          });
+        if (prior.length > 0) {
+          const latest = prior[prior.length - 1];
+          threadId = threadId ?? latest.thread_id;
+          hop = hop ?? latest.hop + 1;
+          maxHops = maxHops ?? latest.max_hops;
         }
       }
-      const tsMs = this.now();
-      const hop =
-        input.hop ??
-        (original
-          ? original.ts_ms > taskResetMs
-            ? original.hop + 1
-            : 1
-          : 1);
-      const maxHops = input.max_hops ?? original?.max_hops ?? DEFAULT_MAX_HOPS;
-      const messages: BotMessage[] = [];
-      for (const target of targets) {
-        const recipientThreadId = input.thread_id
-          ? `${input.thread_id}:${target}`
-          : `thr_${randomUUID()}`;
-        const message: BotMessage = {
-          schema_version: 1,
-          id: `msg_${randomUUID()}`,
-          ts_ms: tsMs,
-          ts: new Date(tsMs).toISOString(),
-          team,
-          from_member: fromMember,
-          to_member: target,
-          thread_id: recipientThreadId,
-          task_id: taskId,
-          reply_to: replyTo,
-          type,
-          body: input.body,
-          artifacts: [...artifacts],
-          hop,
-          max_hops: maxHops,
-          non_cascading: true,
-        };
-        this.writeImmutableMessage(team, message);
-        messages.push(message);
-      }
-      const topThreadId = messages[0]?.thread_id ?? input.thread_id ?? `thr_${randomUUID()}`;
-      if (messages.length > 0) {
-        try {
-          this.appendEvent(team, {
-            kind: "mail",
-            actor: fromMember,
-            target: "all",
-            task_id: taskId,
-            summary: {
-              broadcast: true,
-              targets,
-              message_ids: messages.map((m) => m.id),
-              thread_id: topThreadId,
-              thread_ids: messages.map((m) => m.thread_id),
-            },
-          });
-        } catch {
-          // Diagnostic event failure must never fail already-persisted messages.
-        }
-      }
-      return {
-        ok: true,
+      threadId = threadId ?? `thr_${randomUUID()}`;
+      hop = hop ?? 1;
+      maxHops = maxHops ?? DEFAULT_MAX_HOPS;
+
+      const tsMs = requestedTs ?? this.now();
+      const message: BotMessage = {
+        schema_version: 1,
+        id: requestedId ?? `msg_${randomUUID()}`,
+        ts_ms: tsMs,
+        ts: new Date(tsMs).toISOString(),
         team,
-        message_ids: messages.map((m) => m.id),
-        messages,
-        thread_id: topThreadId,
-        hop,
-        targets,
-      };
-    }
-
-    const toMember = validateMemberName(rawTo);
-    const taskFile = taskId !== null ? this.readTask(team, taskId) : null;
-    const taskResetMs = this.timeMs(taskFile?.guard_reset_at);
-
-    let threadId = input.thread_id;
-    let hop = input.hop;
-    let maxHops = input.max_hops;
-
-    if (replyTo !== null && original) {
-      threadId = threadId ?? original.thread_id;
-      hop = hop ?? (original.ts_ms > taskResetMs ? original.hop + 1 : 1);
-      maxHops = maxHops ?? original.max_hops;
-    } else if (taskId !== null) {
-      const prior = allMessages.filter(
-        (msg) =>
-          msg.task_id === taskId &&
-          !isSystemBlockedAlert(msg) &&
-          msg.ts_ms > taskResetMs,
-      );
-      if (prior.length > 0) {
-        const latest = prior[prior.length - 1];
-        threadId = threadId ?? latest.thread_id;
-        hop = hop ?? latest.hop + 1;
-        maxHops = maxHops ?? latest.max_hops;
-      }
-    }
-    threadId = threadId ?? `thr_${randomUUID()}`;
-    hop = hop ?? 1;
-    maxHops = maxHops ?? DEFAULT_MAX_HOPS;
-
-    const tsMs = this.now();
-    const message: BotMessage = {
-      schema_version: 1,
-      id: `msg_${randomUUID()}`,
-      ts_ms: tsMs,
-      ts: new Date(tsMs).toISOString(),
-      team,
-      from_member: fromMember,
-      to_member: toMember,
-      thread_id: threadId,
-      task_id: taskId,
-      reply_to: replyTo,
-      type,
-      body: input.body,
-      artifacts: [...artifacts],
-      hop,
-      max_hops: maxHops,
-      non_cascading: input.non_cascading ?? false,
-    };
-
-    const pair = [fromMember, toMember].sort().join("|");
-    this.guardCheck(team, teamFile, taskFile, message, pair, allMessages);
-
-    this.writeImmutableMessage(team, message);
-    try {
-      this.appendEvent(team, {
-        kind: "mail",
-        actor: fromMember,
-        target: toMember,
+        from_member: fromMember,
+        to_member: toMember,
+        thread_id: threadId,
         task_id: taskId,
-        summary: { message_id: message.id, type, thread_id: threadId, hop },
-      });
-    } catch {
-      // Diagnostic event failure must never fail already-persisted messages.
-    }
+        reply_to: replyTo,
+        type,
+        body: input.body,
+        artifacts: [...artifacts],
+        hop,
+        max_hops: maxHops,
+        non_cascading: input.non_cascading ?? false,
+      };
 
-    return {
-      ok: true,
-      team,
-      message_ids: [message.id],
-      messages: [message],
-      thread_id: threadId,
-      hop,
-      targets: [toMember],
-    };
+      const pair = [fromMember, toMember].sort().join("|");
+      this.guardCheck(team, teamFile, taskFile, message, pair, allMessages);
+
+      this.writeImmutableMessage(team, message);
+      try {
+        this.appendEvent(team, {
+          kind: "mail",
+          actor: fromMember,
+          target: toMember,
+          task_id: taskId,
+          summary: { message_id: message.id, type, thread_id: threadId, hop },
+        });
+      } catch {
+        // Diagnostic event failure must never fail already-persisted messages.
+      }
+
+      return {
+        ok: true as const,
+        team,
+        message_ids: [message.id],
+        messages: [message],
+        thread_id: threadId,
+        hop,
+        targets: [toMember],
+      };
+    });
   }
 
   // ---- read state + inbox ----
@@ -1870,12 +2027,23 @@ export class BotStore {
       }
       const state = this.getReadState(team, member);
       const readIds = new Set(state.read_ids);
+      const protectedIds = new Set<string>();
+      try {
+        for (const task of this.listTasks(team)) {
+          const pendingId = task.pending_dispatch?.message_id;
+          if (typeof pendingId === "string" && pendingId) protectedIds.add(pendingId);
+        }
+      } catch {
+        // If task metadata cannot be read, do not prune this mailbox.
+        return { deleted: [], removed_read_ids: [], remaining_files: files.length };
+      }
       const deleted: string[] = [];
       const removedReadIds: string[] = [];
       let remaining = files.length;
       for (const entry of files) {
         if (remaining <= MAX_MAILBOX_FILES) break;
         const id = entry.name.replace(/^\d+_/, "").replace(/\.json$/, "");
+        if (protectedIds.has(id)) continue; // never prune unconfirmed dispatch messages
         if (!readIds.has(id)) continue; // never delete unread messages
         try {
           fs.unlinkSync(entry.file);

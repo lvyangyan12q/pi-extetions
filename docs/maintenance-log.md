@@ -10,7 +10,7 @@
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合）+ `extensions/mini-subagent`（4 工具 + `/agents` + `git worktree` 隔离，共享 `extensions/_shared/worktree.ts`）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板） | `npm test` **174/174 通过**；Pi `v1.12.0` 加载 9 个扩展、0 报错、`shell-guard` 探针正常拦截 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合）+ `extensions/mini-subagent`（4 工具 + `/agents` + `git worktree` 隔离，共享 `extensions/_shared/worktree.ts`）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板） | `npm test` **185/185 通过**；Pi `v1.12.0` 加载 9 个扩展、0 报错、`shell-guard` 探针正常拦截 |
 | 启用插件 | `modern-web-guidance`、`pi-web-access`、`@juicesharp/rpiv-todo`、`pi-sleep-agent`、`cc-safety-net` | 全部正常加载；`pi-subagents`（含 `pi-subagents/`、`missions/`）、`pi-deltabox`、`@plannotator/pi-extension` 及旧 `orca-*`/`jev.ts` 残留已清理移除 |
 | 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 11 个 1M 级模型：9 个 `1,000,000` 窗口设 `reserveTokens=820000`；2 个 `1,048,576` 窗口（`cc-switch-zhipu-glm/glm-5.3`、`glm-5.3-flash`）设 `reserveTokens=868576`；`keepRecentTokens=20000`。3 个 `codex`（272k/500k）模型保持默认 `16384/20000`。 | `SettingsManager` 解析 0 报错；11 个 1M 模型触发线均为 `> 180,000` tokens；残留 `contextMode` 段已删除 |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
@@ -34,7 +34,16 @@
 - **完成项**：
   1. **Phase 1A/1B 落地**：零外部依赖实现 `store.ts`（分片 JSON/不可变消息、PID/TTL 僵尸锁回收、Windows `rename` 重试、8 KB 分页、三重防循环与水位线、事件裁剪）、`hc-client.ts`、`herdr-app-client.ts`、`manager.ts`（团队生命周期/重连对账、6 Bot 与同仓写锁护栏、双保险唤醒、权限矩阵、任务 DAG、wait_ms/广播）与 `index.ts`（4 工具 + `/bot` + 状态栏 + Worker 提示词与 Coordinator 去重唤醒）。
   2. **Phase 2 能力**：抽离 `extensions/_shared/worktree.ts` 并保留 `mini-subagent/worktree.ts` 薄重导出；`pi-bot` 支持 `PI_BOT_WT_DIR` 的 `git worktree` 隔离、启动失败回滚、`hc kill -> finished -> hc rm -> cleanupWorktreeAuto` 回收与脏树保留、已停止 Bot 的 `--remove-worktree` 强删；新增严格 snake_case Profile 与确定性 `MEMORY.md` 路径/8 KB UTF-8 安全截断；新增独立 Node v24 终端看板 `dashboard.ts`（三栏、弹窗、确认停用、`hc events` NDJSON + 3s 轮询兜底）并接入 `init_team`/`open_dashboard`/`/bot focus dashboard`。
-  3. **离线验证**：新增 dashboard/worktree-integration 与 store/manager/index 的 Phase 2 回归覆盖，`npm test` **174/174 通过**（shell-guard + mini-subagent + pi-bot 全量）。
+  3. **离线验证**：新增 dashboard/worktree-integration 与 store/manager/index 的 Phase 2 回归覆盖，`npm test` **185/185 通过**（shell-guard + mini-subagent + pi-bot 全量）。
+
+### 2026-12-27 · `extensions/pi-bot` 审计修复 Batch 2–4
+
+- **完成项**：
+  1. **生命周期与启动/关闭状态机**：`TeamFile.status` 增加 `closing` 与 `team_epoch`（旧文件默认 1，`closed` 后重新 `init_team` 递增代次；拒绝 `closing` 团队初始化）；`BotRecord.status` 增加 `cleanup_pending` 与 `instance_id`；`startBot` 写入 `pi_bot_instance` 标签，启动结果未知时按 `hc.ls` 实例标签探测回收，无法确认时保留 `cleanup_pending` 与工作树且绝不 `--force` 强删；`closeTeam` 先原子持久化 `closing` 再排空 `live/starting/cleanup_pending`，确认全部停止后写 `closed`；`reconcileBotsWithHc` 对确认消失的 `cleanup_pending` 收敛为 `stopped`（仅干净树自动清理）。
+  2. **实时 Worker 身份复核**：`assertActiveWorkerIdentity` 在每次 Worker 写操作（`start/stop/focus/open_dashboard`、`bot_task create/update`、`bot_send`、`bot_inbox`）复读 `team.json` 与当前 `core_id`/终端/实例 ID/can_spawn/mode，任务锁内复核负责人；`markBotCrashed` 同时校验终端 ID 与实例 ID，旧终端不能完成替换 Worker 的任务或继承权限。
+  3. **任务内嵌 `pending_dispatch` 与消息落盘串行化**：`TaskFile` 增加 `dispatch_version`/`pending_dispatch`，在单任务锁内持久化稳定消息 ID/版本后再投递，写入成功才确认；`done` 更新同时收集新解锁任务与未确认的旧 `pending_dispatch`；`sendMessage` 在 `mailboxes/.send.lock` 内串行化并支持 `id/ts_ms` 幂等，广播落盘前统一校验 `max_hops` 与任务预算（超限整批拒绝并写 blocked 告警）；`pruneMailbox` 保护待派发消息。
+  4. **readonly 与锁安全加固**：只读 Worker 的 `--exclude-tools` 与 `tool_call` 守卫扩展为 `edit,write,bash,powershell,agent_spawn,agent_send,agent_close,shell_task,codemode`，并禁止只读 Worker 启动 `edit` 子 Bot；默认文件锁 TTL 调整为 `60_000 ms`，`lock_timeout` 详情包含 `holder_pid`/`age_ms`；`.reclaim.lock` 通过 token 校验释放，过期回收锁采用原子 rename 隔离后校验 token 再清理。
+  5. **验证与文档**：四套测试补充 Batch 2–4 回归用例；`npm test` **185/185 通过**；独立复审脚本 `review-b657685.mjs`（14/14）、`review-4a450ff.mjs`（5/5）、`extra-4a450ff.mjs`（3/3）全部通过；4 工具序列化 JSON Schema 合计 **2523 bytes UTF-8**（预算 4608）；同步更新 [README.md](../README.md)、[pi-bot-design.md](pi-bot-design.md) 与本维护日志。
 
 ### 2026-12-27 · `extensions/mini-subagent` 收口上线与本机 Pi 配置清理
 

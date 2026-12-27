@@ -594,7 +594,7 @@ test("post-launch rollback preserves worktree and crashes bot with terminal id w
   assert.ok(marker);
   assert.equal(fs.existsSync(marker), true);
   const bot = f.store.readTeam("default")!.bots.testbot;
-  assert.equal(bot.status, "crashed");
+  assert.equal(bot.status, "cleanup_pending");
   assert.equal(bot.terminal_id, runTerminalId);
   assert.equal(bot.isolation, "worktree");
   assert.ok(bot.worktree_path);
@@ -645,7 +645,81 @@ test("post-launch rollback with successful kill uses auto cleanup and preserves 
   assert.ok(marker);
   assert.equal(fs.existsSync(marker), true);
   const bot = f.store.readTeam("default")!.bots.testbot;
-  assert.equal(bot.status, "crashed");
+  assert.equal(bot.status, "stopped");
   assert.ok(bot.worktree_path);
   assert.equal(fs.existsSync(bot.worktree_path!), true);
+});
+
+test("unknown launch probes hc.ls by pi_bot_instance and kills the orphan terminal", async (t) => {
+  const base = makeTempBase(t);
+  const f = setupWorktreeManager(t, base);
+  await f.manager.initTeam({ action: "init_team", team: "default" });
+  const originalRun = f.hcMock.hc.run.bind(f.hcMock.hc);
+  let launchedId = "";
+  f.hcMock.hc.run = async (params: any) => {
+    const result = await originalRun(params);
+    launchedId = result.terminal_id;
+    throw new Error("unknown launch outcome");
+  };
+  await assert.rejects(
+    () =>
+      f.manager.startBot({
+        action: "start",
+        team: "default",
+        name: "orphan",
+        mode: "readonly",
+        cwd: f.repo,
+      }),
+    /unknown launch outcome/,
+  );
+  assert.ok(launchedId);
+  assert.equal(f.hcMock.state.killed.has(launchedId), true);
+  assert.equal(f.store.readTeam("default")!.bots.orphan, undefined);
+});
+
+test("reconcile cleanup_pending converges only after terminal is confirmed gone and cleans clean worktrees", async (t) => {
+  const base = makeTempBase(t);
+  const f = setupWorktreeManager(t, base);
+  await f.manager.initTeam({ action: "init_team", team: "default" });
+  const startWt = async (name: string) => {
+    await f.manager.startBot({
+      action: "start",
+      team: "default",
+      name,
+      mode: "edit",
+      isolation: "worktree",
+      cwd: f.repo,
+    });
+    return f.store.readTeam("default")!.bots[name];
+  };
+  const clean = await startWt("clean");
+  const dirty = await startWt("dirty");
+  fs.writeFileSync(path.join(dirty.worktree_path!, "README.md"), "dirty\n");
+  f.store.updateTeam("default", (current) => ({
+    ...current!,
+    bots: {
+      ...current!.bots,
+      clean: { ...current!.bots.clean, status: "cleanup_pending" },
+      dirty: { ...current!.bots.dirty, status: "cleanup_pending" },
+    },
+  }));
+
+  // Live terminals keep cleanup_pending occupied.
+  await f.manager.teamStatus({ action: "status", team: "default" });
+  let team = f.store.readTeam("default")!;
+  assert.equal(team.bots.clean.status, "cleanup_pending");
+  assert.equal(team.bots.dirty.status, "cleanup_pending");
+  assert.equal(fs.existsSync(clean.worktree_path!), true);
+
+  // Confirmed gone: clean worktree auto-cleans and clears fields; dirty tree is retained.
+  f.hcMock.state.terminals.get(clean.terminal_id!)!.state = "finished";
+  f.hcMock.state.terminals.get(dirty.terminal_id!)!.state = "finished";
+  await f.manager.teamStatus({ action: "status", team: "default" });
+  team = f.store.readTeam("default")!;
+  assert.equal(team.bots.clean.status, "stopped");
+  assert.equal(team.bots.clean.worktree_path, null);
+  assert.equal(fs.existsSync(clean.worktree_path!), false);
+  assert.equal(team.bots.dirty.status, "stopped");
+  assert.equal(team.bots.dirty.worktree_path, dirty.worktree_path);
+  assert.equal(fs.existsSync(dirty.worktree_path!), true);
 });
