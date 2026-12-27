@@ -1,6 +1,6 @@
 # `pi-bot` 架构设计与实施规范（`herdr-core` + `herdr-app`）
 
-> 状态：Phase 1 + Phase 2 已实现；离线测试全部通过（`npm test` 161/161，`shell-guard` + `mini-subagent` + `pi-bot`）  
+> 状态：Phase 1 + Phase 2 已实现；离线测试全部通过（`npm test` 174/174，`shell-guard` + `mini-subagent` + `pi-bot`）  
 > 目标源码目录：`extensions/pi-bot/`（共享 worktree 模块抽离至 `extensions/_shared/worktree.ts`）  
 > 运行基线：Windows、Node.js v24+、`@earendil-works/pi-coding-agent@1.12.0`、`herdr-core`（`hc` `>= 0.1.23`）、`herdr-app`（`>= 0.1.21`）；主 Pi（Coordinator）运行在 `herdr-core` 托管终端内（存在 `HC_TERMINAL_ID` 与 `HC_TERMINAL_SOCKET`）。  
 > 范围边界：本扩展仅对接 `herdr-core`（`hc`）与 `herdr-app`，不兼容旧版独立 TUI 复用器 `herdr`（0.9.x）。
@@ -210,7 +210,7 @@ herdr-app Space: bot:<team>   (space_id: sp..., managed: true)
 2. **每文件轻量锁 + 原子重命名回收僵尸锁（防锁窃取）**：对可变文件（`team.json`、单个 `tasks/<task_id>.json` 以及任务 DAG 变更锁 `tasks/.dag.lock`）使用独立锁文件 `<target>.lock`：
    - 加锁：`fs.openSync(lockPath, "wx")` 原子创建锁文件并立即写入 `{ pid, token, acquired_at }`（`token` 为本次加锁随机 UUID）；
    - 等待退避：遇 `EEXIST` 时以 `15–50 ms` 随机抖动轮询，最长等待 `3000 ms`；若读到空文件或半写入 JSON，仅当 `stat.mtimeMs` 距今超过 `1000 ms` 宽限期才视作损坏锁，绝不误判刚创建的活锁；
-   - **原子回收僵尸锁**：当锁文件满足 `Date.now() - acquired_at > 10000`（10 s TTL）或持有进程已死亡（`process.kill(pid, 0)` 抛出 `ESRCH`）时，先通过 `renameSync(lockPath, "${lockPath}.reclaim.${pid}.${rand}")` 原子抢占回收权，仅 `renameSync` 成功者删除 `.reclaim.*` 临时文件并重试加锁，彻底杜绝并发双回收误删新活锁；
+   - **互斥回收僵尸锁**：当锁文件满足 `Date.now() - acquired_at > 10000`（10 s TTL）或持有进程已死亡（`process.kill(pid, 0)` 抛出 `ESRCH`）时，先以 `openSync("${lockPath}.reclaim.lock", "wx")` 获取短生命周期（2 s stale TTL）的兄弟回收锁；持有回收锁后重新读取 `lockPath` 确认仍处于 stale 且与观察到的 token/state 一致，才 `unlinkSync` 回收并在 `finally` 释放 `.reclaim.lock`，绝不把锁 rename 出 `lockPath`；`releaseFileLock` 每次重试 `unlinkSync` 前都在循环内重新校验 token，避免延迟重试误删替换后的活锁；
    - 释放：`finally` 中先校验锁文件内的 `token` 归属自己再 `unlinkSync`（忽略 `ENOENT`）。
    - **任务 DAG 串行化**：涉及任务图一致性的动作（`bot_task` 的 `create`、修改 `depends_on`、`status -> done` 解锁扫描）统一先获取 `tasks/.dag.lock`（普通 `note`/`artifacts` 更新仅锁单任务文件）；触发下游任务自动派发前，在 `tasks/<dep>.json.lock` 内将 `pending_notify` 原子翻转为 `false` 后再投递消息，防止双前置同时完成导致重复派单。
 3. **Windows `renameSync` 共享冲突重试**：覆写 `team.json`、`tasks/<task_id>.json`、`read/<member>.json`、`sessions/<id>.json` 时，写入 `<target>.tmp.<pid>.<rand>` 后执行 `renameSync`，遇 Windows 读取句柄占用导致的 `EPERM`/`EBUSY`/`EACCES` 时执行最多 `8` 次随机抖动重试（`10–80 ms`）。
@@ -229,7 +229,7 @@ export interface SessionFile {
 export interface ProfileConfig {
   name: string;
   role: string;
-  mode?: "readonly" | "edit";      // 默认 "edit"；"readonly" 不占用同仓无 worktree 写锁槽
+  mode?: "readonly" | "edit";      // 默认 "edit"；"readonly" 不占用同仓无 worktree 写锁槽，并在运行时以 pi_bot_mode 标签 + --exclude-tools edit,write,bash,powershell + tool_call 守卫限制写工具
   system_prompt?: string;
   model?: string;
   thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -420,7 +420,7 @@ export interface BotManageInput {
                                     // 拼装 hc_name = `bot-${team}-${name}`，校验总长 <= 32
   profile?: string;                 // Phase 2：匹配 ^[a-z][a-z0-9_-]{0,31}$，加载 <PI_BOT_ROOT>/profiles/<profile>.json
   role?: string;                    // 职责说明（写入 team.json、hc label 与提示词）
-  mode?: "readonly" | "edit";       // 默认 "edit"；"readonly" 表示只读角色（不占用同仓无 worktree 写锁槽，支持 Phase 1 同仓 coder+reviewer）
+  mode?: "readonly" | "edit";       // 默认 "edit"；"readonly" 表示只读角色（不占用同仓无 worktree 写锁槽，支持 Phase 1 同仓 coder+reviewer；hc.run 写入 --exclude-tools edit,write,bash,powershell，index.ts tool_call 对写工具失败关闭）
   cwd?: string;                     // 默认主会话 cwd
   isolation?: "none" | "worktree";  // 默认 "none"；Phase 2 支持 "worktree"
   model?: string;                   // 透传给 pi --model
@@ -602,7 +602,7 @@ export interface BotInboxResult {
 | **嵌套并发放大（允许 Worker 使用 `mini-subagent`）** | 全局 `settings.json` 加载 `mini-subagent`，最多 6 个 Worker 各自可并发 4 个进程内子代理（理论峰值 24 个子代理），可能放大内存占用与 Token 消耗。 | 作为既定权衡保留 Worker 局部辅助能力，仅禁止 `pi-bot` 递归建 Bot；在状态栏、`/bot status` 与单任务消息预算中暴露活跃状态，高负载时由人工通过 `/bot stop` 收缩团队规模。 |
 | **Pre-1.0 CLI 契约变更** | `hc 0.1.23` 与 `herdr-app 0.1.21` 尚处 `0.1.x` 阶段，字段或退出码可能随升级变动。 | 启动前执行版本检查（`hc server status` / `herdr-app --version`），对未知 JSON 结构与非 JSON `stderr` 做显式结构化错误上报。 |
 | **唤醒竞态与 `draft_wait` 延迟** | OSC 7501 状态切换滞后于 `agent_end`，或用户正在终端打字导致 `hc send` 延迟。 | 显式区分 `idle` 与 `done` 投递分支 + Worker 侧 5 s 空闲巡检兜底 + `read/<member>.json` 消息 ID 去重。 |
-| **Windows 文件锁与 Watcher 抖动** | `fs.watch` 在 Windows 上可能合并或漏报事件；`renameSync` 可能遇到读句柄 `EPERM`/`EBUSY`，强杀进程可能遗留锁文件。 | 不可变单消息/事件文件免锁写入；可变文件按任务/团队分片并配备 PID 存活+10 s TTL 僵尸锁回收与 8 次抖动 `renameSync` 重试；Coordinator 与 Worker 均配 5 s 定时巡检兜底。 |
+| **Windows 文件锁与 Watcher 抖动** | `fs.watch` 在 Windows 上可能合并或漏报事件；`renameSync` 可能遇到读句柄 `EPERM`/`EBUSY`，强杀进程可能遗留锁文件。 | 不可变单消息/事件文件免锁写入；可变文件按任务/团队分片并配备 PID 存活+10 s TTL 僵尸锁回收、2 s TTL 的 `.reclaim.lock` 互斥回收锁与 8 次抖动 `renameSync` 重试；Coordinator 与 Worker 均配 5 s 定时巡检兜底。 |
 | **多进程资源开销** | 6 Worker + 1 Coordinator + 1 Dashboard 共 8 个 Node 进程，内存与文件句柄占用显著高于 `mini-subagent`。 | 硬上限 6 个活跃 Bot、空闲超期提示（`idle-stale`）、`events/` 自动裁剪保留最近 2000 个文件。 |
 
 ---
@@ -707,7 +707,7 @@ export interface BotInboxResult {
 
 所有测试均为离线可重复执行，覆盖正常路径、边界/失败路径与清理路径：
 
-1. **`store.test.ts`**：分片文件布局初始化、`PI_BOT_ROOT` 隔离与路径穿越正则/`isInside` 校验；每文件锁争用、空锁 1000 ms 宽限期、原子重命名僵尸锁回收（防双回收误删活锁）、释放 token 校验与模拟 `EPERM`/`EBUSY` 的 `renameSync` 重试；忽略 `.tmp.*`/`.lock` 防御性读取；`BotMessage.body` > 16 KB 拒绝；8 KB UTF-8 多字节（中文）安全截断与 `body_offset` 续读；`bot_inbox` 组合 `task_id` + `limit` + `mark_read: true` 仅将返回消息 ID 写入 `read/<self>.json`；超过 500 封已读邮件裁剪不复活未读消息；防循环三重守卫与持久化水位线（省略 `reply_to` 复用 `task_id` 计数、`max_hops` 超限、单任务 24 条上限、8 条交替消息 4 来回乒乓熔断、仅 Coordinator 重置水位线）；`events/` 超过 2000 个文件自动裁剪；Phase 2 追加 `ProfileConfig` 校验与优先级、`MEMORY.md` 确定性路径隔离与 `<= 8 KB` UTF-8 截断测试。
+1. **`store.test.ts`**：分片文件布局初始化、`PI_BOT_ROOT` 隔离与路径穿越正则/`isInside` 校验；每文件锁争用、空锁 1000 ms 宽限期、基于兄弟 `.reclaim.lock` 的互斥僵尸锁回收（重读 token/state 确认、防双回收误删活锁）、释放前循环内 token 复核与模拟 `EPERM`/`EBUSY` 的 `renameSync` 重试；广播任务预算按展开收件人数预检；忽略 `.tmp.*`/`.lock` 防御性读取；`BotMessage.body` > 16 KB 拒绝；8 KB UTF-8 多字节（中文）安全截断与 `body_offset` 续读；`bot_inbox` 组合 `task_id` + `limit` + `mark_read: true` 仅将返回消息 ID 写入 `read/<self>.json`；超过 500 封已读邮件裁剪不复活未读消息；防循环三重守卫与持久化水位线（省略 `reply_to` 复用 `task_id` 计数、`max_hops` 超限、单任务 24 条上限、8 条交替消息 4 来回乒乓熔断、仅 Coordinator 重置水位线）；`events/` 超过 2000 个文件自动裁剪；Phase 2 追加 `ProfileConfig` 校验与优先级、`MEMORY.md` 确定性路径隔离与 `<= 8 KB` UTF-8 截断测试。
 2. **`hc-client.test.ts`**：`HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET` 缺失门控；`hc server status` 异常、版本过低拒绝与单会话缓存/错误失效；全部 5 个退出码（`3/7/9/10/11`）精准映射；非 JSON `stderr` 回退；`hc send` 5000 ms 超时错误处理；`spawnEvents` NDJSON 分片逐行解析与 `AbortSignal` 销毁子进程；断言任何调用均永不发射 `--force`、`server stop`、`server restart`。
 3. **`herdr-app-client.test.ts`**：`--version` 校验与 `< 0.1.21` 降级为 `herdr_app_version_unsupported`；`space.new`/`tab.new`/`tab.select`/`agent.focus`/`space.close` `execFile` 原始 argv 构造；`ENOENT` 与窗口关闭/中断返回 `{ available: false }` 降级；非法参数错误按 `PiBotError` 抛出；断言绝不调用无参 `herdr-app`。
 4. **`manager.test.ts`**：团队创建（省略 `team` 默认 `"default"`）/重连对账（更新 `coordinator_terminal_id` 与重启后 `core_id`、校验 `herdr-app ls` 补建已删 `space_id`、`hc ls` 缺 `labels` 回退 `hc get`、识别已死 Worker 并将 `in_progress` 任务标 `blocked`）；Bot 名正则、保留名（`coordinator`/`all`/`dashboard`/`control`）与 32 字符复合名长度校验；启动前 `starting` 占位、6 活跃 Bot 上限与同仓/重叠目录无 worktree `mode: "edit"` `<= 1` 限制（允许同仓 `mode: "readonly"`）；`idle`（`--if idle` + 退出码 10 降级）vs `done`（不加 `--if idle` + 超时降级）vs `working` vs `blocked`/`error`/`finished` 全分支投递；Worker 唤醒 3 次上限 + 退避防重试风暴与 `hc get` `blocked`/`error` 跳过；Coordinator `wait_ms` 命中/超时/`AbortSignal` 与 Worker 传 `wait_ms` 拒绝；`to: "all"` 仅限 Coordinator 且排除自身；Worker `bot_task(update)` 字段与归属限制；`tasks/.dag.lock` 并发 DAG 环检与 `pending_notify` 原子翻转单次解锁派发、完成清除 `pi_bot_task` 标签；双重所有权拒绝误杀非托管终端/Space；`hc run` 失败回滚 `starting` 占位；`close_team` 保留 `status: "closed"` `team.json` 与同名重启。

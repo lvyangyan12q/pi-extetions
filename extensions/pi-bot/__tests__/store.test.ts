@@ -1177,19 +1177,29 @@ test("lock protocol retries transient NTFS errors, skips stale checks on read fa
     (fs as any).openSync = origOpen;
   }
 
-  // (c) Reclaim rename must not delete a fresh live token that replaced the stale lock.
+  // (c) Reclaim must re-read under the sibling reclaim lock and never delete a fresh
+  // live token that replaced the stale lock between inspection and reclaim.
   fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: "stale-token", acquired_at: 0 }));
   const freshToken = "fresh-live-token";
   const freshPayload = JSON.stringify({ pid: process.pid, token: freshToken, acquired_at: 5_000 });
-  const origRename = fs.renameSync;
+  const origReadForRace = fs.readFileSync;
+  const origRenameForRace = fs.renameSync;
+  let raceReads = 0;
   let raceRenames = 0;
   try {
-    (fs as any).renameSync = function (oldPath: any, newPath: any) {
-      if (String(oldPath) === lockPath && raceRenames === 0) {
-        raceRenames++;
-        fs.writeFileSync(lockPath, freshPayload);
+    (fs as any).readFileSync = function (p: any, ...args: any[]) {
+      if (String(p) === lockPath) {
+        raceReads++;
+        if (raceReads === 2) {
+          fs.writeFileSync(lockPath, freshPayload);
+          return freshPayload;
+        }
       }
-      return origRename.call(fs, oldPath, newPath);
+      return origReadForRace.call(fs, p, ...args);
+    };
+    (fs as any).renameSync = function (oldPath: any, ...args: any[]) {
+      if (String(oldPath) === lockPath) raceRenames++;
+      return origRenameForRace.call(fs, oldPath, ...args);
     };
     let raceNow = 5_000;
     assert.throws(
@@ -1208,9 +1218,11 @@ test("lock protocol retries transient NTFS errors, skips stale checks on read fa
       (err: unknown) => err instanceof PiBotError && err.code === "lock_timeout",
     );
   } finally {
-    (fs as any).renameSync = origRename;
+    (fs as any).readFileSync = origReadForRace;
+    (fs as any).renameSync = origRenameForRace;
   }
-  assert.equal(raceRenames, 1);
+  assert.ok(raceReads >= 2);
+  assert.equal(raceRenames, 0);
   assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).token, freshToken);
   assert.deepEqual(
     fs.readdirSync(dir).filter((name) => name.includes(".reclaim.")),
@@ -1533,5 +1545,212 @@ test("profile and memory readers reject symlink/junction escapes outside PI_BOT_
   assert.throws(
     () => store.readMemory("team1", "coder"),
     (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
+  );
+});
+
+test("broadcast task budget preflights expanded recipients without partial writes", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-broadcast-budget-");
+  let clock = 100_000;
+  const store = new BotStore({ root, now: () => clock });
+  store.ensureLayout("team1");
+  const bots: Record<string, BotRecord> = {
+    alice: makeStoreBot("alice", "team1", root),
+    bob: makeStoreBot("bob", "team1", root),
+  };
+  store.writeTeam("team1", makeTeamFile("team1", root, { bots }));
+
+  const taskId = "tsk_abcdef12";
+  store.writeTask("team1", taskId, makeTaskFile("team1", taskId));
+  for (let i = 0; i < 23; i++) {
+    clock += 1;
+    store.sendMessage("team1", {
+      from_member: "coordinator",
+      to: "alice",
+      body: `seed-${i}`,
+      task_id: taskId,
+      thread_id: `thr_seed_${i}`,
+      hop: 1,
+    });
+  }
+  assert.equal(store.listMessages("team1", "alice").length, 23);
+  clock += 1;
+  assert.throws(
+    () =>
+      store.sendMessage("team1", {
+        from_member: "coordinator",
+        to: "all",
+        body: "over budget",
+        task_id: taskId,
+      }),
+    (err: unknown) =>
+      err instanceof PiBotError &&
+      err.code === "loop_guard_triggered" &&
+      (err.details as { guard?: string; count?: number }).guard === "task_budget" &&
+      (err.details as { count?: number }).count === 25,
+  );
+  assert.equal(store.listMessages("team1", "alice").length, 23);
+  assert.equal(store.listMessages("team1", "bob").length, 0);
+
+  // 22 existing + 2 expanded recipients = 24 fits exactly.
+  const exactTaskId = "tsk_1234abcd";
+  store.writeTask("team1", exactTaskId, makeTaskFile("team1", exactTaskId));
+  for (let i = 0; i < 22; i++) {
+    clock += 1;
+    store.sendMessage("team1", {
+      from_member: "coordinator",
+      to: "alice",
+      body: `ok-${i}`,
+      task_id: exactTaskId,
+      thread_id: `thr_ok_${i}`,
+      hop: 1,
+    });
+  }
+  clock += 1;
+  const allowed = store.sendMessage("team1", {
+    from_member: "coordinator",
+    to: "all",
+    body: "fits exactly",
+    task_id: exactTaskId,
+  });
+  assert.equal(allowed.targets.length, 2);
+  assert.equal(
+    store.listMessages("team1", "alice").filter((m) => m.task_id === exactTaskId).length,
+    23,
+  );
+  assert.equal(
+    store.listMessages("team1", "bob").filter((m) => m.task_id === exactTaskId).length,
+    1,
+  );
+});
+
+test("releaseFileLock re-verifies token before every retry and retries transient read errors", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-release-token-");
+  const dir = path.join(root, "locks");
+  fs.mkdirSync(dir, { recursive: true });
+  const lockPath = path.join(dir, "retry-release.lock");
+  const acquired = acquireFileLock(lockPath, { now: () => 1_000, pidAlive: () => true });
+  const replacementToken = "replacement-live-token";
+  const replacement = JSON.stringify({
+    pid: process.pid,
+    token: replacementToken,
+    acquired_at: 2_000,
+  });
+  const origUnlink = fs.unlinkSync;
+  let unlinkAttempts = 0;
+  let slept = 0;
+  try {
+    (fs as any).unlinkSync = function (p: any) {
+      if (String(p) === lockPath && unlinkAttempts === 0) {
+        unlinkAttempts++;
+        fs.writeFileSync(lockPath, replacement);
+        throw Object.assign(new Error("busy unlink"), { code: "EPERM" });
+      }
+      return origUnlink.call(fs, p);
+    };
+    assert.equal(
+      releaseFileLock(acquired, {
+        sleep: (ms) => {
+          slept += ms;
+        },
+      }),
+      false,
+    );
+  } finally {
+    (fs as any).unlinkSync = origUnlink;
+  }
+  assert.equal(unlinkAttempts, 1);
+  assert.ok(slept > 0);
+  assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).token, replacementToken);
+  fs.unlinkSync(lockPath);
+
+  // Retryable read error sleeps, retries, then re-verifies and unlinks.
+  const readLockPath = path.join(dir, "read-retry.lock");
+  const readLock = acquireFileLock(readLockPath, { now: () => 3_000, pidAlive: () => true });
+  const origRead = fs.readFileSync;
+  let readAttempts = 0;
+  let readSlept = 0;
+  try {
+    (fs as any).readFileSync = function (p: any, ...args: any[]) {
+      if (String(p) === readLockPath) {
+        readAttempts++;
+        if (readAttempts === 1) {
+          throw Object.assign(new Error("busy read"), { code: "EACCES" });
+        }
+      }
+      return origRead.call(fs, p, ...args);
+    };
+    assert.equal(
+      releaseFileLock(readLock, {
+        sleep: (ms) => {
+          readSlept += ms;
+        },
+      }),
+      true,
+    );
+  } finally {
+    (fs as any).readFileSync = origRead;
+  }
+  assert.equal(readAttempts, 2);
+  assert.ok(readSlept > 0);
+  assert.equal(fs.existsSync(readLockPath), false);
+});
+
+test("acquireFileLock serializes stale reclaim via sibling .reclaim.lock and evicts stale guards", (t: TestContext) => {
+  const root = setupTempBotRoot(t, "pi-bot-reclaim-guard-");
+  const dir = path.join(root, "locks");
+  fs.mkdirSync(dir, { recursive: true });
+  const lockPath = path.join(dir, "guarded.lock");
+  const guardPath = `${lockPath}.reclaim.lock`;
+  fs.writeFileSync(
+    lockPath,
+    JSON.stringify({ pid: 999, token: "stale-guarded", acquired_at: 0 }),
+  );
+  fs.writeFileSync(
+    guardPath,
+    JSON.stringify({ pid: process.pid, token: "guard-live", acquired_at: 10_000 }),
+  );
+  let now = 10_000;
+  assert.throws(
+    () =>
+      acquireFileLock(lockPath, {
+        now: () => now,
+        sleep: (ms) => {
+          now += ms;
+        },
+        random: () => 0.5,
+        timeoutMs: 30,
+        pollMinMs: 5,
+        pollMaxMs: 5,
+        pidAlive: (pid) => pid === process.pid,
+      }),
+    (err: unknown) => err instanceof PiBotError && err.code === "lock_timeout",
+  );
+  assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).token, "stale-guarded");
+  assert.equal(fs.existsSync(guardPath), true);
+
+  // A stale dead guard is evicted and the stale lock is then safely reclaimed.
+  fs.writeFileSync(
+    guardPath,
+    JSON.stringify({ pid: 555, token: "guard-dead", acquired_at: 0 }),
+  );
+  const newPid = 777;
+  const acquired = acquireFileLock(lockPath, {
+    now: () => now + 5_000,
+    sleep: (ms) => {
+      now += ms;
+    },
+    random: () => 0.5,
+    timeoutMs: 200,
+    pollMinMs: 5,
+    pollMaxMs: 5,
+    pid: newPid,
+    pidAlive: (pid) => pid === newPid,
+  });
+  assert.equal(acquired.pid, newPid);
+  assert.equal(fs.existsSync(guardPath), false);
+  assert.equal(releaseFileLock(acquired), true);
+  assert.deepEqual(
+    fs.readdirSync(dir).filter((name) => name.includes(".reclaim.")),
+    [],
   );
 });

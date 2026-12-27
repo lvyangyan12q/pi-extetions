@@ -15,6 +15,7 @@ const WORKER_PROMPT_SECTION = "pi_bot_worker";
 const DEFAULT_DEBOUNCE_MS = 200;
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_WORKER_POLL_MS = 5000;
+const READONLY_BLOCKED_TOOLS = new Set(["edit", "write", "bash", "powershell"]);
 
 export interface PiBotExtensionOptions {
   manager?: PiBotManager;
@@ -454,6 +455,20 @@ export default function piBotExtension(
       manager = undefined;
     }
     uiCtx = undefined;
+  });
+
+  pi.on("tool_call", async (event: any) => {
+    const activeManager = manager ?? fixedManager;
+    if (
+      activeManager?.identity?.kind === "worker" &&
+      activeManager.identity.mode === "readonly" &&
+      READONLY_BLOCKED_TOOLS.has(event?.toolName)
+    ) {
+      return {
+        block: true,
+        reason: `pi-bot readonly worker cannot invoke mutating tool: ${event.toolName}`,
+      };
+    }
   });
 
   pi.on("before_agent_start", (event: any) => {

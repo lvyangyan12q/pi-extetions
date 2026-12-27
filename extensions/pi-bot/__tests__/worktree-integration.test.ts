@@ -547,3 +547,105 @@ test("worktree hardening accepts ..cache paths, canonicalizes explicit removal, 
   );
   assert.equal(inProgress, true);
 });
+
+test("post-launch rollback preserves worktree and crashes bot with terminal id when kill fails", async (t) => {
+  const base = makeTempBase(t, "pi-bot-wt-postfail-");
+  const f = setupWorktreeManager(t, base);
+  await f.manager.initTeam({ action: "init_team", team: "default" });
+  const originalRun = f.hcMock.hc.run.bind(f.hcMock.hc);
+  let marker = "";
+  let runTerminalId = "";
+  let attemptedKill = false;
+  f.hcMock.hc.run = async (params: any) => {
+    const result = await originalRun(params);
+    runTerminalId = result.terminal_id;
+    marker = path.join(params.cwd, "uncommitted.txt");
+    fs.writeFileSync(marker, "synthetic work");
+    const restoreUpdate = f.store.updateTeam.bind(f.store);
+    let injected = false;
+    (f.store as any).updateTeam = (...args: any[]) => {
+      if (!injected) {
+        injected = true;
+        (f.store as any).updateTeam = restoreUpdate;
+        throw new Error("synthetic post-launch failure");
+      }
+      return restoreUpdate(...args);
+    };
+    return result;
+  };
+  f.hcMock.hc.kill = async () => {
+    attemptedKill = true;
+    throw new Error("synthetic kill failure");
+  };
+
+  await assert.rejects(
+    () =>
+      f.manager.startBot({
+        action: "start",
+        team: "default",
+        name: "testbot",
+        isolation: "worktree",
+        cwd: f.repo,
+      }),
+    /synthetic post-launch failure/,
+  );
+  assert.equal(attemptedKill, true);
+  assert.ok(runTerminalId);
+  assert.ok(marker);
+  assert.equal(fs.existsSync(marker), true);
+  const bot = f.store.readTeam("default")!.bots.testbot;
+  assert.equal(bot.status, "crashed");
+  assert.equal(bot.terminal_id, runTerminalId);
+  assert.equal(bot.isolation, "worktree");
+  assert.ok(bot.worktree_path);
+  assert.ok(bot.child_cwd);
+  assert.ok(bot.base_head);
+  assert.ok(bot.repo_root);
+  assert.equal(fs.existsSync(bot.worktree_path!), true);
+});
+
+test("post-launch rollback with successful kill uses auto cleanup and preserves dirty worker files", async (t) => {
+  const base = makeTempBase(t, "pi-bot-wt-postdirty-");
+  const f = setupWorktreeManager(t, base);
+  await f.manager.initTeam({ action: "init_team", team: "default" });
+  const originalRun = f.hcMock.hc.run.bind(f.hcMock.hc);
+  let marker = "";
+  let runTerminalId = "";
+  f.hcMock.hc.run = async (params: any) => {
+    const result = await originalRun(params);
+    runTerminalId = result.terminal_id;
+    marker = path.join(params.cwd, "uncommitted.txt");
+    fs.writeFileSync(marker, "worker dirty file");
+    const restoreUpdate = f.store.updateTeam.bind(f.store);
+    let injected = false;
+    (f.store as any).updateTeam = (...args: any[]) => {
+      if (!injected) {
+        injected = true;
+        (f.store as any).updateTeam = restoreUpdate;
+        throw new Error("synthetic post-launch failure");
+      }
+      return restoreUpdate(...args);
+    };
+    return result;
+  };
+
+  await assert.rejects(
+    () =>
+      f.manager.startBot({
+        action: "start",
+        team: "default",
+        name: "testbot",
+        isolation: "worktree",
+        cwd: f.repo,
+      }),
+    /synthetic post-launch failure/,
+  );
+  assert.ok(runTerminalId);
+  assert.equal(f.hcMock.state.killed.has(runTerminalId), true);
+  assert.ok(marker);
+  assert.equal(fs.existsSync(marker), true);
+  const bot = f.store.readTeam("default")!.bots.testbot;
+  assert.equal(bot.status, "crashed");
+  assert.ok(bot.worktree_path);
+  assert.equal(fs.existsSync(bot.worktree_path!), true);
+});

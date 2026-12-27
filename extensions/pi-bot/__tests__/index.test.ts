@@ -1207,3 +1207,78 @@ test("tool execute forwards AbortSignal to bot_send and bot_task returns structu
   assert.equal(calls.at(-1)?.options?.signal, controller.signal);
   assert.deepEqual(JSON.parse(sendResult.content[0].text), sendResult.structuredContent);
 });
+
+test("tool_call guard blocks mutating tools only for readonly worker identities", async (t) => {
+  const mod = await loadExtensionModule("../index.ts");
+  const register = mod.default;
+  const root = setupTempBotRoot(t, "pi-bot-index-readonly-");
+  const fakeManager: any = {
+    identity: {
+      kind: "worker",
+      team: "default",
+      member: "coder",
+      can_spawn: false,
+      terminal_id: "term_coder",
+      mode: "readonly",
+    },
+    lastTeam: "default",
+    activeTeam: "default",
+    async discoverIdentity() {
+      return this.identity;
+    },
+    buildStatusBar() {
+      return "bar";
+    },
+    buildWorkerPrompt() {
+      return "prompt";
+    },
+    getCoordinatorUnreadNotice() {
+      return null;
+    },
+    dispose() {},
+  };
+  const mock = createPiMock(root);
+  register(mock.pi, { manager: fakeManager, enableWatchers: false });
+  for (const handler of mock.handlers.get("session_start") ?? []) {
+    await handler({ type: "session_start", reason: "startup" }, mock.ctx);
+  }
+  const toolCallHandlers = mock.handlers.get("tool_call") ?? [];
+  assert.ok(toolCallHandlers.length >= 1);
+
+  for (const toolName of ["edit", "write", "bash", "powershell"]) {
+    let result: any;
+    for (const handler of toolCallHandlers) {
+      result = await handler({ type: "tool_call", toolName, toolCallId: "tc", input: {} }, mock.ctx);
+    }
+    assert.deepEqual(result, {
+      block: true,
+      reason: `pi-bot readonly worker cannot invoke mutating tool: ${toolName}`,
+    });
+  }
+
+  for (const toolName of [
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "bot_manage",
+    "bot_task",
+    "bot_send",
+    "bot_inbox",
+  ]) {
+    let result: any;
+    for (const handler of toolCallHandlers) {
+      result = await handler({ type: "tool_call", toolName, toolCallId: "tc", input: {} }, mock.ctx);
+    }
+    assert.equal(result, undefined, toolName);
+  }
+
+  fakeManager.identity.mode = "edit";
+  for (const toolName of ["edit", "write", "bash", "powershell"]) {
+    let result: any;
+    for (const handler of toolCallHandlers) {
+      result = await handler({ type: "tool_call", toolName, toolCallId: "tc", input: {} }, mock.ctx);
+    }
+    assert.equal(result, undefined, toolName);
+  }
+});

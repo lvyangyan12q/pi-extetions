@@ -1008,7 +1008,7 @@ test("Worker identity discovery uses hc get labels, retries starting records, an
   const store = new BotStore({ root });
   store.ensureLayout("default");
   const bot = makeBot("coder", "default", cwd, {
-    terminal_id: "term_worker",
+    terminal_id: null,
     status: "starting",
     role: "Backend Reviewer",
   });
@@ -1049,13 +1049,16 @@ test("Worker identity discovery uses hc get labels, retries starting records, an
     identityRetryDelayMs: 2,
     identityRetryAttempts: 5,
   });
-  setTimeout(() => {
+  const promoteTimer = setTimeout(() => {
     const team = store.readTeam("default")!;
     store.writeTeam("default", {
       ...team,
-      bots: { coder: { ...team.bots.coder, status: "live" } },
+      bots: {
+        coder: { ...team.bots.coder, status: "live", terminal_id: "term_worker" },
+      },
     });
   }, 5);
+  t.after(() => clearTimeout(promoteTimer));
 
   const identity = await manager.discoverIdentity();
   assert.equal(identity.kind, "worker");
@@ -2421,4 +2424,362 @@ test("startBot rollback keeps crashed bot with worktree_path when worktree remov
   const bot = f.store.readTeam("default")!.bots.coder;
   assert.equal(bot.status, "crashed");
   assert.equal(bot.worktree_path, worktreePath);
+});
+
+test("discoverIdentity requires matching live terminal_id, skips starting-with-terminal retries, and exposes mode", async (t) => {
+  const root = setupTempBotRoot(t, "pi-bot-identity-guard-");
+  const cwd = path.join(root, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  const store = new BotStore({ root });
+  store.ensureLayout("default");
+  store.writeTeam(
+    "default",
+    makeTeam("default", root, cwd, {
+      bots: {
+        coder: makeBot("coder", "default", cwd, {
+          terminal_id: "term_new",
+          status: "live",
+          mode: "readonly",
+          can_spawn: true,
+        }),
+      },
+    }),
+  );
+  const hcMock = createHcMock();
+  hcMock.state.terminals.set("term_old", {
+    address: "term_old",
+    state: "live",
+    status: { app: "pi", state: "idle" },
+    labels: {
+      pi_bot_managed: "true",
+      pi_bot_team: "default",
+      pi_bot_name: "coder",
+    },
+  });
+  const env = { HC_TERMINAL_ID: "term_old", HC_TERMINAL_SOCKET: "mock-socket" };
+  const hc = new HcClient({ env, runner: hcMock.runner });
+  const herdr = new HerdrAppClient({ runner: createHerdrMock().runner });
+  const manager = new PiBotManager({
+    store,
+    hc,
+    herdrApp: herdr,
+    env,
+    cwd,
+    identity: null,
+    identityRetryDelayMs: 2,
+    identityRetryAttempts: 4,
+  });
+  const identity = await manager.discoverIdentity();
+  assert.equal(identity.kind, "worker");
+  assert.equal(identity.terminal_id, "term_old");
+  assert.equal(identity.can_spawn, false);
+  assert.equal(identity.mode, "readonly");
+
+  // A starting record that already has a terminal_id is not retried and cannot grant spawn.
+  store.updateTeam("default", (current) => ({
+    ...current!,
+    bots: {
+      coder: { ...current!.bots.coder, terminal_id: "term_new", status: "starting" },
+    },
+  }));
+  const originalRead = store.readTeam.bind(store);
+  let reads = 0;
+  (store as any).readTeam = (team: string) => {
+    reads++;
+    return originalRead(team);
+  };
+  try {
+    const strict = new PiBotManager({
+      store,
+      hc,
+      herdrApp: herdr,
+      env,
+      cwd,
+      identity: null,
+      identityRetryDelayMs: 20,
+      identityRetryAttempts: 4,
+    });
+    const strictIdentity = await strict.discoverIdentity();
+    assert.equal(strictIdentity.kind, "worker");
+    assert.equal(strictIdentity.can_spawn, false);
+    assert.equal(reads, 1);
+  } finally {
+    (store as any).readTeam = originalRead;
+  }
+
+  // Labels fallback supplies mode when no bot record exists.
+  store.updateTeam("default", (current) => ({ ...current!, bots: {} }));
+  hcMock.state.terminals.set("term_old", {
+    address: "term_old",
+    state: "live",
+    status: { app: "pi", state: "idle" },
+    labels: {
+      pi_bot_managed: "true",
+      pi_bot_team: "default",
+      pi_bot_name: "coder",
+      pi_bot_mode: "readonly",
+    },
+  });
+  const labelManager = new PiBotManager({
+    store,
+    hc,
+    herdrApp: herdr,
+    env,
+    cwd,
+    identity: null,
+    identityRetryDelayMs: 1,
+    identityRetryAttempts: 1,
+  });
+  const labelIdentity = await labelManager.discoverIdentity();
+  assert.equal(labelIdentity.kind, "worker");
+  assert.equal(labelIdentity.can_spawn, false);
+  assert.equal(labelIdentity.mode, "readonly");
+});
+
+test("startBot rejects late completion when closeTeam runs while hc.run is pending", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  f.hcMock.state.runBehavior = async () => {
+    await f.manager.closeTeam({ action: "close_team", team: "default" });
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({ address: "term_late" }),
+      stderr: "",
+    };
+  };
+  await assert.rejects(
+    () => f.manager.startBot({ action: "start", team: "default", name: "latebot", mode: "readonly" }),
+    (err: unknown) =>
+      err instanceof PiBotError &&
+      err.code === "invalid_input" &&
+      /Team closed or bot placeholder superseded/.test(err.message),
+  );
+  const team = f.store.readTeam("default")!;
+  assert.equal(team.status, "closed");
+  assert.notEqual(team.bots.latebot?.status, "live");
+});
+
+test("bot_task create/update never dispatch done or cancelled terminal tasks", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "edit" });
+  const coderTerminal = f.store.readTeam("default")!.bots.coder.terminal_id!;
+  f.hcMock.state.terminals.get(coderTerminal).status = "working";
+  const messagesFor = (taskId: string) =>
+    f.store.listMessages("default", "coder").filter((m) => m.task_id === taskId);
+
+  const cancelledAtBirth = await f.manager.task({
+    action: "create",
+    title: "Cancelled birth",
+    assignee: "coder",
+    status: "cancelled",
+  });
+  const cancelledId = String(cancelledAtBirth.task!.id);
+  assert.equal(f.store.readTask("default", cancelledId)!.pending_notify, false);
+  assert.equal(messagesFor(cancelledId).length, 0);
+  assert.equal(f.store.readTeam("default")!.bots.coder.current_task_id, null);
+
+  const doneAtBirth = await f.manager.task({
+    action: "create",
+    title: "Done birth",
+    assignee: "coder",
+    status: "done",
+  });
+  const doneId = String(doneAtBirth.task!.id);
+  assert.equal(f.store.readTask("default", doneId)!.pending_notify, false);
+  assert.equal(messagesFor(doneId).length, 0);
+
+  const plain = await f.manager.task({ action: "create", title: "Cancel and assign" });
+  const plainId = String(plain.task!.id);
+  await f.manager.task({
+    action: "update",
+    task_id: plainId,
+    assignee: "coder",
+    status: "cancelled",
+  });
+  assert.equal(f.store.readTask("default", plainId)!.pending_notify, false);
+  assert.equal(messagesFor(plainId).length, 0);
+  assert.notEqual(f.store.readTeam("default")!.bots.coder.current_task_id, plainId);
+
+  const prereq = await f.manager.task({ action: "create", title: "A" });
+  const prereqId = String(prereq.task!.id);
+  const dependent = await f.manager.task({
+    action: "create",
+    title: "B",
+    assignee: "coder",
+    depends_on: [prereqId],
+  });
+  const dependentId = String(dependent.task!.id);
+  assert.equal(f.store.readTask("default", dependentId)!.pending_notify, true);
+  await f.manager.task({ action: "update", task_id: dependentId, status: "cancelled" });
+  await f.manager.task({ action: "update", task_id: prereqId, status: "done" });
+  assert.equal(messagesFor(dependentId).length, 0);
+  assert.notEqual(f.store.readTeam("default")!.bots.coder.current_task_id, dependentId);
+});
+
+test("dispatchTaskAssignment propagates persistence errors and degrades only after a persisted wake failure", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "edit" });
+  const coderTerminal = f.store.readTeam("default")!.bots.coder.terminal_id!;
+  const originalWrite = f.store.writeImmutableMessage.bind(f.store);
+  try {
+    (f.store as any).writeImmutableMessage = () => {
+      throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    };
+    await assert.rejects(
+      () => f.manager.task({ action: "create", title: "Disk full", assignee: "coder" }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === "ENOSPC",
+    );
+    assert.equal(f.store.readTeam("default")!.bots.coder.current_task_id, null);
+    assert.equal(
+      f.hcMock.state.labelCalls.some((call) => call.labels.pi_bot_task !== undefined),
+      false,
+    );
+
+    (f.store as any).writeImmutableMessage = () => {
+      throw new PiBotError("storage exploded", "storage_error");
+    };
+    await assert.rejects(
+      () => f.manager.task({ action: "create", title: "Storage error", assignee: "coder" }),
+      (err: unknown) => err instanceof PiBotError && err.code === "storage_error",
+    );
+  } finally {
+    (f.store as any).writeImmutableMessage = originalWrite;
+  }
+
+  // Wake failure after persistence degrades to queued_busy and still updates task tracking.
+  f.hcMock.state.sendBehavior = () => ({
+    exitCode: 1,
+    stdout: "",
+    stderr: JSON.stringify({ error: { kind: "hc_error", message: "wake exploded" } }),
+  });
+  const delivered = await f.manager.task({
+    action: "create",
+    title: "Wake fails",
+    assignee: "coder",
+  });
+  assert.equal(delivered.delivery, "queued_busy");
+  const deliveredId = String(delivered.task!.id);
+  assert.ok(
+    f.store.listMessages("default", "coder").some((m) => m.task_id === deliveredId),
+  );
+  assert.equal(f.store.readTeam("default")!.bots.coder.current_task_id, deliveredId);
+  assert.ok(
+    f.hcMock.state.labelCalls.some(
+      (call) => call.target === coderTerminal && call.labels.pi_bot_task === deliveredId,
+    ),
+  );
+  f.hcMock.state.sendBehavior = null;
+
+  const terminal = f.hcMock.state.terminals.get(coderTerminal);
+  const originalLabels = { ...terminal.labels };
+  terminal.labels = { pi_bot_managed: "false" };
+  try {
+    await assert.rejects(
+      () => f.manager.task({ action: "create", title: "Denied wake", assignee: "coder" }),
+      (err: unknown) => err instanceof PiBotError && err.code === "permission_denied",
+    );
+    assert.equal(f.store.readTeam("default")!.bots.coder.current_task_id, deliveredId);
+  } finally {
+    terminal.labels = originalLabels;
+  }
+});
+
+test("deliverToTarget discards stale terminal completion for a replaced bot instance", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "edit" });
+  const originalTerminal = f.store.readTeam("default")!.bots.coder.terminal_id!;
+  f.hcMock.state.getBehavior = (target: string) => {
+    if (target !== originalTerminal) return null;
+    f.store.updateTeam("default", (current) => ({
+      ...current!,
+      bots: {
+        ...current!.bots,
+        coder: {
+          ...current!.bots.coder,
+          status: "live",
+          terminal_id: "term_replacement",
+        },
+      },
+    }));
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        address: target,
+        state: "finished",
+        status: { app: "pi", state: "idle" },
+        labels: {
+          pi_bot_managed: "true",
+          pi_bot_team: "default",
+          pi_bot_name: "coder",
+        },
+      }),
+      stderr: "",
+    };
+  };
+  const result = await f.manager.send({ team: "default", to: "coder", body: "race probe" });
+  assert.equal(result.delivery, "target_finished");
+  const bot = f.store.readTeam("default")!.bots.coder;
+  assert.equal(bot.status, "live");
+  assert.equal(bot.terminal_id, "term_replacement");
+});
+
+test("closeTeam rethrows real control-terminal cleanup errors and only ignores not_found/finished", async (t) => {
+  const f = setupFixture(t);
+  f.store.ensureLayout("default");
+  f.store.writeTeam(
+    "default",
+    makeTeam("default", f.root, f.cwd, {
+      managed: true,
+      space_id: null,
+      control_terminal_id: "term_ctrl_cleanup",
+    }),
+  );
+  f.hcMock.state.terminals.set("term_ctrl_cleanup", {
+    address: "term_ctrl_cleanup",
+    state: "live",
+    status: { app: "pi", state: "idle" },
+    labels: { pi_bot_managed: "true", pi_bot_team: "default" },
+  });
+
+  f.hcMock.state.killResult = { timedOut: true, exitCode: null, stdout: "", stderr: "" };
+  await assert.rejects(
+    () => f.manager.closeTeam({ action: "close_team", team: "default" }),
+    (err: unknown) => err instanceof PiBotError && err.code === "timeout",
+  );
+  assert.equal(f.store.readTeam("default")!.status, "active");
+
+  f.hcMock.state.killResult = {
+    exitCode: 1,
+    stdout: "",
+    stderr: JSON.stringify({ error: { kind: "permission_denied", message: "denied" } }),
+  };
+  await assert.rejects(
+    () => f.manager.closeTeam({ action: "close_team", team: "default" }),
+    (err: unknown) => err instanceof PiBotError && err.code === "permission_denied",
+  );
+  assert.equal(f.store.readTeam("default")!.status, "active");
+
+  f.hcMock.state.killResult = null;
+  f.hcMock.state.terminals.delete("term_ctrl_cleanup");
+  const closed = await f.manager.closeTeam({ action: "close_team", team: "default" });
+  assert.equal(closed.ok, true);
+  assert.equal(f.store.readTeam("default")!.status, "closed");
+});
+
+test("startBot enforces readonly labels and --exclude-tools at runtime while edit keeps mutating tools", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "reader", mode: "readonly" });
+  const readonlyRun = f.hcMock.state.runCalls.at(-1)!;
+  assert.equal(readonlyRun.labels.pi_bot_mode, "readonly");
+  const readonlyPiIdx = readonlyRun.args.indexOf("pi");
+  assert.ok(readonlyPiIdx > 0);
+  assert.deepEqual(readonlyRun.args.slice(readonlyPiIdx + 1), [
+    "--exclude-tools",
+    "edit,write,bash,powershell",
+  ]);
+
+  await f.manager.startBot({ action: "start", name: "coder", mode: "edit" });
+  const editRun = f.hcMock.state.runCalls.at(-1)!;
+  assert.equal(editRun.labels.pi_bot_mode, "edit");
+  assert.equal(editRun.args.includes("--exclude-tools"), false);
+  assert.equal(editRun.args.includes("edit,write,bash,powershell"), false);
 });

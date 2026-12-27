@@ -520,13 +520,142 @@ export function sliceUtf8ByBytes(text: string, startByte: number, maxBytes: numb
   };
 }
 
-function lockPayloadPath(lockPath: string): string {
-  return `${lockPath}.reclaim.${process.pid}.${randomUUID().slice(0, 8)}`;
-}
+const RECLAIM_LOCK_TTL_MS = 2000;
 
 function isRetryableRenameError(err: unknown): boolean {
   if (!isErrno(err)) return false;
   return err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES";
+}
+
+interface LockInspection {
+  exists: boolean;
+  stale: boolean;
+  token: string | null;
+  kind: "missing" | "empty" | "parsed" | "unreadable";
+}
+
+function inspectLockState(
+  lockPath: string,
+  nowMs: number,
+  ttlMs: number,
+  emptyGraceMs: number,
+  pidAlive: (pid: number) => boolean,
+): LockInspection {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(lockPath);
+  } catch (err) {
+    if (isErrno(err) && err.code === "ENOENT") {
+      return { exists: false, stale: false, token: null, kind: "missing" };
+    }
+    return { exists: true, stale: false, token: null, kind: "unreadable" };
+  }
+  let raw = "";
+  try {
+    raw = fs.readFileSync(lockPath, "utf8");
+  } catch (err) {
+    if (isErrno(err) && err.code === "ENOENT") {
+      return { exists: false, stale: false, token: null, kind: "missing" };
+    }
+    return { exists: true, stale: false, token: null, kind: "unreadable" };
+  }
+  let parsed: { pid?: unknown; token?: unknown; acquired_at?: unknown } | null = null;
+  if (raw.trim() !== "") {
+    try {
+      const value = JSON.parse(raw);
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        parsed = value as { pid?: unknown; token?: unknown; acquired_at?: unknown };
+      }
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!parsed || typeof parsed.pid !== "number" || typeof parsed.acquired_at !== "number") {
+    return {
+      exists: true,
+      stale: nowMs - stat.mtimeMs > emptyGraceMs,
+      token: null,
+      kind: "empty",
+    };
+  }
+  return {
+    exists: true,
+    stale: nowMs - parsed.acquired_at > ttlMs || !pidAlive(parsed.pid),
+    token: typeof parsed.token === "string" ? parsed.token : null,
+    kind: "parsed",
+  };
+}
+
+function tryAcquireReclaimGuard(
+  lockPath: string,
+  context: {
+    nowMs: number;
+    pid: number;
+    pidAlive: (pid: number) => boolean;
+  },
+): boolean {
+  const guardPath = `${lockPath}.reclaim.lock`;
+  let fd: number | null = null;
+  let created = false;
+  try {
+    fd = fs.openSync(guardPath, "wx");
+    created = true;
+    const payload = JSON.stringify({
+      pid: context.pid,
+      token: randomUUID(),
+      acquired_at: context.nowMs,
+    });
+    fs.writeSync(fd, payload);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    return true;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+    if (created) {
+      try {
+        fs.unlinkSync(guardPath);
+      } catch {
+        // best effort cleanup
+      }
+    }
+    if (!isErrno(err)) {
+      throw new PiBotError(
+        `Failed to acquire reclaim lock for ${lockPath}: ${err instanceof Error ? err.message : String(err)}`,
+        "storage_error",
+        { lockPath },
+      );
+    }
+    if (err.code === "EEXIST") {
+      const guardState = inspectLockState(
+        guardPath,
+        context.nowMs,
+        RECLAIM_LOCK_TTL_MS,
+        RECLAIM_LOCK_TTL_MS,
+        context.pidAlive,
+      );
+      if (guardState.exists && guardState.stale) {
+        try {
+          fs.unlinkSync(guardPath);
+        } catch {
+          // another reclaimer may have cleaned it up first
+        }
+      }
+      return false;
+    }
+    if (isRetryableRenameError(err)) return false;
+    throw new PiBotError(
+      `Failed to acquire reclaim lock for ${lockPath}: ${err instanceof Error ? err.message : String(err)}`,
+      "storage_error",
+      { lockPath },
+    );
+  }
 }
 
 export function acquireFileLock(lockPath: string, options: LockOptions = {}): AcquiredLock {
@@ -587,123 +716,68 @@ export function acquireFileLock(lockPath: string, options: LockOptions = {}): Ac
       continue;
     }
 
-    let stale = false;
-    let staleToken: string | null = null;
-    let stat: fs.Stats | null = null;
-    try {
-      stat = fs.statSync(lockPath);
-    } catch (err) {
-      if (isErrno(err) && err.code === "ENOENT") continue;
-    }
-
-    if (stat) {
-      let raw = "";
-      let readFailed = false;
-      try {
-        raw = fs.readFileSync(lockPath, "utf8");
-      } catch (err) {
-        if (isErrno(err) && err.code === "ENOENT") continue;
-        readFailed = true;
-      }
-
-      if (!readFailed) {
-        let parsed: { pid?: unknown; token?: unknown; acquired_at?: unknown } | null = null;
-        if (raw.trim() !== "") {
-          try {
-            const value = JSON.parse(raw);
-            if (value && typeof value === "object" && !Array.isArray(value)) {
-              parsed = value as { pid?: unknown; token?: unknown; acquired_at?: unknown };
-            }
-          } catch {
-            parsed = null;
-          }
-        }
-
-        if (!parsed || typeof parsed.pid !== "number" || typeof parsed.acquired_at !== "number") {
-          stale = now() - stat.mtimeMs > emptyGraceMs;
-        } else {
-          const age = now() - parsed.acquired_at;
-          stale = age > ttlMs || !pidAlive(parsed.pid);
-          if (stale && typeof parsed.token === "string") staleToken = parsed.token;
-        }
-      }
-    }
-
-    if (stale) {
-      // Only the process that wins the atomic rename may clean up the claim,
-      // and only after verifying the claimed token is still the stale token we observed.
-      const claim = lockPayloadPath(lockPath);
-      try {
-        fs.renameSync(lockPath, claim);
-      } catch (err) {
-        if (isErrno(err) && err.code === "ENOENT") continue;
-        sleep(randomBetween(pollMinMs, pollMaxMs, random));
-        continue;
-      }
-      let claimRaw = "";
-      let claimReadFailed = false;
-      try {
-        claimRaw = fs.readFileSync(claim, "utf8");
-      } catch {
-        claimReadFailed = true;
-      }
-      let claimParsed: { pid?: unknown; token?: unknown; acquired_at?: unknown } | null = null;
-      if (!claimReadFailed && claimRaw.trim() !== "") {
-        try {
-          const value = JSON.parse(claimRaw);
-          if (value && typeof value === "object" && !Array.isArray(value)) {
-            claimParsed = value as { pid?: unknown; token?: unknown; acquired_at?: unknown };
-          }
-        } catch {
-          claimParsed = null;
-        }
-      }
-      const claimedToken = claimParsed && typeof claimParsed.token === "string" ? claimParsed.token : null;
-      const claimedPid = claimParsed && typeof claimParsed.pid === "number" ? claimParsed.pid : null;
-      const claimedAcquiredAt =
-        claimParsed && typeof claimParsed.acquired_at === "number" ? claimParsed.acquired_at : null;
-      const claimedFreshLive =
-        claimedPid !== null &&
-        claimedAcquiredAt !== null &&
-        now() - claimedAcquiredAt <= ttlMs &&
-        pidAlive(claimedPid);
-      const differentToken =
-        claimedToken !== null && (staleToken === null || claimedToken !== staleToken);
-      if (claimReadFailed || (differentToken && claimedFreshLive)) {
-        // A fresh live contender acquired the lock between inspection and rename.
-        // Never delete its token: restore it when the lock path is free, else leave it safe.
-        try {
-          if (!fs.existsSync(lockPath)) fs.renameSync(claim, lockPath);
-        } catch {
-          // leave the claim file in place rather than deleting a live token
-        }
-        sleep(randomBetween(pollMinMs, pollMaxMs, random));
-        continue;
-      }
-      try {
-        fs.unlinkSync(claim);
-      } catch {
-        // best effort claim cleanup
-      }
+    const inspection = inspectLockState(lockPath, now(), ttlMs, emptyGraceMs, pidAlive);
+    if (!inspection.exists) continue;
+    if (!inspection.stale) {
+      sleep(randomBetween(pollMinMs, pollMaxMs, random));
       continue;
     }
 
+    const guardPath = `${lockPath}.reclaim.lock`;
+    if (!tryAcquireReclaimGuard(lockPath, { nowMs: now(), pid, pidAlive })) {
+      sleep(randomBetween(pollMinMs, pollMaxMs, random));
+      continue;
+    }
+
+    let reclaimed = false;
+    try {
+      // Re-read while holding the sibling reclaim lock; only unlink if still stale
+      // with the exact same token/state observed before reclaiming.
+      const current = inspectLockState(lockPath, now(), ttlMs, emptyGraceMs, pidAlive);
+      const sameStale =
+        current.exists &&
+        current.stale &&
+        current.kind === inspection.kind &&
+        (inspection.token === null ? current.token === null : current.token === inspection.token);
+      if (sameStale) {
+        try {
+          fs.unlinkSync(lockPath);
+          reclaimed = true;
+        } catch (err) {
+          if (isErrno(err) && err.code === "ENOENT") reclaimed = true;
+        }
+      }
+    } finally {
+      try {
+        fs.unlinkSync(guardPath);
+      } catch {
+        // best effort reclaim lock release
+      }
+    }
+    if (reclaimed) continue;
     sleep(randomBetween(pollMinMs, pollMaxMs, random));
   }
 }
 
 export function releaseFileLock(lock: AcquiredLock, options: Pick<LockOptions, "sleep"> = {}): boolean {
   const sleep = options.sleep ?? defaultSleep;
-  try {
-    const raw = fs.readFileSync(lock.lockPath, "utf8");
-    const parsed = JSON.parse(raw) as { token?: unknown };
-    if (parsed.token !== lock.token) {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    let verified = false;
+    try {
+      const raw = fs.readFileSync(lock.lockPath, "utf8");
+      const parsed = JSON.parse(raw) as { token?: unknown };
+      if (parsed.token !== lock.token) {
+        return false;
+      }
+      verified = true;
+    } catch (err) {
+      if (isRetryableRenameError(err) && attempt < 7) {
+        sleep(10 * (attempt + 1));
+        continue;
+      }
       return false;
     }
-  } catch {
-    return false;
-  }
-  for (let attempt = 0; attempt < 8; attempt++) {
+    if (!verified) return false;
     try {
       fs.unlinkSync(lock.lockPath);
       return true;
@@ -1571,15 +1645,19 @@ export class BotStore {
             msg.task_id === taskId &&
             msg.ts_ms > taskResetMs,
         );
-        if (taskMessages.length >= MAX_TASK_MESSAGES) {
+        if (targets.length > 0 && taskMessages.length + targets.length > MAX_TASK_MESSAGES) {
           const reason = `task ${taskId} exceeds ${MAX_TASK_MESSAGES} messages`;
           const alertThread = original?.thread_id ?? input.thread_id ?? `thr_${randomUUID()}`;
           this.writeBlockedAlert(team, fromMember, taskId, alertThread, reason, {
             guard: "task_budget",
-            count: taskMessages.length + 1,
+            count: taskMessages.length + targets.length,
             limit: MAX_TASK_MESSAGES,
           });
-          throw new PiBotError(reason, "loop_guard_triggered", { guard: "task_budget" });
+          throw new PiBotError(reason, "loop_guard_triggered", {
+            guard: "task_budget",
+            count: taskMessages.length + targets.length,
+            limit: MAX_TASK_MESSAGES,
+          });
         }
       }
       const tsMs = this.now();
