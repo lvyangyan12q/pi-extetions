@@ -1,0 +1,693 @@
+import fs from "node:fs";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+  PiBotError,
+  PiBotManager,
+  type BotInboxInput,
+  type BotManageInput,
+  type BotManageResult,
+  type BotSendInput,
+  type BotTaskInput,
+  type BotTaskResult,
+} from "./manager.ts";
+
+const STATUS_KEY = "pi-bot";
+const WORKER_PROMPT_SECTION = "pi_bot_worker";
+const DEFAULT_DEBOUNCE_MS = 200;
+const DEFAULT_POLL_MS = 5000;
+const DEFAULT_WORKER_POLL_MS = 5000;
+
+export interface PiBotExtensionOptions {
+  manager?: PiBotManager;
+  createManager?: (ctx: ExtensionContext) => PiBotManager;
+  debounceMs?: number;
+  pollIntervalMs?: number;
+  workerPollIntervalMs?: number;
+  enableWatchers?: boolean;
+}
+
+const manageSchema = Type.Object({
+  action: Type.Union([
+    Type.Literal("init_team"),
+    Type.Literal("start"),
+    Type.Literal("stop"),
+    Type.Literal("status"),
+    Type.Literal("focus"),
+    Type.Literal("open_dashboard"),
+    Type.Literal("close_team"),
+  ]),
+  team: Type.Optional(Type.String()),
+  name: Type.Optional(Type.String()),
+  profile: Type.Optional(Type.String()),
+  role: Type.Optional(Type.String()),
+  mode: Type.Optional(Type.Union([Type.Literal("readonly"), Type.Literal("edit")])),
+  cwd: Type.Optional(Type.String()),
+  isolation: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("worktree")])),
+  model: Type.Optional(Type.String()),
+  thinking: Type.Optional(Type.String()),
+  can_spawn: Type.Optional(Type.Boolean()),
+  remove_worktree: Type.Optional(Type.Boolean()),
+  include_output: Type.Optional(Type.Boolean()),
+});
+
+const taskStatusSchema = Type.Union([
+  Type.Literal("pending"),
+  Type.Literal("in_progress"),
+  Type.Literal("review"),
+  Type.Literal("blocked"),
+  Type.Literal("done"),
+  Type.Literal("cancelled"),
+]);
+
+const messageTypeSchema = Type.Union([
+  Type.Literal("task"),
+  Type.Literal("reply"),
+  Type.Literal("question"),
+  Type.Literal("handoff"),
+  Type.Literal("status"),
+  Type.Literal("blocked"),
+]);
+
+const taskSchema = Type.Object({
+  action: Type.Union([
+    Type.Literal("create"),
+    Type.Literal("list"),
+    Type.Literal("get"),
+    Type.Literal("update"),
+  ]),
+  team: Type.Optional(Type.String()),
+  task_id: Type.Optional(Type.String()),
+  title: Type.Optional(Type.String()),
+  description: Type.Optional(Type.String()),
+  assignee: Type.Optional(Type.String()),
+  depends_on: Type.Optional(Type.Array(Type.String())),
+  status: Type.Optional(taskStatusSchema),
+  note: Type.Optional(Type.String()),
+  artifacts: Type.Optional(Type.Array(Type.String())),
+  notify_assignee: Type.Optional(Type.Boolean()),
+  guard_reset_at: Type.Optional(Type.String()),
+  reset_guard: Type.Optional(Type.Boolean()),
+  pair_guard_reset_at: Type.Optional(Type.Record(Type.String(), Type.String())),
+});
+
+const sendSchema = Type.Object({
+  team: Type.Optional(Type.String()),
+  to: Type.String(),
+  body: Type.String(),
+  type: Type.Optional(messageTypeSchema),
+  task_id: Type.Optional(Type.String()),
+  reply_to: Type.Optional(Type.String()),
+  artifacts: Type.Optional(Type.Array(Type.String())),
+  wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 30000 })),
+});
+
+const inboxSchema = Type.Object({
+  team: Type.Optional(Type.String()),
+  unread_only: Type.Optional(Type.Boolean()),
+  task_id: Type.Optional(Type.String()),
+  message_id: Type.Optional(Type.String()),
+  body_offset: Type.Optional(Type.Integer({ minimum: 0 })),
+  mark_read: Type.Optional(Type.Boolean()),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+});
+
+function toolResult(data: Record<string, unknown>): any {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
+    structuredContent: data as any,
+    details: undefined,
+  };
+}
+
+export function parseBotCommandArgs(input: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken || current !== "") {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (quote) throw new Error("Unterminated quote in /bot command");
+  if (hasToken || current !== "") tokens.push(current);
+  return tokens;
+}
+
+function takeFirstToken(input: string): { token: string; rest: string } {
+  const trimmed = input.replace(/^\s+/, "");
+  if (trimmed === "") return { token: "", rest: "" };
+  const first = trimmed[0];
+  if (first === '"' || first === "'") {
+    let value = "";
+    for (let i = 1; i < trimmed.length; i++) {
+      if (trimmed[i] === first) {
+        return { token: value, rest: trimmed.slice(i + 1) };
+      }
+      value += trimmed[i];
+    }
+    throw new Error("Unterminated quote in /bot command");
+  }
+  const match = /^(\S+)([\s\S]*)$/.exec(trimmed);
+  if (!match) return { token: trimmed, rest: "" };
+  return { token: match[1], rest: match[2] ?? "" };
+}
+
+function previousTurnFailed(event: any): boolean {
+  const messages = Array.isArray(event?.messages) ? event.messages : [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.role === "assistant") {
+      const reason = message.stopReason ?? message.stop_reason;
+      return reason === "aborted" || reason === "error" || message.error === true;
+    }
+  }
+  return false;
+}
+
+export default function piBotExtension(
+  pi: ExtensionAPI,
+  options: PiBotExtensionOptions = {},
+): void {
+  let manager: PiBotManager | undefined;
+  let uiCtx: ExtensionContext | undefined;
+  let watcher: fs.FSWatcher | undefined;
+  let watchedTeam = "";
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let workerTimer: ReturnType<typeof setInterval> | undefined;
+  let watcherGeneration = 0;
+  const notifiedCoordinatorIds = new Set<string>();
+
+  const fixedManager = options.manager;
+  const debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_MS;
+  const workerPollIntervalMs = options.workerPollIntervalMs ?? DEFAULT_WORKER_POLL_MS;
+
+  const clearCoordinatorRuntime = () => {
+    watcherGeneration++;
+    if (watcher) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore watcher close errors
+      }
+      watcher = undefined;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = undefined;
+    }
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = undefined;
+    }
+    watchedTeam = "";
+  };
+
+  const clearWorkerRuntime = () => {
+    if (workerTimer) {
+      clearInterval(workerTimer);
+      workerTimer = undefined;
+    }
+  };
+
+  const cleanupLocalState = () => {
+    clearCoordinatorRuntime();
+    clearWorkerRuntime();
+  };
+
+  const ensureManager = (ctx?: ExtensionContext): PiBotManager => {
+    if (ctx) uiCtx = ctx;
+    if (fixedManager) {
+      manager = fixedManager;
+      return fixedManager;
+    }
+    if (manager) return manager;
+    if (options.createManager) {
+      manager = options.createManager(ctx as ExtensionContext);
+      return manager;
+    }
+    manager = new PiBotManager({
+      cwd: ctx?.cwd ?? process.cwd(),
+    });
+    return manager;
+  };
+
+  const refreshStatusBar = (ctx?: ExtensionContext, team?: string, clear = false) => {
+    const activeCtx = ctx ?? uiCtx;
+    if (!activeCtx?.hasUI) return;
+    if (clear || !manager) {
+      activeCtx.ui.setStatus(STATUS_KEY, undefined);
+      return;
+    }
+    const targetTeam = team || manager.activeTeam;
+    if (!targetTeam) {
+      activeCtx.ui.setStatus(STATUS_KEY, undefined);
+      return;
+    }
+    try {
+      const text = manager.buildStatusBar(targetTeam);
+      activeCtx.ui.setStatus(STATUS_KEY, text ?? undefined);
+    } catch {
+      activeCtx.ui.setStatus(STATUS_KEY, undefined);
+    }
+  };
+
+  const coordinatorNotify = async (force: boolean): Promise<void> => {
+    if (!manager) return;
+    const ctx = uiCtx;
+    if (!force && ctx && typeof ctx.isIdle === "function" && !ctx.isIdle()) return;
+    const notice = manager.getCoordinatorUnreadNotice(notifiedCoordinatorIds);
+    if (!notice) return;
+    pi.sendMessage(
+      {
+        customType: "pi-bot",
+        content: notice.text,
+        display: true,
+        details: {
+          team: notice.team,
+          unread_count: notice.unread_count,
+          latest: {
+            from_member: notice.latest.from_member,
+            type: notice.latest.type,
+            task_id: notice.latest.task_id,
+          },
+        },
+      } as any,
+      { deliverAs: "followUp", triggerTurn: true } as any,
+    );
+    for (const id of notice.ids) notifiedCoordinatorIds.add(id);
+    refreshStatusBar(ctx, notice.team);
+  };
+
+  const scheduleCoordinatorNotify = () => {
+    const generation = watcherGeneration;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = undefined;
+      if (generation !== watcherGeneration) return;
+      void coordinatorNotify(false).catch(() => undefined);
+    }, debounceMs);
+    debounceTimer.unref?.();
+  };
+
+  const setupCoordinatorWatcher = (team: string) => {
+    if (options.enableWatchers === false) return;
+    if (watchedTeam === team && (watcher || pollTimer)) return;
+    clearCoordinatorRuntime();
+    if (!manager) return;
+    watchedTeam = team;
+    const generation = watcherGeneration;
+    try {
+      const dir = manager.store.mailboxDir(team, "coordinator");
+      fs.mkdirSync(dir, { recursive: true });
+      watcher = fs.watch(dir, { persistent: false }, () => {
+        if (generation !== watcherGeneration) return;
+        scheduleCoordinatorNotify();
+      });
+      watcher.on?.("error", () => undefined);
+    } catch {
+      watcher = undefined;
+    }
+    pollTimer = setInterval(() => {
+      if (generation !== watcherGeneration) return;
+      void coordinatorNotify(false).catch(() => undefined);
+    }, pollIntervalMs);
+    pollTimer.unref?.();
+  };
+
+  const sendWakeMessage = async (decision: {
+    woke: boolean;
+    content?: string;
+    msg_id?: string;
+    attempts?: number;
+    next_allowed_at?: number;
+  }): Promise<void> => {
+    if (!decision.woke || !decision.content) return;
+    pi.sendMessage(
+      {
+        customType: "pi-bot",
+        content: decision.content,
+        display: true,
+        details: {
+          msg_id: decision.msg_id,
+          attempts: decision.attempts,
+          next_allowed_at: decision.next_allowed_at,
+        },
+      } as any,
+      { deliverAs: "followUp", triggerTurn: true } as any,
+    );
+  };
+
+  const workerIdlePoll = async (): Promise<void> => {
+    if (!manager || manager.identity?.kind !== "worker") return;
+    const ctx = uiCtx;
+    if (ctx && typeof ctx.isIdle === "function" && !ctx.isIdle()) return;
+    const decision = await manager.checkWorkerWake({ trigger: "idle_poll", isIdle: true });
+    await sendWakeMessage(decision);
+  };
+
+  const setupWorkerTimer = () => {
+    if (options.enableWatchers === false) return;
+    clearWorkerRuntime();
+    workerTimer = setInterval(() => {
+      void workerIdlePoll().catch(() => undefined);
+    }, workerPollIntervalMs);
+    workerTimer.unref?.();
+  };
+
+  pi.on("session_start", async (_event, ctx) => {
+    cleanupLocalState();
+    uiCtx = ctx;
+    notifiedCoordinatorIds.clear();
+    if (!fixedManager) manager = undefined;
+    const instance = ensureManager(ctx);
+    try {
+      const identity = await instance.discoverIdentity();
+      if (identity.kind === "worker") {
+        setupWorkerTimer();
+      } else {
+        let team = identity.team;
+        if (!team) {
+          try {
+            team = await instance.resolveTeam();
+          } catch {
+            team = "";
+          }
+        }
+        if (team) setupCoordinatorWatcher(team);
+      }
+      refreshStatusBar(ctx);
+    } catch {
+      // Loading outside herdr-core must stay clean; control actions fail closed later.
+    }
+  });
+
+  pi.on("session_shutdown", async (_event, ctx) => {
+    cleanupLocalState();
+    const activeCtx = ctx ?? uiCtx;
+    if (activeCtx?.hasUI) activeCtx.ui.setStatus(STATUS_KEY, undefined);
+    if (fixedManager) {
+      fixedManager.dispose();
+    } else {
+      manager?.dispose();
+      manager = undefined;
+    }
+    uiCtx = undefined;
+  });
+
+  pi.on("before_agent_start", (event: any) => {
+    if (!manager || manager.identity?.kind !== "worker") return;
+    const prompt = manager.buildWorkerPrompt();
+    if (!prompt) return;
+    const promptOptions = event.systemPromptOptions;
+    if (
+      promptOptions &&
+      typeof promptOptions.sections === "object" &&
+      promptOptions.sections !== null &&
+      promptOptions.forceSystemPrompt === undefined
+    ) {
+      promptOptions.sections[WORKER_PROMPT_SECTION] = prompt;
+      return;
+    }
+    return {
+      systemPrompt: `${event.systemPrompt}\n\n<${WORKER_PROMPT_SECTION}>\n${prompt}\n</${WORKER_PROMPT_SECTION}>`,
+    };
+  });
+
+  pi.on("agent_end", async (event: any) => {
+    if (!manager) return;
+    if (manager.identity?.kind === "worker") {
+      const decision = await manager.checkWorkerWake({
+        trigger: "agent_end",
+        previousTurnFailed: previousTurnFailed(event),
+      });
+      await sendWakeMessage(decision);
+    } else if (manager.identity?.kind === "coordinator") {
+      await coordinatorNotify(true);
+    }
+  });
+
+  pi.registerTool({
+    name: "bot_manage",
+    label: "Bot manage",
+    description:
+      "Manage pi-bot teams: init_team, start, stop, status, focus, open_dashboard, close_team. Profile/worktree/dashboard actions fail closed as available in Phase 2.",
+    parameters: manageSchema,
+    async execute(_callId, params, _signal, _onUpdate, ctx) {
+      const instance = ensureManager(ctx);
+      const result = await instance.manage(params as BotManageInput);
+      if (result.action === "init_team" || result.action === "status") {
+        if (instance.identity?.kind !== "worker") setupCoordinatorWatcher(result.team);
+      }
+      if (result.action === "close_team") {
+        clearCoordinatorRuntime();
+        refreshStatusBar(ctx, result.team, true);
+      } else {
+        refreshStatusBar(ctx, result.team);
+      }
+      return toolResult(result as unknown as Record<string, unknown>);
+    },
+  });
+
+  pi.registerTool({
+    name: "bot_task",
+    label: "Bot task",
+    description:
+      "Create, list, get, or update team tasks with DFS cycle checks, deferred dependency dispatch, and Worker permission restrictions.",
+    parameters: taskSchema,
+    async execute(_callId, params, _signal, _onUpdate, ctx) {
+      const instance = ensureManager(ctx);
+      const result = await instance.task(params as BotTaskInput);
+      refreshStatusBar(ctx, result.team);
+      return toolResult(result as unknown as Record<string, unknown>);
+    },
+  });
+
+  pi.registerTool({
+    name: "bot_send",
+    label: "Bot send",
+    description:
+      "Send a message to a Bot, coordinator, or all live Bots (Coordinator only). Supports task links, reply_to, artifacts, and Coordinator-only wait_ms.",
+    parameters: sendSchema,
+    async execute(_callId, params, signal, _onUpdate, ctx) {
+      const instance = ensureManager(ctx);
+      const result = await instance.send(params as BotSendInput, { signal });
+      refreshStatusBar(ctx, result.team);
+      return toolResult(result as unknown as Record<string, unknown>);
+    },
+  });
+
+  pi.registerTool({
+    name: "bot_inbox",
+    label: "Bot inbox",
+    description:
+      "Read unread/read mailbox messages with <= 8 KB UTF-8 pagination, optional task filter, mark_read support, and message_id body_offset continuation.",
+    parameters: inboxSchema,
+    async execute(_callId, params, _signal, _onUpdate, ctx) {
+      const instance = ensureManager(ctx);
+      const result = await instance.inbox(params as BotInboxInput);
+      return toolResult(result as unknown as Record<string, unknown>);
+    },
+  });
+
+  pi.registerCommand("bot", {
+    description:
+      "Manage pi-bot: /bot [status|init [team]|start <name> [--role ...] [--readonly] [--model ...] [--thinking ...]|tasks|send <name> <message>|inbox|focus <name|dashboard>|stop <name|all>|close-team|destroy]",
+    async handler(args: unknown, ctx: ExtensionContext) {
+      const instance = ensureManager(ctx);
+      try {
+        const raw = String(args ?? "").trim();
+        const first = takeFirstToken(raw);
+        const sub = (first.token || "status").toLowerCase();
+        const restRaw = first.rest;
+        const tokens = parseBotCommandArgs(restRaw.trim());
+        if (sub === "status") {
+          const result = await instance.manage({ action: "status" });
+          const bots = (result.bots ?? []) as Array<Record<string, unknown>>;
+          const botLines = bots.length
+            ? bots
+                .map((bot) =>
+                  [
+                    String(bot.name),
+                    String(bot.status),
+                    String(bot.role ?? ""),
+                    bot.current_task_id ? `task=${String(bot.current_task_id)}` : "",
+                    bot.idle_stale ? "idle-stale" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" "),
+                )
+                .join("\n")
+            : "(no bots)";
+          const summary = result.tasks_summary ?? {};
+          ctx.ui.notify(
+            `🤖 ${result.team} (${result.gui_mode ?? "headless"})\nBOTS\n${botLines}\nTASKS ${JSON.stringify(summary)}`,
+            "info",
+          );
+          refreshStatusBar(ctx, result.team);
+          return;
+        }
+        if (sub === "init") {
+          const team = tokens[0];
+          const result = await instance.manage({ action: "init_team", ...(team ? { team } : {}) });
+          if (instance.identity?.kind !== "worker") setupCoordinatorWatcher(result.team);
+          refreshStatusBar(ctx, result.team);
+          ctx.ui.notify(
+            `Team ${result.team} ready (${result.gui_mode ?? "headless"})`,
+            "info",
+          );
+          return;
+        }
+        if (sub === "start") {
+          if (tokens.length === 0) throw new Error("Usage: /bot start <name> [options]");
+          const name = tokens[0];
+          const input: BotManageInput = { action: "start", name };
+          for (let i = 1; i < tokens.length; i++) {
+            const token = tokens[i];
+            if (token === "--readonly") input.mode = "readonly";
+            else if (token === "--worktree") input.isolation = "worktree";
+            else if (token === "--profile") {
+              if (!tokens[i + 1]) throw new Error("--profile requires a value");
+              input.profile = tokens[++i];
+            } else if (token === "--role") {
+              if (!tokens[i + 1]) throw new Error("--role requires a value");
+              input.role = tokens[++i];
+            } else if (token === "--model") {
+              if (!tokens[i + 1]) throw new Error("--model requires a value");
+              input.model = tokens[++i];
+            } else if (token === "--thinking") {
+              if (!tokens[i + 1]) throw new Error("--thinking requires a value");
+              input.thinking = tokens[++i];
+            } else {
+              throw new Error(`Unknown start option: ${token}`);
+            }
+          }
+          const result = await instance.manage(input);
+          refreshStatusBar(ctx, result.team);
+          ctx.ui.notify(
+            `Started ${String(result.bot?.name ?? name)} (${String(result.bot?.mode ?? input.mode ?? "edit")})`,
+            "info",
+          );
+          return;
+        }
+        if (sub === "tasks") {
+          const result = await instance.task({ action: "list" });
+          const tasks = (result.tasks ?? []) as Array<Record<string, unknown>>;
+          const lines = tasks.length
+            ? tasks
+                .map(
+                  (task) =>
+                    `${String(task.id)} [${String(task.status)}] ${
+                      task.assignee ? `@${String(task.assignee)}` : "@unassigned"
+                    } ${String(task.title ?? "")}`,
+                )
+                .join("\n")
+            : "(no tasks)";
+          ctx.ui.notify(lines, "info");
+          return;
+        }
+        if (sub === "send") {
+          const target = takeFirstToken(restRaw);
+          const to = target.token;
+          const body = target.rest.trim();
+          if (!to || !body) throw new Error("Usage: /bot send <name> <message>");
+          const result = await instance.send(
+            { to, body },
+            { resetPairGuard: true, human: true },
+          );
+          ctx.ui.notify(`Sent to ${to} (${result.delivery})`, "info");
+          return;
+        }
+        if (sub === "inbox") {
+          const result = await instance.inbox({});
+          ctx.ui.notify(
+            `Inbox: ${result.messages.length} message(s), ${result.remaining_unread} unread remaining`,
+            "info",
+          );
+          return;
+        }
+        if (sub === "focus") {
+          const target = tokens[0];
+          if (!target) throw new Error("Usage: /bot focus <name|dashboard>");
+          const result = await instance.manage({ action: "focus", name: target });
+          ctx.ui.notify(
+            result.ok ? `Focused ${target}` : `Focus unavailable: ${String(result.reason ?? "herdr_app_unavailable")}`,
+            result.ok ? "info" : "warning",
+          );
+          return;
+        }
+        if (sub === "stop") {
+          const target = tokens[0];
+          if (!target) throw new Error("Usage: /bot stop <name|all> [--remove-worktree]");
+          let removeWorktree = false;
+          for (let i = 1; i < tokens.length; i++) {
+            if (tokens[i] === "--remove-worktree") {
+              removeWorktree = true;
+            } else {
+              throw new Error(`Unknown stop option: ${tokens[i]}`);
+            }
+          }
+          const result = await instance.manage({
+            action: "stop",
+            name: target,
+            remove_worktree: removeWorktree,
+          });
+          refreshStatusBar(ctx, result.team);
+          ctx.ui.notify(
+            result.bots
+              ? `Stopped ${result.bots.length} bot(s)`
+              : `Stopped ${String(result.bot?.name ?? target)}`,
+            "info",
+          );
+          return;
+        }
+        if (sub === "close-team" || sub === "destroy") {
+          const result = await instance.manage({ action: "close_team" });
+          clearCoordinatorRuntime();
+          refreshStatusBar(ctx, result.team, true);
+          ctx.ui.notify(`Team ${result.team} closed`, "info");
+          return;
+        }
+        ctx.ui.notify(
+          "Usage: /bot [status|init [team]|start <name> [options]|tasks|send <name> <message>|inbox|focus <name|dashboard>|stop <name|all> [--remove-worktree]|close-team|destroy]",
+          "warning",
+        );
+      } catch (err) {
+        const message =
+          err instanceof PiBotError
+            ? `${err.code}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        ctx.ui.notify(message, "error");
+      }
+    },
+  });
+}
+
+export { piBotExtension };

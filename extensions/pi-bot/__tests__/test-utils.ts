@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import { pathToFileURL } from "node:url";
 import type {
   CliRunOptions,
   CliRunResult,
@@ -205,3 +206,34 @@ export function setupTempBotRoot(t: CleanupCapable, prefix = "pi-bot-test-"): st
 }
 
 export const createTempBotRoot = setupTempBotRoot;
+
+let lazyJitiPromise: Promise<any> | undefined;
+
+async function getLazyJiti(): Promise<any> {
+  if (!lazyJitiPromise) {
+    lazyJitiPromise = (async () => {
+      const appData = process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
+      const piRoot = path.join(appData, "npm/node_modules/@earendil-works/pi-coding-agent");
+      const { createJiti } = await import(
+        pathToFileURL(path.join(piRoot, "node_modules/jiti/lib/jiti.mjs")).href
+      );
+      return createJiti(import.meta.url, {
+        alias: {
+          "@earendil-works/pi-coding-agent": path.join(piRoot, "dist/index.js"),
+          typebox: path.join(piRoot, "node_modules/typebox/build/index.mjs"),
+        },
+      });
+    })();
+  }
+  return lazyJitiPromise;
+}
+
+/**
+ * Lazily loads a Pi extension module through the globally installed Pi package
+ * only when a test calls this helper. Pure-Node Phase 1A tests never trigger
+ * the jiti import.
+ */
+export async function loadExtensionModule(relativePath: string): Promise<any> {
+  const jiti = await getLazyJiti();
+  return jiti.import(pathToFileURL(path.resolve(import.meta.dirname, relativePath)).href);
+}
