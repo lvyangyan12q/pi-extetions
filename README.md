@@ -1,6 +1,21 @@
 # my-pi-extentions
 
-Pi coding agent 的本地扩展集合。**所有自研扩展源码统一放在 `F:\ai-project\my-pi-extentions\extensions\`，所有设计方案与维护日志统一放在 `F:\ai-project\my-pi-extentions\docs\`**；由 Pi 全局 `settings.json` 的 `extensions` 直接引用本目录，不需要将扩展复制到 `~/.pi/agent/extensions/`。
+Pi coding agent 的本地扩展集合。所有自研扩展源码统一放在 [`extensions/`](extensions/)，共享基础设施放在 [`extensions/_shared/`](extensions/_shared/)，设计方案与维护日志统一放在 [`docs/`](docs/)；由 Pi 全局 `~/.pi/agent/settings.json` 的 `extensions` 直接引用各扩展入口，不需要将扩展复制到 `~/.pi/agent/extensions/`。
+
+## 目录结构
+
+```text
+extensions/
+├─ _shared/worktree.ts   # mini-subagent 与 pi-bot 共享的 git worktree 隔离与安全回收模块
+├─ shell-guard/          # Shell 扫盘保护、分层超时与后台 Bash 托管
+├─ mini-subagent/        # 进程内轻量异步子 Agent（4 工具 + /agents + worktree）
+└─ pi-bot/               # 基于 herdr-core (hc) + herdr-app 的多 Bot 联动团队（4 工具 + /bot + 看板）
+docs/
+├─ shell-guard-design.md
+├─ mini-subagent-design.md
+├─ pi-bot-design.md
+└─ maintenance-log.md    # 总维护日志、当前基线与后续优化清单
+```
 
 ## 当前扩展
 
@@ -14,30 +29,107 @@ Pi coding agent 的本地扩展集合。**所有自研扩展源码统一放在 `
 | `pi-ask-user` | 规划中 | [maintenance-log.md](docs/maintenance-log.md) | 结构化用户提问工具 |
 | `pi-doctor` | 规划中 | [maintenance-log.md](docs/maintenance-log.md) | Pi、插件、工具与运行环境健康检查 |
 
-## shell-guard 能力
+## 安装接入（`~/.pi/agent/settings.json`）
 
-- 默认阻断或确认高风险无边界扫描：`find /`、`rg --files /c`、`du -sh /`、根目录或实际家目录递归搜索、PowerShell 根目录递归等。
-- 分层超时：普通命令默认 60 秒，搜索命令 30 秒，构建/测试命令 600 秒，最大上限 900 秒；用户配置的 `maxSeconds` 作为硬上限。
-- 后台 Bash：
-  - 显式传入 `background: true` 或 `yield_time_ms` 后使用托管执行。
-  - 普通同步 `bash` 继续委托 Pi 原生执行器，保持退出码和输出契约。
+在 `~/.pi/agent/settings.json` 的 `extensions` 中逐条引用各扩展入口即可（按实际仓库路径替换）：
+
+```json
+{
+  "extensions": [
+    "D:/programming/workspace/pi-extetions/extensions/shell-guard/index.ts",
+    "D:/programming/workspace/pi-extetions/extensions/mini-subagent/index.ts",
+    "D:/programming/workspace/pi-extetions/extensions/pi-bot/index.ts"
+  ]
+}
+```
+
+已打开的 Pi 会话执行 `/reload` 即可生效。
+
+---
+
+## `shell-guard` 能力
+
+- **无边界扫描保护**：默认阻断或确认高风险全盘/根目录扫描（`find /`、`rg --files /c`、`du -sh /`、家目录递归、PowerShell 根目录递归等）。
+- **分层超时**：普通命令默认 60 秒，搜索命令 30 秒，构建/测试命令 600 秒，最大上限 900 秒；用户配置的 `maxSeconds` 作为硬上限。
+- **后台 Bash**：
+  - 显式传入 `background: true` 或 `yield_time_ms` 后使用托管执行；普通同步 `bash` 仍委托 Pi 原生执行器。
   - `shell_task` 支持 `list`、`status`、`output`、`wait`、`stdin`、`kill`。
   - `/bg` 支持 `list`、`status`、`logs`、`send`、`eof`、`kill`、`kill-all`。
   - 默认最多 5 个运行中任务、20 个历史任务，每个任务日志最多 8 MiB。
-- 交互边界：
-  - stdin 使用普通管道，支持文本输入和 EOF，不提供 PTY。
-  - 只有 `bash` 返回 `running` 后才允许 `notify_on_exit` 唤醒。
-  - 拦截直接用 `bash/sh/pwsh/powershell/cmd` 启动裸交互式 Shell；通过 `shell_task` 发送的 stdin 不经过 `cc-safety-net` 或 `scope-guard` 检查。
+- **交互边界**：stdin 使用普通管道（无 PTY）；仅 `bash` 返回 `running` 后才允许 `notify_on_exit` 唤醒；拦截裸交互式 Shell。
 
-### shell-guard 已知限制
+### `shell-guard` 已知限制
 
-- Windows 下父进程 PID 已退出时，`taskkill /T` 无法追踪孤儿子孙进程；代码会销毁管道并标记清理不确定，但不保证零残留。
+- Windows 下父进程 PID 已退出时，`taskkill /T` 无法追踪孤儿子孙进程。
 - 不提供 PTY，需要完整终端能力的交互式程序暂不支持。
-- 裸交互式 Shell 识别覆盖常见直接启动形式，不解析所有嵌套 Shell 包装。
-- 托管命令的超时默认值由 Pi `tool_call` 钩子注入；绕过该钩子直接调用工具 SDK 时不会自动读取完整配置。
-- 后台任务为会话级；会话结束、重载或历史淘汰时会尝试清理任务和日志，Windows 上若日志被外部进程占用，目录删除会容错跳过。
+- 托管命令超时由 Pi `tool_call` 钩子注入；绕过该钩子直接调用工具 SDK 时不会自动读取完整配置。
+- 后台任务为会话级；Windows 上若日志被外部进程占用，目录删除会容错跳过。
+
+---
+
+## `mini-subagent` 能力
+
+进程内轻量异步子 Agent（基于 Pi 原生 `createAgentSession()`，适合短生命周期并行检索、局部评审或单次写隔离任务）：
+
+- **4 个工具 + `/agents` 命令**：`agent_spawn`、`agent_send`、`agent_status`、`agent_close`，工具 Schema 总计 < 2 KB，0 个热路径钩子。
+- **安全与权限边界**：
+  - `readonly` 模式强制加载 `cc-safety-net`，无写与 Shell 工具；
+  - `edit` 模式强制加载 `shell-guard` + `cc-safety-net`（fail-closed），通过原生前台 `bash` 屏蔽子会话后台任务；
+  - 禁止递归套娃（子会话工具表硬排除 `agent_*`，深度锁死为 1）。
+- **`git worktree` 写隔离**：`agent_spawn` 支持 `isolation: "none" | "worktree"`（复用 [`extensions/_shared/worktree.ts`](extensions/_shared/worktree.ts)，环境变量 `PI_MINI_SUBAGENT_WT_DIR`，默认 `<盘符>:\.pi-wt\<6位ID>`）；干净树自动清理，脏树/新 commit/锁定树自动保留并汇报路径，仅单 Agent `remove_worktree: true` 可显式强删。
+
+### `mini-subagent` 已知限制
+
+- 生命周期绑定父会话：父会话退出、切换、`/new` 或 `/reload` 时所有进程内子 Agent 会一并销毁。
+- 无独立交互终端，不支持子 Agent 间同级通信（需要常驻终端团队与同级协作时请使用 `pi-bot`）。
+- worktree 隔离不支持包含 `.gitmodules` / submodule 的仓库，且不支持自动 merge 或 commit。
+
+---
+
+## `pi-bot` 能力
+
+基于 **`herdr-core` (`hc` >= 0.1.23) + `herdr-app` (>= 0.1.21)** 的多 Bot 常驻终端团队扩展（不兼容旧版 0.9.x TUI `herdr`）：
+
+- **运行模型**：
+  - 主 Pi（Coordinator）须运行在 `herdr-core` 托管终端内（存在 `HC_TERMINAL_ID` 与 `HC_TERMINAL_SOCKET`）；非 `hc` 环境可零报错冷加载，仅在执行控制动作时 fail-closed 拒绝。
+  - 每个活跃团队在 `herdr-app` 自动创建独立 Space **`bot:<team>`**（含独立 Node v24 终端看板 `control` tab 与各 Bot 终端 tab）；无 GUI 窗口时自动降级为 headless 模式继续工作。
+- **4 个工具（总 Schema 2,523 B UTF-8 <= 4.5 KB）**：
+  - `bot_manage`：`init_team`、`start`、`stop`、`status`、`focus`、`open_dashboard`、`close_team`
+  - `bot_task`：`create`、`list`、`get`、`update`（支持 `depends_on` DAG 依赖、前置完成后自动解锁并基于 `pending_dispatch` 幂等派发下游）
+  - `bot_send`：单发 / Coordinator 广播（`to: "all"`）/ Coordinator `wait_ms` 等回信，内置三重防循环守卫（单线程 `max_hops=6`、单任务 `24` 条预算、点对点 4 来回乒乓熔断）与团队 `.send.lock` 串行预检
+  - `bot_inbox`：<= 8 KB UTF-8 分页读信、`body_offset` 续读、按返回签收 `read/<member>.json`
+- **`/bot` 斜杠命令**：
+  ```text
+  /bot teams                                            # 列出所有团队（active/closing/closed）、Bot 数、Space 与工作区
+  /bot init [team]                                      # 初始化/重建团队与独立 Space（默认 default）
+  /bot status                                           # 查看当前团队 Bot、任务与 worktree 状态
+  /bot start <name> [--profile <p>] [--role ...] [--readonly] [--worktree] [--model ...] [--thinking ...]
+  /bot tasks                                            # 查看任务看板与依赖
+  /bot send <name> <message>                            # 发信唤醒指定 Bot（同时重置该 Bot 乒乓熔断）
+  /bot inbox                                            # 查看并签收未读消息
+  /bot focus <name|dashboard>                           # 聚焦指定 Bot 终端或独立 Space 看板
+  /bot stop <name|all> [--remove-worktree]              # 停用 Bot（--remove-worktree 仅限单个 Bot）
+  /bot close-team                                       # 停全部 Bot + 关闭独立 Space（别名 /bot destroy）
+  ```
+- **独立看板（[`extensions/pi-bot/dashboard.ts`](extensions/pi-bot/dashboard.ts)）**：
+  - 纯 Node v24 原生 TS，零 `typebox` / Pi SDK 依赖；快捷键 `↑/↓` 选条目、`Tab` 切栏、`f` 聚焦、`k` 二次确认停用、`t` 任务详情、`m` 事件/邮件正文、`r` 刷新、`q` 退出。
+- **工作区、状态目录、Profile 与长期记忆**：
+  - **Bot 工作区**：默认与主 Pi 共用 `cwd`；开启 `--worktree` 时在同盘符仓外建独立副本（默认 `<盘符>:\.pi-wt\<6位ID>`，可用 `PI_BOT_WT_DIR` 覆盖）。
+  - **状态目录**：默认 `~/.pi/bots/`（可用 `PI_BOT_ROOT` 覆盖，自动经 `pi_bot_root` 标签透传给 Worker），含 `teams/<team>/`、`profiles/<profile>.json`（严格 `snake_case`）与 `memory/`（`MEMORY.md` 启动自动注入，超 8 KB 按 UTF-8 截断）。
+- **核心护栏**：
+  - 每团队最多 **6 个活跃 Bot**（含 `starting`/`cleanup_pending`）；同仓无 worktree 最多 **1 个 `edit` Bot**。
+  - `--readonly` Bot 在 CLI 参数（`--exclude-tools`）与运行时 `tool_call` 双层禁用 `edit`、`write`、`bash`、`powershell`、`agent_spawn`、`agent_send`、`agent_close`、`shell_task`、`codemode`，且禁止拉起 `edit` 子 Bot。
+  - 永不使用 `hc send --force`；双重归属校验（`core_id` + `instance_id` + `pi_bot_managed`/`pi_bot_team`/`pi_bot_name`）防误杀非托管终端；脏 worktree 永不自动强删；启动响应丢失或 `kill` 失败进入 `cleanup_pending` 保留现场并允许 `stop`/`close-team` 重试收敛。
+
+### `pi-bot` 已知限制
+
+- 仅支持 `herdr-core` (`hc` >= 0.1.23) + `herdr-app` (>= 0.1.21)，不兼容旧版独立 TUI `herdr` (0.9.x)。
+- 文件锁为无外部依赖的用户态锁文件（默认 60s TTL + `.reclaim.lock` Token 化回收），单进程长时间挂起超过 TTL 时无内核级 fencing 保证。
+- Worker 允许调用本机已装的只读工具及（在 `edit` 模式下）`mini-subagent`，高并发团队请留意系统提交内存与模型上下文压缩阈值（建议对 1M 窗口模型在 `settings.json` 配置 `compaction.modelOverrides` 将自动压缩线控制在 ~180k tokens）。
 
 完整维护记录、当前基线与后续优化清单见 [维护日志](docs/maintenance-log.md)。
+
+---
 
 ## 开发与验证
 
