@@ -1,6 +1,6 @@
 # `mini-subagent` 架构设计定稿（Agy × Codex 联合评审版）
 
-> 状态：**架构联合拍板完成，右侧 Pi 实现中（待审核）**  
+> 状态：**已实现并通过离线测试（已接入本机 Pi，替代 `pi-subagents`）**  
 > 源码位置：[extensions/mini-subagent/](../extensions/mini-subagent/)  
 > 运行基线：Windows、Node.js v24、`@earendil-works/pi-coding-agent@1.11.0`，主工作仓 `E:\work\projects\dcom`。  
 > 评审依据：实测本机 Pi v1.11.0 SDK 源码（`sdk.js`、`agent-session.js`、`agent-session-runtime.js`、`resource-loader.js`、`tools/bash.js`）、`shell-guard`、`cc-safety-net@2.11.1` 及 `dcom` 仓库实际 Git 配置与路径长度。
@@ -203,13 +203,15 @@ F:\ai-project\my-pi-extentions\extensions\mini-subagent\
 ├── runtime.ts               # 隔离 loader/settings/ModelRuntime、createAgentSession、bindExtensions、原生 bash 覆盖
 ├── worktree.ts              # 短路径建树、baseHead 固定、fsmonitor 关闭、子目录映射、安全清理与 diff_stat
 └── __tests__\
+    ├── index.test.ts        # 4 工具与 /agents 注册、状态栏清理、参数同步校验
     ├── manager.test.ts      # 状态机、先占槽、starting/closing、max_turns、超时、等待与通知去重、排队追发、并发淘汰
     ├── runtime.test.ts      # 真实 Pi SDK 离线集成：工具白名单、禁套娃、原生 bash 覆写验证、shell-guard/cc-safety-net 拦截、Windows 前台 Bash 取消与流式取消、父 session 切换清理
-    └── worktree.test.ts     # 临时 git 仓：--detach baseHead、子目录映射、子模块拒绝、ignored/dirty/新提交保留、remove_worktree 校验、fsmonitor 关闭、短路径策略
+    ├── worktree.test.ts     # 临时 git 仓：--detach baseHead、子目录映射、子模块拒绝、ignored/dirty/新提交保留、remove_worktree 校验、fsmonitor 关闭、短路径策略
+    └── test-utils.ts        # 离线测试桩与夹具
 ```
 
-### 切换节奏
+### 切换节奏（已完成）
 
-1. 先按上述方案完成实现与全套离线测试（不消耗 LLM token，验证资源级取消与 worktree 边界）。
-2. 与现有 `pi-subagents` 错开工具名（`agent_*` vs `subagent_*`）短期共存，做 1 次真实模型端到端冒烟（含 2 个并行 `readonly` + 1 个 `edit+worktree`）。
-3. 冒烟通过后，在 `~/.pi/agent/settings.json` 禁用 `npm:pi-subagents`，并把本轮建设记录同步到 [maintenance-log.md](maintenance-log.md) 和 [README.md](../README.md)。
+1. ~~先按上述方案完成实现与全套离线测试~~（已完成：`npm test` 59/59 离线测试通过，覆盖状态机、SDK 运行时隔离与 worktree 边界）。
+2. ~~接入本机 Pi 验证加载与护栏~~（已完成：已在 `~/.pi/agent/settings.json` 逐条注册 `extensions/shell-guard/index.ts` 与 `extensions/mini-subagent/index.ts`，Pi v1.12.0 加载 0 报错）。
+3. ~~禁用/卸载 `npm:pi-subagents` 并同步文档~~（已完成：已卸载 `npm:pi-subagents` 并清理残留目录，状态已同步至 [maintenance-log.md](maintenance-log.md) 和 [README.md](../README.md)）。

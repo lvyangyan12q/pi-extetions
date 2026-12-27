@@ -6,12 +6,12 @@
 
 ---
 
-## 一、当前有效基线（截至 2026-12-26）
+## 一、当前有效基线（截至 2026-12-27）
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已完全去耦合，零第三方插件依赖） | `npm test` **39/39 通过**；Pi 冷加载 10 个扩展耗时 **723 ms**、0 报错 |
-| 启用插件 | `pi-web-access`、`pi-btw`、`pi-subagents`、`cc-safety-net`、`@ff-labs/pi-fff`、`pi-context-view` | 全部正常加载；`pi-goal-x`、`pi-deltabox`、`@plannotator` 保持禁用；`pi-lens`、`context-mode`、`billion-context` 已移除且不保留占位 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合）+ `extensions/mini-subagent`（4 工具 + `/agents` + `git worktree` 隔离，已逐条注册至全局 `settings.json`） | `npm test` **59/59 通过**；Pi `v1.12.0` 加载 9 个扩展、0 报错、`shell-guard` 探针正常拦截 |
+| 启用插件 | `modern-web-guidance`、`pi-web-access`、`@juicesharp/rpiv-todo`、`pi-sleep-agent`、`cc-safety-net` | 全部正常加载；`pi-subagents`（含 `pi-subagents/`、`missions/`）、`pi-deltabox`、`@plannotator/pi-extension` 及旧 `orca-*`/`jev.ts` 残留已清理移除 |
 | 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 11 个 1M 级模型：9 个 `1,000,000` 窗口设 `reserveTokens=820000`；2 个 `1,048,576` 窗口（`cc-switch-zhipu-glm/glm-5.3`、`glm-5.3-flash`）设 `reserveTokens=868576`；`keepRecentTokens=20000`。3 个 `codex`（272k/500k）模型保持默认 `16384/20000`。 | `SettingsManager` 解析 0 报错；11 个 1M 模型触发线均为 `> 180,000` tokens；残留 `contextMode` 段已删除 |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
 | MCP 配置（`mcp.json`） | `playwright`、`chrome-devtools`、`postgres` 均为 `enabled: false`；`stitch` 已由用户手动关闭；`dcom` 无项目级 `.pi/mcp.json` | 临时 Pi RPC 进程（`--offline --no-session`）确认零常驻 MCP 子进程 |
@@ -23,11 +23,19 @@
 1. 12 月 25 日残留的两个旧 Pi 会话在空闲退出重开后，确认 `~/.pi-lens/latency.log` 不再新增写入（旧进程 WMI 轮询消失）。
 2. 新会话真实对话跨过 180k tokens 时的首次自动压缩耗时、摘要质量与压缩后上下文规模。
 3. 交互式 TUI 的 `@` 补全体验，以及 `pi-context-view` 在长会话中的首包延迟与内存占用。
-4. `pi-subagents` 在前台与后台并发时的实际工具加载和 `shell-guard` 生效情况。
+4. `mini-subagent` 在真实多子 Agent 并发及 `edit + worktree` 隔离时的实际工具加载、`shell-guard` 生效与 worktree 回收情况（已替代原 `pi-subagents` 观察项）。
 
 ---
 
 ## 二、更新记录日志
+
+### 2026-12-27 · `extensions/mini-subagent` 收口上线与本机 Pi 配置清理
+
+- **完成项**：
+  1. **本机 Pi 逐条接入自研扩展**：在 `~/.pi/agent/settings.json` 的 `extensions` 中逐个注册 `extensions/shell-guard/index.ts` 与 `extensions/mini-subagent/index.ts`（确保 `source: "local"`、`origin: "top-level"` 符合 `mini-subagent` 对 `shell-guard` 的路径与来源校验）。
+  2. **离线测试与真实加载验收**：在本机 Node `v26.15.1` + Pi `v1.12.0` 下运行 `npm test` **59/59 通过**（含 `mini-subagent` 的 `index`/`manager`/`runtime`/`worktree` 全套测试与 `shell-guard` 测试）；真实会话加载 9 个扩展、0 报错、`shell-guard` 与 `mini-subagent` 工具及命令均正常注册。
+  3. **清理残留插件与旧配置**：卸载 `npm:pi-subagents`（删除 `~/.pi/agent/pi-subagents/`、`missions/` 及 `extensionChangelogVersions` 记录）、`npm:pi-deltabox`、`npm:@plannotator/pi-extension`，移除已禁用的 `orca-*.ts` 文件/屏蔽项与旧本地目录 `D:/learning-lessons/pi/extensions`。
+  4. **同步文档状态**：更新 [README.md](../README.md)、[mini-subagent-design.md](mini-subagent-design.md) 与本维护日志中的 `mini-subagent` 状态。
 
 ### 2026-12-26 · Stage 1：Pi v1.11.0 性能止血、搜索栈校准与扩展去耦合
 
@@ -63,10 +71,10 @@
 3. **缺少 OS 级文件/网络沙箱与细粒度权限表**：`shell-guard` 与 `cc-safety-net` 属于命令层拦截，无法像 OS 沙箱那样硬隔离脚本对仓外文件的间接修改，也缺少按“工具 + 路径 + 命令前缀”持久化的读写审批策略。
 4. **大输出截断、双轨搜索与后台范围边界**：
    - 原生 `bash` 仅保留尾部 50 KB，Maven 编译头部首个 `[ERROR]` 容易被尾部连锁堆栈挤出，需额外读取临时日志；
-   - `pi-fff` 回退 `tools-and-ui` 后存在原生 `grep`/`find` 与 `ffgrep`/`fffind` 双套搜索工具，叠加 `pi-subagents`（23 工具）工具面偏宽；
+   - `pi-fff` 回退 `tools-and-ui` 后存在原生 `grep`/`find` 与 `ffgrep`/`fffind` 双套搜索工具（原 `pi-subagents` 的 23 工具宽工具面已于 2026-12-27 由 4 工具 `mini-subagent` 替代收敛）；
    - `shell-guard` 后台托管仅覆盖 `bash`，未覆盖 `powershell`。
 5. **保留扩展开销、HTTP MCP 代理与告警噪音**：
-   - `pi-context-view` 有 UI 时每轮都会捕获上下文；`pi-subagents` 前台默认不加载父会话环境扩展、后台才加载，多子代理并发可能放大索引与内存开销；
+   - `pi-context-view` 有 UI 时每轮都会捕获上下文；原 `pi-subagents` 已移除并由进程内 `mini-subagent` 替代，后续仍需观察多子代理并发时的内存占用；
    - Pi 内置 HTTP MCP 走 Node `undici` 全局 `fetch`，不读 Windows 系统代理，也不支持单服务局部代理；
    - 项目 `.claude/skills/speckit.*` 14 个带 `.` 技能名会在 Pi 启动时刷规范警告（不阻断功能）。
 
@@ -84,7 +92,7 @@
 | P2 | 任务持续执行与会话恢复 | 评估启用 `pi-goal-x` / `/resume-status` | 压缩或换会话后频繁丢失 Speckit 进度与已确认约束 | 复用 Speckit `specs/`、Git 与 `shell-guard` 状态，不建第二套任务库 |
 | P2 | 多文件补丁工具 | `extensions/pi-apply-patch/` | 跨文件局部修改调用次数和展示噪声明显偏高 | 与变更追踪和权限检查联动，冲突时整体拒绝或明确报告部分失败 |
 | 按需 | `shell-guard` 已知限制增强 | 现有 `extensions/shell-guard/` | 真实暴露对应需求时逐项补齐 | 包括：Windows Job Object 严格进程树清理、PTY 全屏交互、自动超时转后台、PowerShell 后台托管、`.worktrees` 的 `grep -R` 强拦截 |
-| 按需 | 工具面与保留插件减负 | `settings.json` 开关 | 出现工具误选、长会话变慢或子代理并发内存偏高 | 优先通过配置收敛 `pi-subagents` / `pi-context-view` 或搜索工具面，不叠加新编排层 |
+| 按需 | 工具面与保留插件减负 | `settings.json` 开关 | 出现工具误选、长会话变慢或子代理并发内存偏高 | 优先通过配置收敛保留插件或搜索工具面，不叠加新编排层（`pi-subagents` 已于 2026-12-27 移除） |
 
 ---
 
