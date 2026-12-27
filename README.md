@@ -133,19 +133,37 @@ docs/
 
 ## 开发与验证
 
-在仓库根目录运行：
+在仓库根目录运行全量离线测试：
 
 ```text
 npm test
 ```
 
-测试文件位置：
+单独运行某个测试文件：
 
 ```text
-extensions/**/__tests__/*.test.ts
+node --test extensions/pi-bot/__tests__/manager.test.ts
 ```
 
-当前 `shell-guard`、`mini-subagent` 与 `pi-bot` 均使用本机 Node.js 运行测试（共 186 项离线测试）。没有引入额外运行时依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK。
+当前共 **15 个测试文件、186 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
+
+| 扩展 | 测试文件 | 用例数 | 覆盖重点 |
+|---|---|---:|---|
+| `shell-guard` | [shell-guard.test.ts](extensions/shell-guard/__tests__/shell-guard.test.ts) | 22 | 无边界扫盘识别、分层超时上限、入口钩子 |
+| `shell-guard` | [shell-tasks.test.ts](extensions/shell-guard/__tests__/shell-tasks.test.ts) | 11 | 后台任务执行、stdin/EOF、超时与日志上限、进程树回收 |
+| `shell-guard` | [background-hooks.test.ts](extensions/shell-guard/__tests__/background-hooks.test.ts) | 5 | 后台工具延迟初始化、`/bg` 命令、`notify_on_exit` 唤醒 |
+| `shell-guard` | [background.test.ts](extensions/shell-guard/__tests__/background.test.ts) | 1 | Pi 集成加载 `bash`/`shell_task` 与重载清理 |
+| `mini-subagent` | [index.test.ts](extensions/mini-subagent/__tests__/index.test.ts) | 1 | 4 工具 + `/agents` 注册、状态栏清理与同步入参校验 |
+| `mini-subagent` | [manager.test.ts](extensions/mini-subagent/__tests__/manager.test.ts) | 11 | 并发槽、排队复用、超时/取消、`wait` 去重、分页与历史淘汰 |
+| `mini-subagent` | [runtime.test.ts](extensions/mini-subagent/__tests__/runtime.test.ts) | 5 | 护栏来源校验、白名单设置、隔离运行时、离线冷加载 |
+| `mini-subagent` | [worktree.test.ts](extensions/mini-subagent/__tests__/worktree.test.ts) | 3 | detached worktree 创建、子目录映射、干净自动回收与脏树保留 |
+| `pi-bot` | [store.test.ts](extensions/pi-bot/__tests__/store.test.ts) | 30 | 分片存储、Windows 文件锁与 `.reclaim.lock`、`.send.lock`、防循环三重守卫、8 KB 分页、Profile/MEMORY、裁剪保护 |
+| `pi-bot` | [hc-client.test.ts](extensions/pi-bot/__tests__/hc-client.test.ts) | 14 | `hc` 门控、退出码映射、`status` 归一化、`--force` 禁令、`spawnEvents` NDJSON 流 |
+| `pi-bot` | [herdr-app-client.test.ts](extensions/pi-bot/__tests__/herdr-app-client.test.ts) | 6 | 版本门控、原始 argv 构造、窗口不可用降级与参数错误区分 |
+| `pi-bot` | [manager.test.ts](extensions/pi-bot/__tests__/manager.test.ts) | 42 | 生命周期状态机（`closing`/`cleanup_pending`/`instance_id`/`team_epoch`）、实时身份复核、6 Bot/写锁、双保险唤醒、DAG 与 `pending_dispatch` 幂等派单、广播/`wait_ms`、双重所有权 |
+| `pi-bot` | [index.test.ts](extensions/pi-bot/__tests__/index.test.ts) | 13 | 4 工具 Schema 体积（<= 4.5 KB）、`/bot` 全子命令（含 `/bot teams`）、Worker 巡检防重入、`readonly` `tool_call` 拦截 |
+| `pi-bot` | [dashboard.test.ts](extensions/pi-bot/__tests__/dashboard.test.ts) | 12 | 三栏视口预算、CJK/ANSI 裁剪、弹窗与邮件正文查看、CSI/SS3 输入解析、错误恢复与流降级 |
+| `pi-bot` | [worktree-integration.test.ts](extensions/pi-bot/__tests__/worktree-integration.test.ts) | 10 | 共享 `_shared/worktree.ts` 兼容、启动回滚、失联对账、脏树保留与单 Bot 显式强删 |
 
 ## 新增扩展约定
 
