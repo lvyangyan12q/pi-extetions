@@ -14,7 +14,7 @@ const PURE_FOREGROUND_POLICY = [
 const INTERACTIVE_BACKGROUND_POLICY = [
   PURE_FOREGROUND_POLICY,
   "- For long commands, use background: true or yield_time_ms and monitor them with shell_task.",
-  "- Never poll a running background command with synchronous sleep loops (such as sleep 60; tail ...). Use shell_task (wait/status/output) or set notify_on_exit: true instead.",
+  "- Never wait with synchronous sleep loops for a running background command or asynchronous subagent/subtask (such as sleep 60, sleep 240, or sleep 60; tail ...). Use shell_task (wait/status/output) for background commands, or end the current turn and wait for the asynchronous wake-up notification (notify_on_exit: true).",
 ].join("\n");
 
 interface ShellToolInput {

@@ -44,6 +44,31 @@ test("index registers 4 tools and /agents, handles status bar cleanup, and rejec
   assert.equal(mod.activeFffPath(parent), undefined);
   register(pi);
   assert.deepEqual([...tools.keys()].sort(), ["agent_close", "agent_send", "agent_spawn", "agent_status"]);
+  const spawnNotify = tools.get("agent_spawn").parameters.properties.notify_on_exit.description;
+  const sendNotify = tools.get("agent_send").parameters.properties.notify_on_exit.description;
+  const waitMs = tools.get("agent_status").parameters.properties.wait_ms.description;
+  for (const description of [spawnNotify, sendNotify]) {
+    assert.match(description, /default true/i);
+    assert.match(description, /auto-wake/i);
+    assert.match(description, /end your turn/i);
+    assert.match(description, /bash sleep/i);
+    assert.match(description, /loop polling/i);
+  }
+  assert.match(waitMs, /brief wait/i);
+  assert.match(waitMs, /never call repeatedly in a loop/i);
+  assert.match(waitMs, /auto-wake/i);
+  for (const toolName of ["agent_spawn", "agent_status"]) {
+    const description = tools.get(toolName).description;
+    assert.match(description, /notify_on_exit \(default true\)/i, toolName);
+    assert.match(description, /auto-wake/i, toolName);
+    assert.match(description, /wakes the parent/i, toolName);
+    assert.match(description, /end your turn directly/i, toolName);
+    assert.match(description, /bash sleep/i, toolName);
+    assert.match(description, /loop agent_status\(wait_ms\) polling/i, toolName);
+    assert.match(description, /readonly agents/i, toolName);
+    assert.match(description, /never occupy edit\+none\/edit\+worktree write slots/i, toolName);
+    assert.match(description, /global max 4 active/i, toolName);
+  }
   assert.ok(commands.has("agents"));
   const ctx: any = {
     cwd: os.tmpdir(),

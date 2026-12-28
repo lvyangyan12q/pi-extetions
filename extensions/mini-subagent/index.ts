@@ -12,6 +12,15 @@ import type { GuardCommand, ModelRef } from "./runtime.ts";
 
 const STATUS_KEY = "mini-subagent";
 
+const NOTIFY_ON_EXIT_DESCRIPTION =
+  "Default true. On completion, failure, or timeout the child notifies the parent and auto-wakes a new turn. With no other parallel work, end your turn directly instead of bash sleep or loop polling (sync sleep blocks async notification delivery).";
+const WAIT_MS_DESCRIPTION =
+  "Brief wait only (0-30000 ms). Never call repeatedly in a loop to block-poll long tasks; end the turn and wait for auto-wake instead.";
+const AUTOWAKE_GUIDANCE =
+  "notify_on_exit (default true) auto-wake: it automatically sends a notification and wakes the parent in a new turn on completion, failure, or timeout; with no other parallel work end your turn directly—do not use bash sleep or loop agent_status(wait_ms) polling (sync sleep blocks async notification delivery).";
+const READONLY_SLOT_GUIDANCE =
+  "Readonly agents consume only the global max 4 active limit and never occupy edit+none/edit+worktree write slots, so they can run in parallel with edit agents.";
+
 const spawnSchema = Type.Object({
   role: Type.String({ description: "Short role label for the subagent" }),
   prompt: Type.String({ description: "Task or instruction for the subagent" }),
@@ -22,12 +31,12 @@ const spawnSchema = Type.Object({
   thinking: Type.Optional(Type.String({ enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] })),
   max_turns: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
   timeout_seconds: Type.Optional(Type.Number({ minimum: 0.001, maximum: 900 })),
-  notify_on_exit: Type.Optional(Type.Boolean()),
+  notify_on_exit: Type.Optional(Type.Boolean({ description: NOTIFY_ON_EXIT_DESCRIPTION })),
 });
 
 const statusSchema = Type.Object({
   agent_id: Type.Optional(Type.String()),
-  wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 30000 })),
+  wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 30000, description: WAIT_MS_DESCRIPTION })),
   result_offset: Type.Optional(Type.Integer({ minimum: 0 })),
   include_log: Type.Optional(Type.Boolean()),
 });
@@ -35,7 +44,7 @@ const statusSchema = Type.Object({
 const sendSchema = Type.Object({
   agent_id: Type.String(),
   message: Type.String(),
-  notify_on_exit: Type.Optional(Type.Boolean()),
+  notify_on_exit: Type.Optional(Type.Boolean({ description: NOTIFY_ON_EXIT_DESCRIPTION })),
 });
 
 const closeSchema = Type.Object({
@@ -185,7 +194,7 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
     name: "agent_spawn",
     label: "Agent spawn",
     description:
-      "Start an asynchronous in-process subagent. Both modes use read/grep/find/ls, optional fffind/ffgrep and cc-safety-net. Edit adds edit/write and native foreground bash with shell-guard. Worktree isolation is available only for edit and is detached from baseHead, excluding uncommitted parent changes. Returns immediately with status starting. Concurrency: max 4 active; edit+none is limited to 1 per Git repository or overlapping directory. For parallel edits in the same repo use isolation: \"worktree\" (max 2); for independent repos pass each repo's own cwd.",
+      `Start an asynchronous in-process subagent. Both modes use read/grep/find/ls, optional fffind/ffgrep and cc-safety-net. Edit adds edit/write and native foreground bash with shell-guard. Worktree isolation is available only for edit and is detached from baseHead, excluding uncommitted parent changes. Returns immediately with status starting. Concurrency: max 4 active; edit+none is limited to 1 per Git repository or overlapping directory (use isolation: "worktree" for max 2 parallel edits in the same repo, or separate cwd per repo). ${READONLY_SLOT_GUIDANCE} ${AUTOWAKE_GUIDANCE}`,
     parameters: spawnSchema,
     async execute(_callId, params, _signal, _onUpdate, ctx) {
       uiCtx = ctx;
@@ -199,7 +208,7 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
     name: "agent_status",
     label: "Agent status",
     description:
-      "List subagents or inspect one by agent_id. Supports wait_ms, UTF-8-safe result_offset pagination (<=4KB per response), optional recent log, context usage, and worktree status/diff stats.",
+      `List subagents or inspect one by agent_id. wait_ms is only for brief waits—never loop it for long tasks. Supports UTF-8-safe result_offset pagination (<=4KB per response), optional recent log, context usage, and worktree status/diff stats. ${READONLY_SLOT_GUIDANCE} ${AUTOWAKE_GUIDANCE}`,
     parameters: statusSchema,
     async execute(_callId, params, signal, _onUpdate, ctx) {
       uiCtx = ctx;

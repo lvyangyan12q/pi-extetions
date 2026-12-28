@@ -475,6 +475,11 @@ describe("extension entry hooks (index.ts)", () => {
     assert.match(policy, /yield_time_ms/);
     assert.match(policy, /shell_task/);
     assert.match(policy, /sleep/);
+    assert.match(policy, /sleep 60/);
+    assert.match(policy, /sleep 240/);
+    assert.match(policy, /asynchronous subagent\/subtask/);
+    assert.match(policy, /end the current turn/);
+    assert.match(policy, /wake-up notification/);
     assert.match(policy, /notify_on_exit: true/);
     assert.doesNotMatch(policy, /read\s*\(/);
 
