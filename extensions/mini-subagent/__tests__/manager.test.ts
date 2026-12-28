@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { delay, loadExtensionModule, waitFor } from "./test-utils.ts";
 
@@ -228,6 +230,88 @@ test("enforces global/edit/worktree slot limits including starting state, and ro
   assert.equal(failing.calls.autoCleanup.length, 1);
   assert.equal(status.worktree_removed, true);
   assert.equal(failing.notifications.length, 0);
+});
+
+test("edit+none conflicts only within the same Git repo or overlapping directories", { timeout: 10000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mini-subagent-write-scope-"));
+  t.after(() => {
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ }
+  });
+  const repoA = path.join(root, "repo-a");
+  const repoASub = path.join(repoA, "sub");
+  const repoAWorktree = path.join(root, "repo-a-wt");
+  const repoB = path.join(root, "repo-b");
+  const repoBSub = path.join(repoB, "sub");
+  const plainParent = path.join(root, "plain-parent");
+  const plainChild = path.join(plainParent, "child");
+  const plainOther = path.join(root, "plain-other");
+  for (const dir of [repoA, repoASub, repoAWorktree, repoB, repoBSub, plainParent, plainChild, plainOther]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  fs.mkdirSync(path.join(repoA, ".git"));
+  fs.mkdirSync(path.join(repoB, ".git"));
+  fs.writeFileSync(path.join(repoAWorktree, ".git"), "gitdir: ../repo-a/.git/worktrees/wt\n");
+
+  const repos = createHarness();
+  t.after(() => repos.manager.shutdown());
+  const first = repos.manager.spawn(
+    { role: "repo-a", prompt: "edit a", mode: "edit", notify_on_exit: false },
+    { ...repos.parent, cwd: repoA },
+  );
+  assert.equal(first.status, "starting");
+  assert.throws(
+    () => repos.manager.spawn(
+      { role: "repo-a-sub", prompt: "edit a sub", mode: "edit", cwd: repoASub, notify_on_exit: false },
+      { ...repos.parent, cwd: repoA },
+    ),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return /edit\+none/.test(message) && /worktree/.test(message) && /max 2/.test(message) && /cwd/.test(message) &&
+        /same Git repository or an overlapping directory/.test(message);
+    },
+  );
+  assert.throws(
+    () => repos.manager.spawn(
+      { role: "repo-a-wt", prompt: "edit a worktree", mode: "edit", cwd: repoAWorktree, notify_on_exit: false },
+      { ...repos.parent, cwd: repoA },
+    ),
+    /edit\+none.*same Git repository/,
+  );
+  const second = repos.manager.spawn(
+    { role: "repo-b", prompt: "edit b", mode: "edit", cwd: repoB, notify_on_exit: false },
+    { ...repos.parent, cwd: repoA },
+  );
+  assert.equal(second.status, "starting");
+  await waitFor(
+    () => repos.sessions.length === 2 && repos.sessions.every((session) => session.prompts.length === 1),
+    2000,
+    "parallel repo edits start",
+  );
+
+  const dirs = createHarness();
+  t.after(() => dirs.manager.shutdown());
+  const parentEdit = dirs.manager.spawn(
+    { role: "plain-parent", prompt: "edit parent", mode: "edit", notify_on_exit: false },
+    { ...dirs.parent, cwd: plainParent },
+  );
+  assert.equal(parentEdit.status, "starting");
+  assert.throws(
+    () => dirs.manager.spawn(
+      { role: "plain-child", prompt: "edit child", mode: "edit", cwd: plainChild, notify_on_exit: false },
+      { ...dirs.parent, cwd: plainParent },
+    ),
+    /edit\+none.*overlapping directory/,
+  );
+  const sibling = dirs.manager.spawn(
+    { role: "plain-other", prompt: "edit other", mode: "edit", cwd: plainOther, notify_on_exit: false },
+    { ...dirs.parent, cwd: plainParent },
+  );
+  assert.equal(sibling.status, "starting");
+  await waitFor(
+    () => dirs.sessions.length === 2 && dirs.sessions.every((session) => session.prompts.length === 1),
+    2000,
+    "parallel non-overlapping edits start",
+  );
 });
 
 test("agent_send rejects non-running/completed states, queues while running, and reuses completed session", { timeout: 10000 }, async (t) => {
@@ -501,4 +585,228 @@ test("shutdown suppresses pending notifications and closes active agents", { tim
   assert.equal((await h.manager.status({ agent_id: spawned.agent_id })).status, "closed");
   assert.throws(() => h.manager.spawn({ role: "x", prompt: "x" }, h.parent), /shut down/);
   await assert.rejects(h.manager.send({ agent_id: spawned.agent_id, message: "after" }), /shut down|closed/);
+});
+
+test("multi-turn run isolation prevents stale results, survives compaction_end shrinking, and waits through closing", { timeout: 10000 }, async (t) => {
+  const h = createHarness();
+  t.after(() => h.manager.shutdown());
+
+  const first = h.manager.spawn({ role: "multi", prompt: "run 1", notify_on_exit: false }, h.parent);
+  await waitFor(() => h.sessions[0]?.prompts.length === 1, 2000, "run 1 prompt");
+  h.sessions[0].complete("first-turn-result");
+  await waitFor(async () => (await h.manager.status({ agent_id: first.agent_id })).status === "completed", 2000, "run 1 done");
+
+  // Run 2 fails without producing a new assistant message: must not leak Run 1's assistant result.
+  await h.manager.send({ agent_id: first.agent_id, message: "run 2", notify_on_exit: false });
+  await waitFor(() => h.sessions[0]?.prompts.length === 2, 2000, "run 2 prompt");
+  h.sessions[0].fail(new Error("boom"));
+  await waitFor(async () => (await h.manager.status({ agent_id: first.agent_id })).status === "failed", 2000, "run 2 failed");
+  const failedView = await h.manager.status({ agent_id: first.agent_id });
+  assert.equal(failedView.result, "");
+
+  // Compaction shrinks session.state.messages mid-run (including AFTER current assistant message is appended):
+  // new assistant message must still be captured while pre-run assistant objects remain excluded.
+  const compacted = h.manager.spawn({ role: "compact", prompt: "turn 1", notify_on_exit: false }, h.parent);
+  await waitFor(() => h.sessions[1]?.prompts.length === 1, 2000, "compact run 1");
+  h.sessions[1].state.messages.push({ role: "user", content: "turn 1" });
+  h.sessions[1].complete("before-compaction-1");
+  await waitFor(async () => (await h.manager.status({ agent_id: compacted.agent_id })).status === "completed", 2000, "compact run 1 done");
+  await h.manager.send({ agent_id: compacted.agent_id, message: "turn 2", notify_on_exit: false });
+  await waitFor(() => h.sessions[1]?.prompts.length === 2, 2000, "compact run 2");
+  h.sessions[1].state.messages.push({ role: "user", content: "turn 2" });
+  h.sessions[1].complete("before-compaction-2");
+  await waitFor(async () => (await h.manager.status({ agent_id: compacted.agent_id })).status === "completed", 2000, "compact run 2 done");
+  // Run 3 starts with startMessageCount === 4; simulate compaction retaining [summary, currentAssistant] (length 2 <= 4).
+  await h.manager.send({ agent_id: compacted.agent_id, message: "turn 3", notify_on_exit: false });
+  await waitFor(() => h.sessions[1]?.prompts.length === 3, 2000, "compact run 3");
+  const currentAssistant = { role: "assistant", content: [{ type: "text", text: "after-compaction-result" }], stopReason: "stop" };
+  h.sessions[1].state.messages.splice(0, h.sessions[1].state.messages.length, { role: "user", content: "summary" }, currentAssistant);
+  h.sessions[1].emit({ type: "compaction_end" });
+  // Resolve prompt without appending another assistant message.
+  h.sessions[1].state.messages.pop();
+  h.sessions[1].complete("after-compaction-result");
+  await waitFor(async () => (await h.manager.status({ agent_id: compacted.agent_id })).status === "completed", 2000, "compact run 3 done");
+  const compactedView = await h.manager.status({ agent_id: compacted.agent_id });
+  assert.equal(compactedView.status, "completed");
+  assert.equal(compactedView.result, "after-compaction-result");
+
+  // Also verify compaction AFTER assistant append where prompt resolves directly with [summary, currentAssistant] (len 2 <= 4).
+  const compactedAfter = h.manager.spawn({ role: "compact-after", prompt: "turn 1", notify_on_exit: false }, h.parent);
+  await waitFor(() => h.sessions[2]?.prompts.length === 1, 2000, "compact-after run 1");
+  h.sessions[2].state.messages.push({ role: "user", content: "u1" }, { role: "user", content: "u2" }, { role: "user", content: "u3" });
+  h.sessions[2].complete("prior-turn");
+  await waitFor(async () => (await h.manager.status({ agent_id: compactedAfter.agent_id })).status === "completed", 2000, "compact-after run 1 done");
+  await h.manager.send({ agent_id: compactedAfter.agent_id, message: "turn 2", notify_on_exit: false });
+  await waitFor(() => h.sessions[2]?.prompts.length === 2, 2000, "compact-after run 2");
+  const postCompactMsg = { role: "assistant", content: [{ type: "text", text: "post-compact-turn-2" }], stopReason: "stop" };
+  h.sessions[2].state.messages.splice(0, h.sessions[2].state.messages.length, { role: "user", content: "compaction-summary" }, postCompactMsg);
+  h.sessions[2].emit({ type: "compaction_end" });
+  // Resolve pending prompt directly without pushing any additional messages (messages.length remains 2 < initialStartMessageCount 4).
+  const origComplete = h.sessions[2].complete;
+  h.sessions[2].complete = () => {
+    const len = h.sessions[2].state.messages.length;
+    origComplete("unused");
+    h.sessions[2].state.messages.length = len;
+  };
+  h.sessions[2].complete();
+  await waitFor(async () => (await h.manager.status({ agent_id: compactedAfter.agent_id })).status === "completed", 2000, "compact-after run 2 done");
+  const compactedAfterView = await h.manager.status({ agent_id: compactedAfter.agent_id });
+  assert.equal(compactedAfterView.status, "completed");
+  assert.equal(compactedAfterView.result, "post-compact-turn-2");
+
+  // waitForRecord must wait through closing until status reaches closed.
+  let resolveAbort!: () => void;
+  const hClose = createHarness({
+    session: () => {
+      const s = createFakeSession();
+      s.abort = () => new Promise<void>((resolve) => { resolveAbort = resolve; });
+      return s;
+    },
+  });
+  t.after(() => hClose.manager.shutdown());
+  const slowClose = hClose.manager.spawn({ role: "slow-close", prompt: "go", notify_on_exit: false }, hClose.parent);
+  await waitFor(() => hClose.sessions[0]?.prompts.length === 1, 2000, "slow-close prompt");
+  const closePromise = hClose.manager.close({ agent_id: slowClose.agent_id });
+  const waitPromise = hClose.manager.status({ agent_id: slowClose.agent_id, wait_ms: 5000 });
+  await delay(30);
+  resolveAbort();
+  await closePromise;
+  const waited = await waitPromise;
+  assert.equal(waited.status, "closed");
+});
+
+test("spawn rejects agentDir (allowing sibling ..cache), shutdown awaits eviction cleanup, and detachCallbacks silences callbacks", { timeout: 10000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mini-subagent-agentdir-"));
+  const fakeAgentDir = path.join(root, "agent");
+  const nestedInAgentDir = path.join(fakeAgentDir, "sub");
+  const siblingDotDot = path.join(root, "..cache");
+  for (const dir of [fakeAgentDir, nestedInAgentDir, siblingDotDot]) fs.mkdirSync(dir, { recursive: true });
+  t.after(() => {
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ }
+  });
+
+  const h = createHarness();
+  t.after(() => h.manager.shutdown());
+  assert.throws(
+    () => h.manager.spawn({ role: "bad", prompt: "x", cwd: fakeAgentDir }, { ...h.parent, agentDir: fakeAgentDir }),
+    /inside agentDir/,
+  );
+  assert.throws(
+    () => h.manager.spawn({ role: "bad2", prompt: "x", cwd: nestedInAgentDir }, { ...h.parent, agentDir: fakeAgentDir }),
+    /inside agentDir/,
+  );
+  // Sibling directory named "..cache" outside agentDir must be allowed.
+  const allowed = h.manager.spawn({ role: "ok", prompt: "x", cwd: siblingDotDot, notify_on_exit: false }, { ...h.parent, agentDir: fakeAgentDir });
+  assert.equal(allowed.status, "starting");
+
+  // detachCallbacks prevents subsequent active-count and follow-up callbacks.
+  const countsBefore = h.activeCounts.length;
+  const notesBefore = h.notifications.length;
+  h.manager.detachCallbacks();
+  await h.manager.shutdown();
+  assert.equal(h.activeCounts.length, countsBefore);
+  assert.equal(h.notifications.length, notesBefore);
+
+  // shutdown awaits in-flight eviction cleanup.
+  let evictionDone = false;
+  let releaseEviction!: () => void;
+  let evictIndex = 0;
+  const hEvict = createHarness({
+    session: () => {
+      const s = createFakeSession();
+      const idx = evictIndex++;
+      if (idx === 0) {
+        s.abort = () => new Promise<void>((resolve) => {
+          releaseEviction = () => {
+            evictionDone = true;
+            resolve();
+          };
+        });
+      }
+      return s;
+    },
+  });
+  for (let i = 0; i < 13; i++) {
+    const item = hEvict.manager.spawn({ role: `e${i}`, prompt: `p${i}`, notify_on_exit: false }, hEvict.parent);
+    await waitFor(() => hEvict.sessions[i]?.prompts.length === 1, 2000, `evict prompt ${i}`);
+    hEvict.sessions[i].complete(`r${i}`);
+    await waitFor(async () => (await hEvict.manager.status({ agent_id: item.agent_id })).status === "completed", 2000, `evict done ${i}`);
+  }
+  const shutdownPromise = hEvict.manager.shutdown();
+  await delay(30);
+  assert.equal(evictionDone, false);
+  releaseEviction();
+  await shutdownPromise;
+  assert.equal(evictionDone, true);
+});
+
+test("explicit removal runs once per close on failure, mid-close escalation works, timeout salvages text, and cleanupErrors are preserved", { timeout: 10000 }, async (t) => {
+  // 1. Failed explicit worktree removal must invoke removeWorktreeExplicit exactly ONCE per close() call.
+  const hFail = createHarness({
+    removeWorktreeExplicit: async (wtPath: string) => ({
+      removed: false,
+      retained: true,
+      cleanup_error: "locked by process",
+      info: createFakeWorktree(wtPath),
+    }),
+  });
+  t.after(() => hFail.manager.shutdown());
+  const aFail = hFail.manager.spawn({ role: "fail-rm", prompt: "go", mode: "edit", isolation: "worktree", notify_on_exit: false }, hFail.parent);
+  await waitFor(() => hFail.sessions[0]?.prompts.length === 1, 2000, "fail-rm prompt");
+  const closedFail = await hFail.manager.close({ agent_id: aFail.agent_id, remove_worktree: true });
+  assert.equal(closedFail.status, "closed");
+  assert.equal(closedFail.worktree_removed, false);
+  assert.equal(closedFail.worktree_cleanup_error, "locked by process");
+  assert.equal(hFail.calls.explicitRemove.length, 1);
+
+  // Subsequent explicit retry on an already-closed agent runs once more.
+  await hFail.manager.close({ agent_id: aFail.agent_id, remove_worktree: true });
+  assert.equal(hFail.calls.explicitRemove.length, 2);
+
+  // 2. Mid-close escalation while cleanupWorktreeAuto is in-flight runs removeWorktreeExplicit once.
+  let releaseAuto!: () => void;
+  const hEscalate = createHarness({
+    cleanupWorktreeAuto: async (wtPath: string) => {
+      await new Promise<void>((resolve) => { releaseAuto = resolve; });
+      return { removed: false, retained: true, reason: "dirty", info: { ...createFakeWorktree(wtPath), dirty: true } };
+    },
+    removeWorktreeExplicit: async (wtPath: string) => ({
+      removed: true,
+      retained: false,
+      info: createFakeWorktree(wtPath),
+    }),
+  });
+  t.after(() => hEscalate.manager.shutdown());
+  const aEsc = hEscalate.manager.spawn({ role: "escalate", prompt: "go", mode: "edit", isolation: "worktree", notify_on_exit: false }, hEscalate.parent);
+  await waitFor(() => hEscalate.sessions[0]?.prompts.length === 1, 2000, "escalate prompt");
+  const firstClose = hEscalate.manager.close({ agent_id: aEsc.agent_id });
+  await waitFor(() => typeof releaseAuto === "function", 2000, "auto cleanup started");
+  const escalatedClose = hEscalate.manager.close({ agent_id: aEsc.agent_id, remove_worktree: true });
+  releaseAuto();
+  const [, escView] = await Promise.all([firstClose, escalatedClose]);
+  assert.equal(escView.status, "closed");
+  assert.equal(escView.worktree_removed, true);
+  assert.equal(hEscalate.calls.explicitRemove.length, 1);
+
+  // 3. onTimeout salvages partial assistant text from the current run and preserves cleanup errors.
+  const hTimeout = createHarness({
+    session: () => {
+      const s = createFakeSession();
+      s.modelRuntime = { dispose: async () => { throw new Error("runtime dispose boom"); } };
+      return s;
+    },
+  });
+  t.after(() => hTimeout.manager.shutdown());
+  const aTo = hTimeout.manager.spawn({ role: "salvage", prompt: "slow", timeout_seconds: 0.05, notify_on_exit: false }, hTimeout.parent);
+  await waitFor(() => hTimeout.sessions[0]?.prompts.length === 1, 2000, "salvage prompt");
+  hTimeout.sessions[0].state.messages.push({
+    role: "assistant",
+    content: [{ type: "text", text: "partial progress before timeout" }],
+    stopReason: "toolUse",
+  });
+  await waitFor(async () => (await hTimeout.manager.status({ agent_id: aTo.agent_id })).status === "timed_out", 2000, "salvage timed_out");
+  const toView = await hTimeout.manager.status({ agent_id: aTo.agent_id });
+  assert.equal(toView.result, "partial progress before timeout");
+  assert.match(String(toView.error), /timed out/);
+  assert.match(String(toView.error), /runtime dispose boom/);
 });

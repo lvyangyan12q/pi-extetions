@@ -52,7 +52,7 @@ docs/
 
 ## `shell-guard` 能力
 
-- **无边界扫描保护**：默认阻断或确认高风险全盘/根目录扫描（`find /`、`rg --files /c`、`du -sh /`、家目录递归、PowerShell 根目录递归等）。
+- **无边界扫描保护**：默认阻断或确认高风险全盘/根目录扫描，以及仓库根目录无深度限制的 `find`/递归 `grep`（含 worktree 与同条命令 `cd` 后扫描），允许模块内或受限深度的搜索、`git grep` 与 `rg`。提示词随当前启用的查询工具切换，优先引导使用 `fffind`/`ffgrep`。
 - **分层超时**：普通命令默认 60 秒，搜索命令 30 秒，构建/测试命令 600 秒，最大上限 900 秒；用户配置的 `maxSeconds` 作为硬上限。
 - **后台 Bash**：
   - 显式传入 `background: true` 或 `yield_time_ms` 后使用托管执行；普通同步 `bash` 仍委托 Pi 原生执行器。
@@ -78,6 +78,7 @@ docs/
 - **安全与权限边界**：
   - `readonly` 模式强制加载 `cc-safety-net`，无写与 Shell 工具；
   - `edit` 模式强制加载 `shell-guard` + `cc-safety-net`（fail-closed），通过原生前台 `bash` 屏蔽子会话后台任务；
+  - 父会话的 `fffind`/`ffgrep` 已启用时，两种模式都由子会话在自己的工作目录初始化 FFF（worktree 使用独立索引），仍保留原生 `grep`/`find` 作为回退；
   - 禁止递归套娃（子会话工具表硬排除 `agent_*`，深度锁死为 1）。
 - **`git worktree` 写隔离**：`agent_spawn` 支持 `isolation: "none" | "worktree"`（复用 [`extensions/_shared/worktree.ts`](extensions/_shared/worktree.ts)，环境变量 `PI_MINI_SUBAGENT_WT_DIR`，默认 `<盘符>:\.pi-wt\<6位ID>`）；干净树自动清理，脏树/新 commit/锁定树自动保留并汇报路径，仅单 Agent `remove_worktree: true` 可显式强删。
 
@@ -148,18 +149,19 @@ npm test
 node --test extensions/pi-bot/__tests__/manager.test.ts
 ```
 
-当前共 **15 个测试文件、186 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
+当前共 **16 个测试文件、208 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
 
 | 扩展 | 测试文件 | 用例数 | 覆盖重点 |
 |---|---|---:|---|
-| `shell-guard` | [shell-guard.test.ts](extensions/shell-guard/__tests__/shell-guard.test.ts) | 22 | 无边界扫盘识别、分层超时上限、入口钩子 |
-| `shell-guard` | [shell-tasks.test.ts](extensions/shell-guard/__tests__/shell-tasks.test.ts) | 11 | 后台任务执行、stdin/EOF、超时与日志上限、进程树回收 |
-| `shell-guard` | [background-hooks.test.ts](extensions/shell-guard/__tests__/background-hooks.test.ts) | 5 | 后台工具延迟初始化、`/bg` 命令、`notify_on_exit` 唤醒 |
+| `shell-guard` | [shell-guard.test.ts](extensions/shell-guard/__tests__/shell-guard.test.ts) | 25 | 无边界扫盘识别、仓库根限制、分层超时上限、入口钩子与查询工具提示 |
+| `shell-guard` | [audit-regressions.test.ts](extensions/shell-guard/__tests__/audit-regressions.test.ts) | 6 | guard-only 纯护栏入口、深度/路径/超时回归 |
+| `shell-guard` | [shell-tasks.test.ts](extensions/shell-guard/__tests__/shell-tasks.test.ts) | 13 | 后台任务执行、stdin/EOF、超时与日志上限、进程树回收 |
+| `shell-guard` | [background-hooks.test.ts](extensions/shell-guard/__tests__/background-hooks.test.ts) | 6 | 后台工具延迟初始化、`/bg` 命令、`notify_on_exit` 唤醒 |
 | `shell-guard` | [background.test.ts](extensions/shell-guard/__tests__/background.test.ts) | 1 | Pi 集成加载 `bash`/`shell_task` 与重载清理 |
-| `mini-subagent` | [index.test.ts](extensions/mini-subagent/__tests__/index.test.ts) | 1 | 4 工具 + `/agents` 注册、状态栏清理与同步入参校验 |
-| `mini-subagent` | [manager.test.ts](extensions/mini-subagent/__tests__/manager.test.ts) | 11 | 并发槽、排队复用、超时/取消、`wait` 去重、分页与历史淘汰 |
-| `mini-subagent` | [runtime.test.ts](extensions/mini-subagent/__tests__/runtime.test.ts) | 5 | 护栏来源校验、白名单设置、隔离运行时、离线冷加载 |
-| `mini-subagent` | [worktree.test.ts](extensions/mini-subagent/__tests__/worktree.test.ts) | 3 | detached worktree 创建、子目录映射、干净自动回收与脏树保留 |
+| `mini-subagent` | [index.test.ts](extensions/mini-subagent/__tests__/index.test.ts) | 2 | 4 工具 + `/agents` 注册、状态栏清理与同步入参校验 |
+| `mini-subagent` | [manager.test.ts](extensions/mini-subagent/__tests__/manager.test.ts) | 15 | 并发槽、排队复用、超时/取消、`wait` 去重、分页与历史淘汰 |
+| `mini-subagent` | [runtime.test.ts](extensions/mini-subagent/__tests__/runtime.test.ts) | 9 | 护栏来源校验、白名单设置、隔离运行时、子会话 FFF 与离线冷加载 |
+| `mini-subagent` | [worktree.test.ts](extensions/mini-subagent/__tests__/worktree.test.ts) | 4 | detached worktree 创建、子目录映射、干净自动回收与脏树保留 |
 | `pi-bot` | [store.test.ts](extensions/pi-bot/__tests__/store.test.ts) | 30 | 分片存储、Windows 文件锁与 `.reclaim.lock`、`.send.lock`、防循环三重守卫、8 KB 分页、Profile/MEMORY、裁剪保护 |
 | `pi-bot` | [hc-client.test.ts](extensions/pi-bot/__tests__/hc-client.test.ts) | 14 | `hc` 门控、退出码映射、`status` 归一化、`--force` 禁令、`spawnEvents` NDJSON 流 |
 | `pi-bot` | [herdr-app-client.test.ts](extensions/pi-bot/__tests__/herdr-app-client.test.ts) | 6 | 版本门控、原始 argv 构造、窗口不可用降级与参数错误区分 |

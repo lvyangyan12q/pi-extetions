@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -78,9 +78,56 @@ describe("scope-guard: unbounded scan detection", () => {
     // Parent traversal reaching drive root from D:\work
     assert.equal(inspectShellCommand("bash", "cd .. && find .", DEFAULT_CONFIG, "D:\\work").action, "block");
 
-    // Normal project cwd stays allowed
-    assert.equal(inspectShellCommand("bash", "find .", DEFAULT_CONFIG, "E:\\work\\projects\\dcom").action, "allow");
+    // Git-aware rg remains available.
     assert.equal(inspectShellCommand("bash", "rg --files", DEFAULT_CONFIG, "E:\\work\\projects\\dcom").action, "allow");
+  });
+
+  it("blocks repository-wide find and recursive grep, including worktrees and cd across repositories", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "scan-guard-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    mkdirSync(join(root, ".git"));
+    mkdirSync(join(root, "src"));
+    mkdirSync(join(root, "wt"));
+    writeFileSync(join(root, "wt", ".git"), "gitdir: ../.git/worktrees/wt");
+    const gitPath = root.replace(/\\/g, "/").replace(/^([A-Za-z]):\//, "/$1/");
+    for (const cmd of [
+      'find . -name "story-batch.py" -not -path "./.worktrees/*" 2>/dev/null | head',
+      'find -name "RequestUtil.java"', 'find . -maxdepth 4', 'find * -name foo',
+      'grep -rn "class RequestUtil" --include=*.java . 2>/dev/null | head -5',
+      'grep -R --include="*.java" foo 2>/dev/null', 'grep --recursive -e foo ./',
+      'find "$PWD" -name foo', 'grep --directories=recurse foo .', 'grep -d recurse foo .',
+      'cd src && find .. -name foo', 'cd wt && grep -rl foo .',
+      `cd src && cd "${gitPath}" && find . -name foo`, `grep -rn foo "${root}"`,
+    ]) {
+      assert.equal(inspectShellCommand("bash", cmd, DEFAULT_CONFIG, root).action, "block", cmd);
+    }
+    for (const cmd of ['find . -maxdepth 3', 'find src -name foo', 'cd src && find .',
+      'grep -n foo file', 'grep -rn foo src', 'git grep foo', 'rg foo src']) {
+      assert.equal(inspectShellCommand("bash", cmd, DEFAULT_CONFIG, root).action, "allow", cmd);
+    }
+    const cfg = mergeConfig({ scopeGuard: { allowRoots: [root] } });
+    assert.equal(inspectShellCommand("bash", "find .", cfg, root).action, "allow");
+  });
+
+  it("blocks repo-root PowerShell recursion and redirect-hidden rg/du scans", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "scan-guard-boundary-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    mkdirSync(join(root, ".git"));
+    assert.equal(inspectShellCommand("powershell", "Get-ChildItem -Recurse", DEFAULT_CONFIG, root).action, "block");
+    assert.equal(inspectShellCommand("powershell", "gci -Recurse -Filter *.jar", DEFAULT_CONFIG, root).action, "block");
+    assert.equal(inspectShellCommand("powershell", "Get-ChildItem -Recurse -Depth 2", DEFAULT_CONFIG, root).action, "allow");
+    assert.equal(inspectShellCommand("powershell", "Get-ChildItem ./src -Recurse", DEFAULT_CONFIG, root).action, "allow");
+
+    for (const cmd of [
+      "rg pattern 2>/dev/null",
+      "rg pattern / 2>/dev/null",
+      "rg --files 2>/dev/null",
+      "du -sh 2>/dev/null",
+      "ls -lR 2>/dev/null",
+    ]) {
+      assert.equal(inspectShellCommand("bash", cmd, DEFAULT_CONFIG, "/").action, "block", cmd);
+    }
+    assert.equal(inspectShellCommand("bash", "rg pattern src 2>/dev/null", DEFAULT_CONFIG, root).action, "allow");
   });
 
   it("blocks PowerShell quoted drive roots, unbounded -Depth, and external rg calls", () => {
@@ -105,7 +152,7 @@ describe("scope-guard: unbounded scan detection", () => {
   it("allows scoped scans, bounded depth scans, quoted text, and heredoc / here-string bodies", () => {
     const allowedBash = [
       "find src -name '*.java'",
-      "find . -name 'pom.xml'",
+      "find . -maxdepth 2 -name 'pom.xml'",
       "find D:/Maven/repo -name 'model-service*.jar'",
       "find / -maxdepth 2 -name 'foo'",
       "grep -rn 'OrderService' src/",
@@ -115,7 +162,7 @@ describe("scope-guard: unbounded scan detection", () => {
       "tree -L 2 /",
       'echo "find / -name foo"',
       "git commit -m 'fix find / hang'",
-      "cd E:/work/projects/dcom && find . -name '*.java'",
+      "cd E:/work/projects/dcom && find process/src -name '*.java'",
       "cat <<'EOF'\n示例文档：不要运行 find / -name '*.jar' 或 du -sh /\nEOF\necho ok",
       "cat <<-END\n\tfind / -name '*.jar'\n\tEND",
     ];
@@ -220,6 +267,8 @@ describe("timeout policy & config bounds", () => {
   });
 
   it("assigns 30s to search commands including passive pipe filters like head/wc", () => {
+    assert.equal(resolveDefaultTimeout("bash", "cd app && grep -rn foo src | head", DEFAULT_CONFIG).timeoutSeconds, 30);
+    assert.equal(resolveDefaultTimeout("bash", "cd app && git status && grep -rn foo src", DEFAULT_CONFIG).timeoutSeconds, 60);
     assert.deepEqual(resolveDefaultTimeout("bash", "find src -name '*.java'", DEFAULT_CONFIG), {
       timeoutSeconds: 30,
       category: "search",
@@ -266,11 +315,12 @@ describe("timeout policy & config bounds", () => {
 });
 
 describe("extension entry hooks (index.ts)", () => {
-  function createHarness(configOverride?: ShellGuardConfig) {
+  function createHarness(configOverride?: ShellGuardConfig, activeTools: string[] = []) {
     const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
     const commands = new Map<string, { description: string; handler: (args: string, ctx: any) => Promise<void> }>();
 
     const mockPi = {
+      getActiveTools: () => activeTools,
       on(event: string, handler: (event: any, ctx: any) => any) {
         const list = handlers.get(event) ?? [];
         list.push(handler);
@@ -351,7 +401,7 @@ describe("extension entry hooks (index.ts)", () => {
     const res = await h.emitToolCall("bash", { command: "find ." }, { cwd: "D:\\", hasUI: false });
     assert.equal(res?.block, true);
 
-    const ok = await h.emitToolCall("bash", { command: "find ." }, { cwd: "E:\\work\\projects\\dcom", hasUI: false });
+    const ok = await h.emitToolCall("bash", { command: "find src" }, { cwd: "E:\\work\\projects\\dcom", hasUI: false });
     assert.equal(ok, undefined);
   });
 
@@ -390,6 +440,19 @@ describe("extension entry hooks (index.ts)", () => {
     const otherInput: Record<string, unknown> = { language: "shell", code: "find /" };
     assert.equal(await h.emitToolCall("other_tool", otherInput, { cwd: "D:\\", hasUI: false }), undefined);
     assert.deepEqual(otherInput, { language: "shell", code: "find /" });
+  });
+
+  it("recommends FFF in prompts and block messages only while its tools are active", async () => {
+    const active = ["fffind", "ffgrep"];
+    const h = createHarness(undefined, active);
+    const sections: Record<string, string> = {};
+    await h.emitBeforeAgentStart({ systemPromptOptions: { sections } });
+    assert.match(sections.shell_guard_policy, /fffind.*ffgrep/);
+    const blocked = await h.emitToolCall("bash", { command: "grep -rn foo /" });
+    assert.match(blocked.reason, /fffind.*ffgrep/);
+    active.length = 0;
+    await h.emitBeforeAgentStart({ systemPromptOptions: { sections } });
+    assert.doesNotMatch(sections.shell_guard_policy, /fffind|ffgrep/);
   });
 
   it("preserves existing systemPromptOptions.sections from other extensions", async () => {

@@ -4,6 +4,8 @@ import { join } from "node:path";
 
 export type ScopeGuardMode = "block" | "confirm" | "off";
 
+export const MAX_CONFIG_MAX_SECONDS = 86400;
+
 export interface ShellGuardConfig {
   scopeGuard: {
     mode: ScopeGuardMode;
@@ -68,6 +70,23 @@ function isScopeGuardMode(value: unknown): value is ScopeGuardMode {
   return value === "block" || value === "confirm" || value === "off";
 }
 
+const compiledPatterns = new WeakMap<readonly string[], readonly RegExp[]>();
+
+export function getCompiledPatterns(patterns: readonly string[]): readonly RegExp[] {
+  const cached = compiledPatterns.get(patterns);
+  if (cached) return cached;
+  const compiled: RegExp[] = [];
+  for (const pattern of patterns) {
+    try {
+      compiled.push(new RegExp(pattern, "i"));
+    } catch {
+      // Ignore malformed user regexes safely.
+    }
+  }
+  compiledPatterns.set(patterns, compiled);
+  return compiled;
+}
+
 export function mergeConfig(raw: unknown): ShellGuardConfig {
   const base: ShellGuardConfig = {
     scopeGuard: {
@@ -104,7 +123,7 @@ export function mergeConfig(raw: unknown): ShellGuardConfig {
     if (isPositiveFiniteNumber(t.defaultSeconds)) base.timeouts.defaultSeconds = t.defaultSeconds;
     if (isPositiveFiniteNumber(t.searchSeconds)) base.timeouts.searchSeconds = t.searchSeconds;
     if (isPositiveFiniteNumber(t.buildSeconds)) base.timeouts.buildSeconds = t.buildSeconds;
-    if (isPositiveFiniteNumber(t.maxSeconds)) base.timeouts.maxSeconds = t.maxSeconds;
+    if (isPositiveFiniteNumber(t.maxSeconds)) base.timeouts.maxSeconds = Math.min(t.maxSeconds, MAX_CONFIG_MAX_SECONDS);
     if (isStringArray(t.buildPatterns)) base.timeouts.buildPatterns = t.buildPatterns;
     if (isStringArray(t.searchPatterns)) base.timeouts.searchPatterns = t.searchPatterns;
   }
@@ -119,14 +138,28 @@ export function mergeConfig(raw: unknown): ShellGuardConfig {
   base.timeouts.searchSeconds = Math.min(base.timeouts.searchSeconds, base.timeouts.maxSeconds);
   base.timeouts.buildSeconds = Math.min(base.timeouts.buildSeconds, base.timeouts.maxSeconds);
 
+  // Pre-compile and cache configured regex patterns for the timeout classifier.
+  getCompiledPatterns(base.timeouts.buildPatterns);
+  getCompiledPatterns(base.timeouts.searchPatterns);
+
   return base;
 }
 
 export function loadConfig(configPath: string = getDefaultConfigPath()): ShellGuardConfig {
+  let text: string;
   try {
-    const text = readFileSync(configPath, "utf-8");
+    text = readFileSync(configPath, "utf-8");
+  } catch (error) {
+    const code = (error as { code?: string } | undefined)?.code;
+    if (code !== "ENOENT") {
+      console.warn(`[shell-guard] failed to read config ${configPath}: ${error instanceof Error ? error.message : String(error)}; using defaults`);
+    }
+    return mergeConfig(undefined);
+  }
+  try {
     return mergeConfig(JSON.parse(text));
-  } catch {
+  } catch (error) {
+    console.warn(`[shell-guard] invalid JSON in config ${configPath}: ${error instanceof Error ? error.message : String(error)}; using defaults`);
     return mergeConfig(undefined);
   }
 }

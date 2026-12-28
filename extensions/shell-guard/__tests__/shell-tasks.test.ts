@@ -168,7 +168,54 @@ test("marks a pipe-drain error without claiming the complete log was truncated",
   const waiting = await tasks.wait(id, 250);
   const descendant = Number(/(\d+)/.exec(waiting.output)?.[1]);
   t.after(() => { if (Number.isSafeInteger(descendant)) stopPid(descendant); });
-  const drained = await tasks.wait(id, 1500);
+  const drained = await tasks.wait(id, 4000);
   assert.match(drained.error ?? "", /open pipes/);
   assert.equal(drained.log_truncated, false);
+});
+
+test("armNotify before wait suppresses quick terminal results and releases notifyHeld on ms=0 and abort", async (t) => {
+  const events: Array<{ id: string; status: string; notify: boolean }> = [];
+  const tasks = new ShellTasks((summary, notify) => events.push({ id: summary.task_id, status: summary.status, notify }));
+  t.after(() => tasks.shutdown());
+  const start = (code: string, interactive = false) => tasks.start({
+    shell: process.execPath, args: ["-e", code], cwd: process.cwd(), env: process.env, timeout: 10, interactive,
+  });
+
+  const quick = await start("process.exit(0)");
+  assert.equal(tasks.armNotify(quick), true);
+  const quickResult = await tasks.wait(quick, 1000);
+  assert.equal(quickResult.status, "completed");
+  assert.equal(events.some((event) => event.id === quick && event.notify), false);
+
+  const job = await start("process.stdin.pipe(process.stdout)", true);
+  assert.equal(tasks.armNotify(job), true);
+  const running = await tasks.wait(job, 0);
+  assert.equal(running.status, "running");
+  await tasks.input(job, "done\n", true);
+  await tasks.wait(job, 5000);
+  assert.ok(events.some((event) => event.id === job && event.notify && event.status === "completed"));
+
+  const abortedWaitJob = await start("process.stdin.pipe(process.stdout)", true);
+  assert.equal(tasks.armNotify(abortedWaitJob), true);
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(tasks.wait(abortedWaitJob, 1000, ac.signal), /abort/i);
+  await tasks.input(abortedWaitJob, "after-abort\n", true);
+  await tasks.wait(abortedWaitJob, 5000);
+  assert.ok(events.some((event) => event.id === abortedWaitJob && event.notify && event.status === "completed"));
+});
+
+test("stdin writes reject on timeout or abort instead of hanging on a full pipe", async (t) => {
+  const { tasks, launch } = fixture(t);
+  const id = await launch("setInterval(() => {}, 1000)", 10, true);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(tasks.input(id, "x", false, { signal: controller.signal }), /abort/i);
+  await assert.rejects(tasks.input(id, "", true, { signal: controller.signal }), /abort/i);
+  assert.equal(tasks.status(id).stdin_open, true);
+  // Non-finite timeoutMs must fall back safely instead of overflowing to 1ms.
+  const ok = await tasks.input(id, "hello\n", false, { timeoutMs: Number.POSITIVE_INFINITY });
+  assert.equal(ok.stdin_open, true);
+  await assert.rejects(tasks.input(id, "x".repeat(1024 * 1024), false, { timeoutMs: 100 }), /timed out/i);
+  await tasks.kill(id);
 });

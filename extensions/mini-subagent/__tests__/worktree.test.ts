@@ -75,7 +75,7 @@ test("creates detached worktree at baseHead, maps subdirectory cwd, disables fsm
   }).trim();
   assert.equal(wtFs, "false");
   const list = git(repo, "worktree", "list", "--porcelain").replaceAll("\\", "/");
-  assert.ok(list.includes("worktree " + created.worktree_path.replaceAll("\\", "/")));
+  assert.ok(list.includes("worktree " + fs.realpathSync.native(created.worktree_path).replaceAll("\\", "/")));
 
   const cleaned = await cleanupWorktreeAuto(created.worktree_path, baseHead);
   assert.equal(cleaned.removed, true);
@@ -131,6 +131,32 @@ test("retains worktree with untracked, ignored, committed, or locked state; expl
   assert.match(refused.cleanup_error ?? "", /registered/i);
 });
 
+test("inspect fails closed as dirty when git status fails on corrupt index and never auto-removes", async (t) => {
+  const repo = createRepo(t);
+  const base = tempBase(t);
+  setWtBase(t, base);
+  const baseHead = git(repo, "rev-parse", "HEAD");
+
+  const corruptIndex = await createWorktree({ cwd: repo });
+  const wtGitDir = git(corruptIndex.worktree_path, "rev-parse", "--absolute-git-dir");
+  const indexPath = path.join(wtGitDir, "index");
+  const originalIndex = fs.readFileSync(indexPath);
+  fs.writeFileSync(indexPath, "not a valid git index");
+  try {
+    const inspected = await inspectWorktree(corruptIndex.worktree_path, baseHead);
+    assert.equal(inspected.dirty, true);
+    assert.equal(inspected.clean, false);
+    const failedInspect = await cleanupWorktreeAuto(corruptIndex.worktree_path, baseHead);
+    assert.equal(failedInspect.removed, false);
+    assert.equal(failedInspect.retained, true);
+    assert.equal(fs.existsSync(corruptIndex.worktree_path), true);
+  } finally {
+    fs.writeFileSync(indexPath, originalIndex);
+  }
+  const removed = await removeWorktreeExplicit(corruptIndex.worktree_path, repo);
+  assert.equal(removed.removed, true);
+});
+
 test("rejects submodules, missing base subdirectories, long paths, paths inside repo, and bad env base", async (t) => {
   const repo = createRepo(t);
   const base = tempBase(t);
@@ -148,6 +174,7 @@ test("rejects submodules, missing base subdirectories, long paths, paths inside 
   const cleanRepo = createRepo(t);
   setWtBase(t, path.join(cleanRepo, "inside-base"));
   await assert.rejects(createWorktree({ cwd: cleanRepo }), /outside the repository/i);
+  assert.equal(fs.existsSync(path.join(cleanRepo, "inside-base")), false);
 
   const longBase = path.join(base, "x".repeat(180));
   setWtBase(t, longBase);

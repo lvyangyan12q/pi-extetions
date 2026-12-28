@@ -29,6 +29,7 @@ type Task = {
   ended?: number;
   state: State;
   stopping?: "cancelled" | "timed_out";
+  stopPromise?: Promise<void>;
   code: number | null;
   log: string;
   bytes: number;
@@ -38,6 +39,7 @@ type Task = {
   fd?: number;
   logWriteFailed: boolean;
   notify: boolean;
+  notifyHeld: boolean;
   registered: boolean;
   deadline?: NodeJS.Timeout;
   drain?: NodeJS.Timeout;
@@ -47,7 +49,7 @@ function terminateTree(pid: number): Promise<void> {
   if (isWindows) {
     const exe = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
     return new Promise<void>((resolve, reject) => {
-      execFile(exe, ["/F", "/T", "/PID", String(pid)], { windowsHide: true, timeout: 2500 },
+      execFile(exe, ["/F", "/T", "/PID", String(pid)], { windowsHide: true, timeout: 8000 },
         (err) => err ? reject(err) : resolve());
     });
   }
@@ -103,7 +105,7 @@ function wakeWaiters(task: Task) {
   for (const wake of task.waiters) wake();
 }
 
-function clipUtf8(text: string, maxBytes: number) {
+export function clipUtf8(text: string, maxBytes: number) {
   const bytes = Buffer.from(text, "utf8");
   if (bytes.length <= maxBytes) return text;
   let end = maxBytes;
@@ -188,7 +190,15 @@ export class ShellTasks {
     const task = this.get(id);
     if (task.state !== "running") return false;
     task.notify = true;
+    task.notifyHeld = true;
     return true;
+  }
+
+  disarmNotify(id: string) {
+    const task = this.tasks.get(id);
+    if (!task) return;
+    task.notify = false;
+    task.notifyHeld = false;
   }
 
   async start(options: Launch): Promise<string> {
@@ -243,6 +253,7 @@ export class ShellTasks {
         fd,
         logWriteFailed: false,
         notify: false,
+        notifyHeld: false,
         registered: false,
       };
       fd = undefined; // Ownership moved to the task.
@@ -266,6 +277,7 @@ export class ShellTasks {
             closeTaskFd(current);
           }
         }
+        if (current.bytes >= LOG_LIMIT || remaining <= 0) closeTaskFd(current);
       };
       child.stdout.on("data", collect);
       child.stderr.on("data", collect);
@@ -299,6 +311,7 @@ export class ShellTasks {
           currentTask.error = currentTask.error ?? "Shell exited with open pipes; descendant cleanup cannot be confirmed";
           destroyChild(child);
         }, 1000);
+        currentTask.drain.unref?.();
       });
       child.once("close", (code, signal) => {
         if (!registered) return;
@@ -313,7 +326,8 @@ export class ShellTasks {
         if (signal && !currentTask.stopping) currentTask.error = currentTask.error ?? `Terminated by ${signal}`;
         wakeWaiters(currentTask);
         if (!this.closed) {
-          this.changed?.(summary(currentTask), currentTask.notify && currentTask.state !== "cancelled");
+          const shouldNotify = currentTask.notify && currentTask.state !== "cancelled";
+          this.changed?.(summary(currentTask), shouldNotify && !currentTask.notifyHeld);
         }
       });
       child.once("spawn", () => {
@@ -325,6 +339,7 @@ export class ShellTasks {
           currentTask.deadline = setTimeout(() => {
             void this.stop(currentTask, "timed_out");
           }, options.timeout * 1000);
+          currentTask.deadline.unref?.();
         }
         spawnSettled = true;
         resolveSpawn();
@@ -353,13 +368,20 @@ export class ShellTasks {
         destroyChild(task.child);
         cleanupTaskDir(task);
         if (task.ended === undefined) task.ended = Date.now();
-      } else if (fd !== undefined) {
-        closeSync(fd);
-      } else if (logDir) {
-        try {
-          rmSync(logDir, { recursive: true, force: true });
-        } catch {
-          // Best-effort cleanup.
+      } else {
+        if (fd !== undefined) {
+          try {
+            closeSync(fd);
+          } catch {
+            // Best-effort descriptor cleanup.
+          }
+        }
+        if (logDir) {
+          try {
+            rmSync(logDir, { recursive: true, force: true });
+          } catch {
+            // Best-effort cleanup.
+          }
         }
       }
       throw err;
@@ -368,15 +390,61 @@ export class ShellTasks {
     }
   }
 
-  async input(id: string, data: string, eof: boolean) {
+  async input(
+    id: string,
+    data: string,
+    eof: boolean,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
+  ) {
     const task = this.get(id);
     const stream = task.child.stdin;
     if (task.state !== "running" || task.stopping || !stream.writable || stream.writableEnded || stream.destroyed) {
       throw new Error("Task stdin is closed. Start with interactive: true.");
     }
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    const requestedTimeout = options?.timeoutMs;
+    const timeoutMs =
+      typeof requestedTimeout === "number" &&
+      Number.isFinite(requestedTimeout) &&
+      requestedTimeout > 0 &&
+      requestedTimeout <= 2147483647
+        ? requestedTimeout
+        : 5000;
     if (data) {
       await new Promise<void>((resolve, reject) => {
-        stream.write(data, (err) => err ? reject(err) : resolve());
+        let settled = false;
+        const finish = (done: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          done();
+        };
+        const timer = setTimeout(() => {
+          finish(() => reject(new Error(`stdin write timed out after ${timeoutMs}ms`)));
+        }, timeoutMs);
+        timer.unref?.();
+        const onAbort = () => {
+          finish(() => {
+            const error = new Error("stdin write aborted");
+            error.name = "AbortError";
+            reject(error);
+          });
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          stream.write(data, (err) => {
+            if (err) finish(() => reject(err));
+            else finish(resolve);
+          });
+        } catch (err) {
+          finish(() => reject(err));
+        }
       });
     }
     if (eof) stream.end();
@@ -385,53 +453,73 @@ export class ShellTasks {
 
   async wait(id: string, ms: number, signal?: AbortSignal) {
     const task = this.get(id);
-    signal?.throwIfAborted();
-    if (task.state === "running" && ms > 0) {
-      await new Promise<void>((resolve) => {
-        const wake = () => {
-          clearTimeout(timer);
-          task.waiters.delete(wake);
-          signal?.removeEventListener("abort", wake);
-          resolve();
-        };
-        const timer = setTimeout(wake, ms);
-        task.waiters.add(wake);
-        signal?.addEventListener("abort", wake, { once: true });
-      });
-      signal?.throwIfAborted();
-    }
-    return snapshot(task);
-  }
-
-  private async stop(task: Task, reason: "cancelled" | "timed_out") {
-    if (task.state !== "running" || task.stopping) return;
-    const child = task.child;
-    if (!child.pid) return;
-    task.stopping = reason;
     try {
-      await terminateTree(child.pid);
-    } catch {
-      if (task.state !== "running") return;
-      // A shell may have exited normally a moment before taskkill looked it up.
-      if (child.exitCode === null && child.signalCode === null) {
-        await new Promise((resolve) => setTimeout(resolve, 30));
+      signal?.throwIfAborted();
+      if (task.state === "running" && ms > 0) {
+        await new Promise<void>((resolve) => {
+          const wake = () => {
+            clearTimeout(timer);
+            task.waiters.delete(wake);
+            signal?.removeEventListener("abort", wake);
+            resolve();
+          };
+          const timer = setTimeout(wake, ms);
+          timer.unref?.();
+          task.waiters.add(wake);
+          signal?.addEventListener("abort", wake, { once: true });
+        });
+        signal?.throwIfAborted();
       }
-      if (task.state !== "running") return;
-      const exited = child.exitCode !== null || child.signalCode !== null;
-      if (!exited) {
-        task.error = task.error ?? "Tree termination failed; descendant cleanup cannot be confirmed";
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Fallback is best-effort after a failed tree kill.
+      return snapshot(task);
+    } finally {
+      if (task.notifyHeld) {
+        task.notifyHeld = false;
+        if (task.state !== "running") {
+          task.notify = false;
         }
       }
     }
-    if (child.exitCode !== null || child.signalCode !== null) {
-      clearTimeout(task.drain);
-      task.drain = undefined;
-      destroyChild(child);
+  }
+
+  private async stop(task: Task, reason: "cancelled" | "timed_out"): Promise<void> {
+    if (task.stopPromise) {
+      if (task.state === "running" && reason === "cancelled") task.stopping = "cancelled";
+      await task.stopPromise;
+      return;
     }
+    if (task.state !== "running" || !task.child.pid) return;
+    const child = task.child;
+    task.stopping = reason;
+    const run = async () => {
+      try {
+        await terminateTree(child.pid!);
+      } catch {
+        if (task.state !== "running") return;
+        // A shell may have exited normally a moment before taskkill looked it up.
+        if (child.exitCode === null && child.signalCode === null) {
+          await new Promise((resolve) => setTimeout(resolve, 30));
+        }
+        if (task.state !== "running") return;
+        const exited = child.exitCode !== null || child.signalCode !== null;
+        if (!exited) {
+          task.error = task.error ?? "Tree termination failed; descendant cleanup cannot be confirmed";
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Fallback is best-effort after a failed tree kill.
+          }
+        }
+      }
+      if (child.exitCode !== null || child.signalCode !== null) {
+        clearTimeout(task.drain);
+        task.drain = undefined;
+        destroyChild(child);
+      }
+    };
+    task.stopPromise = run().catch((error) => {
+      task.error = task.error ?? `Termination failed: ${String(error)}`;
+    });
+    await task.stopPromise;
   }
 
   async kill(id: string) {

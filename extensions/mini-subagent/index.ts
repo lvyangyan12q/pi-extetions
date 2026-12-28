@@ -51,6 +51,17 @@ function toolResult(data: Record<string, unknown>): any {
   };
 }
 
+export function activeFffPath(pi: ExtensionAPI): string | undefined {
+  const names = ["fffind", "ffgrep"];
+  const active = pi.getActiveTools();
+  if (!names.every((name) => active.includes(name))) return undefined;
+  const tools = pi.getAllTools();
+  const sources = names.map((name) => tools.find((tool) => tool.name === name)?.sourceInfo);
+  return sources.every((info) => info?.scope === "user" && info.origin === "package" &&
+    info.source === "npm:@ff-labs/pi-fff" && info.path === sources[0]?.path)
+    ? sources[0]?.path : undefined;
+}
+
 function parentSnapshot(pi: ExtensionAPI, ctx: ExtensionContext): ParentSnapshot {
   const model: ModelRef | undefined = ctx.model
     ? { provider: ctx.model.provider, id: ctx.model.id }
@@ -60,6 +71,7 @@ function parentSnapshot(pi: ExtensionAPI, ctx: ExtensionContext): ParentSnapshot
     model,
     thinkingLevel: ctx.thinkingLevel,
     settings: pi.getSettings() as ParentSnapshot["settings"],
+    fffPath: activeFffPath(pi),
     commands: pi.getCommands() as unknown as readonly GuardCommand[],
   };
 }
@@ -84,13 +96,40 @@ function agentLine(agent: Record<string, unknown>) {
   return parts.join(" ");
 }
 
+export function parseAgentsCommand(rawArgs: string) {
+  const raw = String(rawArgs ?? "");
+  const trimmedStart = raw.trimStart();
+  const firstWs = trimmedStart.search(/\s/);
+  const sub = (firstWs < 0 ? trimmedStart : trimmedStart.slice(0, firstWs)).toLowerCase() || "list";
+  const rest = firstWs < 0 ? "" : trimmedStart.slice(firstWs + 1);
+  if (sub === "send") {
+    const sendRest = rest.replace(/^\s+/, "");
+    const match = /^(\S+)(?:\s([\s\S]*))?$/.exec(sendRest);
+    return { sub, rest, id: match?.[1], message: match?.[2] ?? "", all: false, removeWorktree: false };
+  }
+  if (sub === "close" || sub === "close-all") {
+    const items = rest.trim().split(/\s+/).filter(Boolean);
+    const removeWorktree = items.includes("--remove-worktree");
+    if (sub === "close-all") {
+      return { sub, rest, id: undefined, message: undefined, all: true, removeWorktree };
+    }
+    return {
+      sub,
+      rest,
+      id: items[0],
+      message: undefined,
+      all: items[0]?.toLowerCase() === "all",
+      removeWorktree,
+    };
+  }
+  return { sub, rest, id: rest.trim().split(/\s+/)[0], message: undefined, all: false, removeWorktree: false };
+}
+
 export default function miniSubagentExtension(pi: ExtensionAPI): void {
   let manager: MiniSubagentManager | undefined;
   let uiCtx: ExtensionContext | undefined;
-  let activeCount = 0;
 
   const setStatus = (count: number) => {
-    activeCount = count;
     if (uiCtx?.hasUI) {
       uiCtx.ui.setStatus(STATUS_KEY, count > 0 ? `⏳ ${count} agents` : undefined);
     }
@@ -100,15 +139,19 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
     if (!manager) {
       manager = new MiniSubagentManager({
         sendFollowUp: (summary) => {
-          pi.sendMessage(
-            {
-              customType: "mini-subagent",
-              content: `[mini-subagent] ${JSON.stringify(summary)}. Use agent_status with agent_id to read details.`,
-              display: true,
-              details: summary,
-            },
-            { deliverAs: "followUp", triggerTurn: true },
-          );
+          try {
+            pi.sendMessage(
+              {
+                customType: "mini-subagent",
+                content: `[mini-subagent] ${JSON.stringify(summary)}. Use agent_status with agent_id to read details.`,
+                display: true,
+                details: summary,
+              },
+              { deliverAs: "followUp", triggerTurn: true },
+            );
+          } catch {
+            // Notification failures must not crash the parent session.
+          }
         },
         onActiveCountChange: (count) => setStatus(count),
       });
@@ -117,28 +160,32 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", async (_event, ctx) => {
-    uiCtx = ctx;
     const previous = manager;
     manager = undefined;
-    if (previous) await previous.shutdown().catch(() => undefined);
+    uiCtx = ctx;
     if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
-    activeCount = 0;
+    if (previous) {
+      previous.detachCallbacks();
+      await previous.shutdown().catch(() => undefined);
+    }
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
-    uiCtx = ctx;
     const current = manager;
     manager = undefined;
-    if (current) await current.shutdown().catch(() => undefined);
+    uiCtx = ctx;
     if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
-    activeCount = 0;
+    if (current) {
+      current.detachCallbacks();
+      await current.shutdown().catch(() => undefined);
+    }
   });
 
   pi.registerTool({
     name: "agent_spawn",
     label: "Agent spawn",
     description:
-      "Start an asynchronous in-process subagent. readonly uses read/grep/find/ls plus cc-safety-net; edit adds edit/write and the native foreground bash with shell-guard + cc-safety-net. Worktree isolation is available only for edit and is detached from baseHead, excluding uncommitted parent changes. Returns immediately with status starting.",
+      "Start an asynchronous in-process subagent. Both modes use read/grep/find/ls, optional fffind/ffgrep and cc-safety-net. Edit adds edit/write and native foreground bash with shell-guard. Worktree isolation is available only for edit and is detached from baseHead, excluding uncommitted parent changes. Returns immediately with status starting. Concurrency: max 4 active; edit+none is limited to 1 per Git repository or overlapping directory. For parallel edits in the same repo use isolation: \"worktree\" (max 2); for independent repos pass each repo's own cwd.",
     parameters: spawnSchema,
     async execute(_callId, params, _signal, _onUpdate, ctx) {
       uiCtx = ctx;
@@ -189,13 +236,13 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("agents", {
-    description: "Manage mini-subagents: /agents [list|show <id>|send <id> <text>|close <id> [--remove-worktree]|close-all]",
+    description: "Manage mini-subagents: /agents [list|show <id>|send <id> <text>|close <id> [--remove-worktree]|close all|close-all]",
     async handler(args, ctx) {
+      if (!ctx.hasUI) return;
       uiCtx = ctx;
       const instance = ensureManager();
-      const text = String(args ?? "").trim();
-      const parts = text ? text.split(/\s+/) : [];
-      const sub = (parts[0] ?? "list").toLowerCase();
+      const parsed = parseAgentsCommand(String(args ?? ""));
+      const { sub, id, message, all, removeWorktree } = parsed;
       try {
         if (sub === "list") {
           const result = await instance.status({});
@@ -204,7 +251,6 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
           return;
         }
         if (sub === "show") {
-          const id = parts[1];
           if (!id) throw new Error("Usage: /agents show <id>");
           const detail = await instance.details(id);
           const { result, log, diff_stat, ...summary } = detail as Record<string, unknown>;
@@ -216,28 +262,25 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
           return;
         }
         if (sub === "send") {
-          const id = parts[1];
-          const message = parts.slice(2).join(" ");
-          if (!id || !message) throw new Error("Usage: /agents send <id> <text>");
-          const result = await instance.send({ agent_id: id, message });
+          if (!id || !(message ?? "").trim()) throw new Error("Usage: /agents send <id> <text>");
+          const result = await instance.send({ agent_id: id, message: message ?? "" });
           ctx.ui.notify(agentLine(result), "info");
           return;
         }
-        if (sub === "close") {
-          const id = parts[1];
-          if (!id) throw new Error("Usage: /agents close <id> [--remove-worktree]");
-          const remove = parts.includes("--remove-worktree");
-          const result = await instance.close({ agent_id: id, remove_worktree: remove });
+        if (sub === "close" || sub === "close-all") {
+          if (all) {
+            if (removeWorktree) throw new Error("remove_worktree can only be used with a single agent_id");
+            const result = await instance.close({ agent_id: "all" });
+            const agents = (result as { agents?: Record<string, unknown>[] }).agents ?? [];
+            ctx.ui.notify(agents.length ? agents.map(agentLine).join("\n") : "No subagents", "info");
+            return;
+          }
+          if (!id) throw new Error("Usage: /agents close <id> [--remove-worktree]|close all");
+          const result = await instance.close({ agent_id: id, remove_worktree: removeWorktree });
           ctx.ui.notify(agentLine(result as Record<string, unknown>), "info");
           return;
         }
-        if (sub === "close-all") {
-          const result = await instance.close({ agent_id: "all" });
-          const agents = (result as { agents?: Record<string, unknown>[] }).agents ?? [];
-          ctx.ui.notify(agents.length ? agents.map(agentLine).join("\n") : "No subagents", "info");
-          return;
-        }
-        ctx.ui.notify("Usage: /agents [list|show <id>|send <id> <text>|close <id> [--remove-worktree]|close-all]", "warning");
+        ctx.ui.notify("Usage: /agents [list|show <id>|send <id> <text>|close <id> [--remove-worktree]|close all]", "warning");
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
       }

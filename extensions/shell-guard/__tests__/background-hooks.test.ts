@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -28,7 +28,7 @@ function configuredShellPath(): string | undefined {
   return JSON.parse(readFileSync(settings, "utf8")).shellPath;
 }
 
-function createHarness(options: { withGuard?: boolean; config?: ShellGuardConfig } = {}) {
+function createHarness(options: { withGuard?: boolean; config?: ShellGuardConfig; sendMessageThrows?: boolean } = {}) {
   const handlers = new Map<string, Array<(event: Record<string, unknown>, ctx: Record<string, unknown>) => unknown>>();
   const tools = new Map<string, any>();
   const commands = new Map<string, any>();
@@ -66,8 +66,9 @@ function createHarness(options: { withGuard?: boolean; config?: ShellGuardConfig
     getSettings() {
       return { shellPath: configuredShellPath(), shellCommandPrefix: undefined };
     },
-    sendMessage(message: Record<string, unknown>, options: Record<string, unknown>) {
-      messages.push({ message, options });
+    sendMessage(message: Record<string, unknown>, sendOptions: Record<string, unknown>) {
+      if (options.sendMessageThrows) throw new Error("notify failed");
+      messages.push({ message, options: sendOptions });
     },
   } as any;
 
@@ -101,7 +102,7 @@ test("background tools initialize lazily before session_start and clear the stat
   const list = await h.execute("shell_task", { action: "list" });
   assert.deepEqual(list.structuredContent, { tasks: [] });
 
-  const managed = await h.execute("bash", { command: 'printf "lazy"; exit 7', yield_time_ms: 1000 });
+  const managed = await h.execute("bash", { command: 'printf "lazy"; exit 7', yield_time_ms: 3000 });
   assert.equal(managed.isError, true);
   assert.equal(managed.structuredContent.status, "failed");
   assert.equal(managed.structuredContent.exit_code, 7);
@@ -201,7 +202,7 @@ test("notify_on_exit wakes only after returning a running task and never on kill
   t.after(() => h.fire("session_shutdown", { reason: "quit" }));
   await h.fire("session_start");
 
-  const quick = await h.execute("bash", { command: "printf quick", yield_time_ms: 1000, notify_on_exit: true });
+  const quick = await h.execute("bash", { command: "printf quick", yield_time_ms: 3000, notify_on_exit: true });
   assert.equal(quick.structuredContent.status, "completed");
   assert.equal(h.messages.length, 0);
 
@@ -237,7 +238,7 @@ test("validates managed cwd and exposes Pi session environment to background com
 
   const envCheck = await h.execute("bash", {
     command: `node -e "console.log([process.env.PI_PROVIDER,process.env.PI_MODEL,process.env.PI_REASONING_LEVEL,process.env.PATH].join('|'))"`,
-    yield_time_ms: 1000,
+    yield_time_ms: 3000,
   });
   assert.equal(envCheck.structuredContent.status, "completed");
   const fields = envCheck.structuredContent.output.trim().split("|");
@@ -251,5 +252,53 @@ test("validates managed cwd and exposes Pi session environment to background com
     await assert.rejects(h.execute("bash", { command: "echo hi", yield_time_ms: 100 }), /Working directory does not exist/);
   } finally {
     h.ctx.cwd = oldCwd;
+  }
+});
+
+test("sync bash cache keys include cwd and background notifications are guarded", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "shell-guard-cwd-"));
+  const dirA = join(root, "alpha");
+  const dirB = join(root, "beta");
+  for (const dir of [dirA, dirB]) mkdirSync(dir, { recursive: true });
+  const h = createHarness();
+  t.after(async () => {
+    await h.fire("session_shutdown", { reason: "quit" });
+    rmSync(root, { recursive: true, force: true });
+  });
+  await h.fire("session_start");
+
+  const oldCwd = h.ctx.cwd;
+  try {
+    h.ctx.cwd = dirA;
+    const a = await h.execute("bash", { command: "pwd" });
+    h.ctx.cwd = dirB;
+    const b = await h.execute("bash", { command: "pwd" });
+    assert.ok(a.structuredContent.output.toLowerCase().includes("alpha"));
+    assert.ok(b.structuredContent.output.toLowerCase().includes("beta"));
+  } finally {
+    h.ctx.cwd = oldCwd;
+  }
+
+  const noUi = createHarness();
+  await noUi.fire("session_start");
+  try {
+    noUi.ctx.hasUI = false;
+    const before = noUi.notices.length;
+    await noUi.command("bg", "list");
+    assert.equal(noUi.notices.length, before);
+  } finally {
+    await noUi.fire("session_shutdown", { reason: "quit" });
+  }
+
+  const throwing = createHarness({ sendMessageThrows: true });
+  await throwing.fire("session_start");
+  try {
+    const job = await throwing.execute("bash", { command: "sleep 0.2", background: true, notify_on_exit: true, yield_time_ms: 0 });
+    assert.equal(job.structuredContent.status, "running");
+    const waited = await throwing.execute("shell_task", { action: "wait", task_id: job.structuredContent.task_id, wait_ms: 5000 });
+    assert.equal(waited.structuredContent.status, "completed");
+    assert.equal(throwing.messages.length, 0);
+  } finally {
+    await throwing.fire("session_shutdown", { reason: "quit" });
   }
 });

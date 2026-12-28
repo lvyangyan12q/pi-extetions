@@ -27,11 +27,21 @@ test("index registers 4 tools and /agents, handles status bar cleanup, and rejec
     getSettings() {
       return { shellPath: "D:/software/Git/bin/bash.exe" };
     },
+    getActiveTools() { return []; },
     getCommands() {
       return [];
     },
     sendMessage() {},
   };
+  const sourceInfo = { path: "user/fff.ts", scope: "user", origin: "package", source: "npm:@ff-labs/pi-fff" };
+  const active = ["fffind", "ffgrep"];
+  const parent = { ...pi, getActiveTools: () => active, getAllTools: () => active.map((name) => ({ name, sourceInfo })) };
+  assert.equal(mod.activeFffPath(parent), sourceInfo.path);
+  sourceInfo.scope = "project";
+  assert.equal(mod.activeFffPath(parent), undefined);
+  sourceInfo.scope = "user";
+  active.pop();
+  assert.equal(mod.activeFffPath(parent), undefined);
   register(pi);
   assert.deepEqual([...tools.keys()].sort(), ["agent_close", "agent_send", "agent_spawn", "agent_status"]);
   assert.ok(commands.has("agents"));
@@ -52,6 +62,27 @@ test("index registers 4 tools and /agents, handles status bar cleanup, and rejec
   assert.deepEqual(list.structuredContent, { agents: [] });
   await commands.get("agents").handler("list", ctx);
   assert.equal(notifications.at(-1)?.text, "No subagents");
+  await commands.get("agents").handler("close all", ctx);
+  assert.equal(notifications.at(-1)?.text, "No subagents");
+  await commands.get("agents").handler("close-all", ctx);
+  assert.equal(notifications.at(-1)?.text, "No subagents");
+  await commands.get("agents").handler("close-all --remove-worktree", ctx);
+  assert.equal(notifications.at(-1)?.level, "error");
+  assert.match(notifications.at(-1)?.text ?? "", /single agent_id/);
+
+  const { parseAgentsCommand } = mod;
+  const send = parseAgentsCommand("send agent-1 line one\n  indented line\n");
+  assert.equal(send.sub, "send");
+  assert.equal(send.id, "agent-1");
+  assert.equal(send.message, "line one\n  indented line\n");
+  assert.equal(parseAgentsCommand("close all").all, true);
+  assert.equal(parseAgentsCommand("close-all --remove-worktree").removeWorktree, true);
+  assert.equal(parseAgentsCommand("close agent-1 --remove-worktree").removeWorktree, true);
+
+  // Non-UI context must be ignored safely by /agents.
+  const beforeNoUi = notifications.length;
+  await commands.get("agents").handler("list", { ...ctx, hasUI: false });
+  assert.equal(notifications.length, beforeNoUi);
 
   await assert.rejects(
     tools.get("agent_spawn").execute("call-2", { role: "x", prompt: "x", mode: "readonly", isolation: "worktree" }, undefined, undefined, ctx),
@@ -65,4 +96,39 @@ test("index registers 4 tools and /agents, handles status bar cleanup, and rejec
 
   for (const handler of handlers.get("session_shutdown") ?? []) await handler({ type: "session_shutdown", reason: "fork" }, ctx);
   assert.equal(statuses.at(-1), undefined);
+});
+
+test("index guards throwing sendMessage callbacks without crashing", async () => {
+  const mod = await loadExtensionModule("../index.ts");
+  const tools = new Map<string, any>();
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const pi: any = {
+    on(event: string, handler: any) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerTool(tool: any) { tools.set(tool.name, tool); },
+    registerCommand() {},
+    getSettings() { return { shellPath: "D:/software/Git/bin/bash.exe" }; },
+    getActiveTools() { return []; },
+    getCommands() { return []; },
+    sendMessage() { throw new Error("sendMessage boom"); },
+  };
+  mod.default(pi);
+  const ctx: any = {
+    cwd: os.tmpdir(),
+    hasUI: false,
+    model: { provider: "p", id: "m" },
+    thinkingLevel: "high",
+  };
+  const spawned = await tools.get("agent_spawn").execute("call-throw", { role: "r", prompt: "p", notify_on_exit: true }, undefined, undefined, ctx);
+  assert.equal(spawned.structuredContent.status, "starting");
+  for (let i = 0; i < 40; i++) {
+    const st = await tools.get("agent_status").execute("call-st", { agent_id: spawned.structuredContent.agent_id }, undefined, undefined, ctx);
+    if (st.structuredContent.status === "failed") break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  for (const handler of handlers.get("session_shutdown") ?? []) await handler({ type: "session_shutdown", reason: "quit" }, ctx);
 });

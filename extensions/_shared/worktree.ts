@@ -55,8 +55,9 @@ function runGit(cwd: string, args: string[], allowFailure = false): Promise<GitR
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   delete env.GIT_INDEX_FILE;
+  const fullArgs = args[0] === "-c" ? args : ["-c", "core.fsmonitor=false", ...args];
   return new Promise((resolve, reject) => {
-    execFile("git", args, {
+    execFile("git", fullArgs, {
       cwd,
       env,
       windowsHide: true,
@@ -75,9 +76,26 @@ function runGit(cwd: string, args: string[], allowFailure = false): Promise<GitR
   });
 }
 
-function comparablePath(p: string): string {
+function canonicalNativePath(p: string): string {
   const resolved = path.resolve(p);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const tail: string[] = [];
+  let current = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(current);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function comparablePath(p: string): string {
+  const canonical = canonicalNativePath(p);
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 function isInside(parent: string, child: string): boolean {
@@ -103,34 +121,44 @@ function worktreeBase(repoRoot: string, envVar: string = WORKTREE_ENV): string {
 }
 
 function checkCandidatePath(repoRoot: string, candidate: string) {
-  if (candidate.length > MAX_WORKTREE_PATH_LENGTH) {
-    throw new Error(`Worktree path is too long (${candidate.length} > ${MAX_WORKTREE_PATH_LENGTH}): ${candidate}`);
+  if (isInside(repoRoot, candidate)) {
+    throw new Error(`Worktree path must be outside the repository: ${candidate}`);
   }
-  const repoDrive = path.parse(path.resolve(repoRoot)).root.toLowerCase();
-  const candidateDrive = path.parse(candidate).root.toLowerCase();
+  const repoDrive = path.parse(canonicalNativePath(repoRoot)).root.toLowerCase();
+  const candidateDrive = path.parse(canonicalNativePath(candidate)).root.toLowerCase();
   if (!candidateDrive || repoDrive !== candidateDrive) {
     throw new Error(`Worktree path must be on the same drive as repository: ${candidate}`);
+  }
+  if (candidate.length > MAX_WORKTREE_PATH_LENGTH) {
+    throw new Error(`Worktree path is too long (${candidate.length} > ${MAX_WORKTREE_PATH_LENGTH}): ${candidate}`);
   }
 }
 
 async function allocateWorktreePath(repoRoot: string, envVar: string, explicitId?: string): Promise<{ id: string; worktreePath: string }> {
   const base = worktreeBase(repoRoot, envVar);
-  const realRepo = fs.realpathSync(repoRoot);
+  const previewId = explicitId ?? "000000";
+  if (!/^[a-z0-9]{6}$/i.test(previewId)) throw new Error(`Invalid worktree short id: ${previewId}`);
+  if (isInside(repoRoot, base)) {
+    throw new Error(`Worktree base directory must be outside the repository: ${base}`);
+  }
+  checkCandidatePath(repoRoot, path.join(base, previewId));
+
   let actualBase = base;
   try {
     fs.mkdirSync(base, { recursive: true });
+    fs.accessSync(base, fs.constants.W_OK);
     actualBase = fs.realpathSync(base);
   } catch (error) {
     throw new Error(`Cannot create worktree base directory ${base}: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (isInside(realRepo, actualBase)) {
+  if (isInside(repoRoot, actualBase)) {
     throw new Error(`Worktree base directory must be outside the repository: ${actualBase}`);
   }
   for (let attempt = 0; attempt < 12; attempt++) {
     const id = explicitId ?? newShortId();
     if (!/^[a-z0-9]{6}$/i.test(id)) throw new Error(`Invalid worktree short id: ${id}`);
     const worktreePath = path.join(actualBase, id);
-    checkCandidatePath(realRepo, worktreePath);
+    checkCandidatePath(repoRoot, worktreePath);
     if (!fs.existsSync(worktreePath)) return { id, worktreePath };
     if (explicitId) break;
   }
@@ -148,23 +176,36 @@ async function resolveRepoContext(requestedCwd: string): Promise<RepoContext> {
   if (!stat.isDirectory()) throw new Error(`Working directory is not a directory: ${requestedCwd}`);
   const realCwd = fs.realpathSync(absoluteCwd);
   const top = await runGit(realCwd, ["rev-parse", "--show-toplevel"]);
-  const repoRoot = fs.realpathSync(top.stdout.trim());
-  if (!isInside(repoRoot, realCwd)) {
+  const nativeTop = fs.realpathSync.native(top.stdout.trim());
+  const nativeCwd = fs.realpathSync.native(realCwd);
+  if (!isInside(nativeTop, nativeCwd)) {
     throw new Error(`Working directory is outside repository root: ${requestedCwd}`);
   }
-  const superproject = await runGit(repoRoot, ["rev-parse", "--show-superproject-working-tree"], true);
+  const superproject = await runGit(nativeTop, ["rev-parse", "--show-superproject-working-tree"], true);
   if (superproject.code === 0 && superproject.stdout.trim()) {
     throw new Error("Submodule repositories are not supported for worktree isolation");
   }
-  if (fs.existsSync(path.join(repoRoot, ".gitmodules"))) {
+  if (fs.existsSync(path.join(nativeTop, ".gitmodules"))) {
     throw new Error("Repositories with .gitmodules are not supported for worktree isolation");
   }
-  const staged = await runGit(repoRoot, ["ls-files", "--stage"]);
+  const staged = await runGit(nativeTop, ["ls-files", "--stage"]);
   if (staged.stdout.split(/\r?\n/).some((line) => /^160000\s/.test(line))) {
     throw new Error("Repositories with gitlink/submodule entries are not supported for worktree isolation");
   }
-  const relative = path.relative(repoRoot, realCwd);
-  return { repoRoot, relativeCwd: relative === "" ? "" : relative.split(path.sep).join("/") };
+  const relative = path.relative(nativeTop, nativeCwd);
+  const relativeCwd = relative === "" ? "" : relative.split(path.sep).join("/");
+  // Preserve caller's path representation (e.g., Windows 8.3 short path from fs.realpathSync)
+  // when walking up relativeCwd segments from realCwd resolves to the same repo root.
+  let repoRoot = nativeTop;
+  if (relativeCwd === "") {
+    if (isSamePath(realCwd, nativeTop)) repoRoot = realCwd;
+  } else {
+    const depth = relativeCwd.split("/").length;
+    let candidateRoot = realCwd;
+    for (let i = 0; i < depth; i++) candidateRoot = path.dirname(candidateRoot);
+    if (isSamePath(candidateRoot, nativeTop)) repoRoot = candidateRoot;
+  }
+  return { repoRoot, relativeCwd };
 }
 
 function parseWorktreeList(output: string): Array<{ path: string; locked: boolean; detached: boolean }> {
@@ -188,14 +229,17 @@ function parseWorktreeList(output: string): Array<{ path: string; locked: boolea
 }
 
 async function worktreeList(repoRoot: string): Promise<Array<{ path: string; locked: boolean; detached: boolean }>> {
-  const result = await runGit(repoRoot, ["worktree", "list", "--porcelain"], true);
-  if (result.code !== 0) return [];
+  const result = await runGit(repoRoot, ["worktree", "list", "--porcelain"]);
   return parseWorktreeList(result.stdout);
 }
 
 async function isRegistered(repoRoot: string, worktreePath: string): Promise<boolean> {
-  const list = await worktreeList(repoRoot);
-  return list.some((entry) => isSamePath(entry.path, worktreePath));
+  try {
+    const list = await worktreeList(repoRoot);
+    return list.some((entry) => isSamePath(entry.path, worktreePath));
+  } catch {
+    return false;
+  }
 }
 
 async function commonRepoRoot(wtPath: string): Promise<string> {
@@ -231,17 +275,25 @@ async function inspectWorktreeInternal(wtPath: string, baseHead?: string): Promi
   const head = (await runGit(wtPath, ["rev-parse", "HEAD"])).stdout.trim();
   const base = baseHead ?? head;
   const symbolic = await runGit(wtPath, ["symbolic-ref", "-q", "HEAD"], true);
-  const status = await runGit(wtPath, ["status", "--porcelain=v1", "--ignored=matching"], true);
-  const statusAll = await runGit(wtPath, ["status", "--porcelain=v1", "--untracked-files=all"], true);
+  const status = await runGit(
+    wtPath,
+    ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"],
+    true,
+  );
   const diff = await runGit(wtPath, ["diff", "--stat", base], true);
-  const untracked = statusAll.stdout
-    .split(/\r?\n/)
+  const statusLines = status.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+  const untracked = statusLines
     .filter((line) => line.startsWith("?? "))
     .map((line) => line.slice(3));
-  const list = await worktreeList(repoRoot);
+  let list: Array<{ path: string; locked: boolean; detached: boolean }> = [];
+  try {
+    list = await worktreeList(repoRoot);
+  } catch {
+    list = [];
+  }
   const registeredEntry = list.find((entry) => isSamePath(entry.path, realPath));
   const inProgress = await hasInProgressOperation(wtPath);
-  const dirty = status.code !== 0 || status.stdout.trim().length > 0;
+  const dirty = status.code !== 0 || diff.code !== 0 || statusLines.length > 0;
   const detached = symbolic.code !== 0;
   const locked = registeredEntry?.locked ?? false;
   const registered = registeredEntry !== undefined;
@@ -286,7 +338,7 @@ export async function createWorktree(options: { cwd: string; envVar?: string }):
 
   let added = false;
   try {
-    await runGit(context.repoRoot, ["-c", "core.fsmonitor=false", "worktree", "add", "--detach", worktreePath, baseHead]);
+    await runGit(context.repoRoot, ["worktree", "add", "--detach", worktreePath, baseHead]);
     added = true;
     const worktreeConfig = await runGit(context.repoRoot, ["config", "--bool", "--get", "extensions.worktreeConfig"], true);
     if (worktreeConfig.code === 0 && worktreeConfig.stdout.trim() === "true") {
@@ -314,8 +366,15 @@ export async function createWorktree(options: { cwd: string; envVar?: string }):
       id,
     };
   } catch (error) {
-    if (added) await rollbackCreatedWorktree(context.repoRoot, worktreePath);
-    else if (fs.existsSync(worktreePath)) await rollbackCreatedWorktree(context.repoRoot, worktreePath);
+    if (added) {
+      await rollbackCreatedWorktree(context.repoRoot, worktreePath);
+    } else {
+      try {
+        if (fs.existsSync(worktreePath)) fs.rmdirSync(worktreePath);
+      } catch {
+        // Only an empty directory may be removed.
+      }
+    }
     throw error;
   }
 }
@@ -400,16 +459,13 @@ export async function removeWorktreeExplicit(worktreePath: string, repoRoot?: st
   } catch {
     // Registration is still verified below; status metadata is optional for explicit removal.
   }
-  const list = await worktreeList(root);
-  const registered = list.some((entry) => {
-    let realEntry: string;
-    try {
-      realEntry = fs.realpathSync(entry.path);
-    } catch {
-      realEntry = path.resolve(entry.path);
-    }
-    return isSamePath(realEntry, realWorktreePath);
-  });
+  let list: Array<{ path: string; locked: boolean; detached: boolean }>;
+  try {
+    list = await worktreeList(root);
+  } catch (error) {
+    return { removed: false, retained: true, cleanup_error: error instanceof Error ? error.message : String(error), info };
+  }
+  const registered = list.some((entry) => isSamePath(entry.path, realWorktreePath));
   if (!registered) {
     return { removed: false, retained: true, cleanup_error: `Worktree is not registered: ${worktreePath}`, info };
   }

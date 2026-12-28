@@ -25,6 +25,7 @@
 - **不做重编排框架**：不做 `mission`、`lane`、`fleet`、`workflow`、`schedule`、`watchdog`、独立 `wait` 工具、同步 spawn、自动 merge / 自动 commit。
 - **禁止递归套娃**：子会话工具表硬排除 `agent_*`，深度锁死为 1。
 - **首版不加载 `pi-fff`**：沿用 Pi 原生 `grep`/`find`，避免每个子会话重复建内存索引与管理索引寿命。
+  - **2026-12-28 调整**：父会话已启用 `fffind`/`ffgrep` 时，子会话也只加载受信任的 FFF 扩展并在自己的 cwd 建立索引，避免 worktree 复用父索引；保留原生工具回退。父会话未启用 FFF 时行为不变。
 
 ---
 
@@ -83,7 +84,7 @@ stateDiagram-v2
 - **占槽态**：`starting`、`running`、`closing` 三态均占用并发槽；进入终态 `completed` / `failed` / `timed_out` / `closed` 后立即释放并发槽。
 - **并发配额**：
   - 全局活跃上限：**≤ 4** 个；
-  - `edit` + `isolation: "none"`（主仓原地编辑）：**≤ 1** 个（同时提醒父会话避开其修改文件）；
+  - `edit` + `isolation: "none"`（原地编辑）：同一 Git 仓库或重叠目录内 **≤ 1** 个（同时提醒父会话避开其修改文件）；不同仓库/互不重叠目录可并行（各自传入独立 `cwd` 并共享全局 ≤ 4 上限）；同仓并行编辑请改用 `isolation: "worktree"`；
   - `edit` + `isolation: "worktree"`：**≤ 2** 个（计入总上限 4）；
   - `readonly` + `isolation: "worktree"`：**直接报错拒绝**（只读无需建树）。
 - **取消宽限与 `closing` 态**：`agent_close` 发起 `abort()` 后等待有限宽限期；若子工具或 Windows 子进程超时未退出，状态保持 `closing` 并继续占槽，绝不谎报 `closed`，待后台真正收尾后再转 `closed` 释放槽位。
@@ -147,8 +148,8 @@ stateDiagram-v2
    ```
    - **模型解析规则**：`spawn` 时快照父会话当前模型和有效 thinking；允许按次覆盖；若换了模型但未传 `thinking`，采用目标模型的 Pi 配置与 SDK 默认值；在子 registry 中严格解析，模型不存在或缺少认证直接报错，**禁止静默降级**；返回值包含实际生效的 `model`、`thinking`、以及 `worktree_path`/`base_head`（若启用）。
    - **只读与编辑工具表**：
-     - `readonly`：`["read", "grep", "find", "ls"]`（`git status`/`git diff` 由父会话提供或显式交给 `edit`）。
-     - `edit`：`["read", "edit", "write", "bash", "grep", "find", "ls"]`（`bash` 为 SDK 原生前台覆盖版）。
+     - `readonly`：`["read", "grep", "find", "ls"]`（有受信任 FFF 时另加 `fffind`、`ffgrep`；`git status`/`git diff` 由父会话提供或显式交给 `edit`）。
+     - `edit`：`["read", "edit", "write", "bash", "grep", "find", "ls"]`（`bash` 为 SDK 原生前台覆盖版；有受信任 FFF 时另加 `fffind`、`ffgrep`）。
 
 2. **`agent_status`**
    ```ts

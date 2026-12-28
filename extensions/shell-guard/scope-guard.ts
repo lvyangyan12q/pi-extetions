@@ -1,5 +1,6 @@
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import type { ShellGuardConfig } from "./config.ts";
+import { getCompiledPatterns, type ShellGuardConfig } from "./config.ts";
 
 export type ShellKind = "bash" | "powershell";
 
@@ -28,7 +29,7 @@ interface PendingHeredoc {
 }
 
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const SHELL_WRAPPERS = new Set(["command", "builtin", "nohup", "time", "sudo"]);
+const SHELL_WRAPPERS = new Set(["command", "builtin", "exec", "nohup", "time", "sudo"]);
 const PIPE_FILTER_COMMANDS = new Set([
   "head",
   "tail",
@@ -48,6 +49,37 @@ const PIPE_FILTER_COMMANDS = new Set([
   "ft",
   "out-string",
 ]);
+
+function stripPowerShellInlineComment(line: string): string {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const next = line[i + 1];
+    if (quote === "'") {
+      if (ch === "'" && next === "'") i++;
+      else if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "`" && next !== undefined) i++;
+      else if (ch === '"' && next === '"') i++;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "`" && next !== undefined) {
+      i++;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /[\s;(|&,{})"']/.test(line[i - 1]))) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
 
 /**
  * Strip heredoc (`<<EOF ... EOF`) and PowerShell here-string (`@" ... "@`, `@' ... '@`) bodies
@@ -80,13 +112,16 @@ function stripHereBodies(command: string, shell: ShellKind): string {
     }
 
     if (shell === "powershell") {
-      const marker = /(?:^|[\s=,(|;])@(["'])\s*$/.exec(line);
+      // Strip unquoted PowerShell comments (full-line and inline) before here-string detection
+      // so `# @"` or `Write-Output ok # @"` is never mistaken for a here-string opener.
+      const effectiveLine = stripPowerShellInlineComment(line);
+      const marker = /(?:^|[\s=,(|;])@(["'])\s*$/.exec(effectiveLine);
       if (marker) {
         psHereEnd = marker[1] === '"' ? '"@' : "'@";
         // Keep a balanced placeholder so the next command is parsed outside quotes.
-        out.push(line.trimEnd().slice(0, -2) + "''");
+        out.push(effectiveLine.trimEnd().slice(0, -2) + "''");
       } else {
-        out.push(line);
+        out.push(effectiveLine);
       }
       continue;
     }
@@ -107,6 +142,11 @@ function stripHereBodies(command: string, shell: ShellKind): string {
         } else if (ch === '"') {
           quote = null;
         }
+        continue;
+      }
+      if (ch === "\\" && i + 1 < line.length) {
+        // Bash backslash escapes the next character, including an escaped heredoc opener such as `\<<EOF`.
+        i++;
         continue;
       }
       if (ch === "'" || ch === '"') {
@@ -247,7 +287,19 @@ export function splitShellSegments(command: string, shell: ShellKind = "bash"): 
       if (
         shell === "bash" &&
         !isWindowsPathBuf &&
-        (next === " " || next === "\t" || next === "'" || next === '"' || next === ";" || next === "|")
+        (
+          next === " " ||
+          next === "\t" ||
+          next === "'" ||
+          next === '"' ||
+          next === ";" ||
+          next === "|" ||
+          next === "(" ||
+          next === ")" ||
+          next === "{" ||
+          next === "}" ||
+          next === "&"
+        )
       ) {
         buf += next;
         inToken = true;
@@ -259,6 +311,61 @@ export function splitShellSegments(command: string, shell: ShellKind = "bash"): 
       continue;
     }
 
+    if (ch === "$" && next === "(") {
+      flushSegment();
+      i++;
+      continue;
+    }
+
+    if (ch === "(" || ch === ")") {
+      flushSegment();
+      continue;
+    }
+
+    if (ch === "{") {
+      if (shell === "bash") {
+        // Bash `{` is a grouping reserved word only when standalone (followed by whitespace/newline/EOF).
+        if (buf.length === 0 && (next === undefined || next === " " || next === "\t" || next === "\n" || next === "\r")) {
+          flushSegment();
+          continue;
+        }
+      } else if (!buf.endsWith("$") && !(buf.length === 0 && next === "}")) {
+        // PowerShell script block `{ ... }` (even without adjacent whitespace); preserve `${VAR}` and `{}`.
+        flushSegment();
+        continue;
+      }
+    }
+
+    if (ch === "}") {
+      if (shell === "bash") {
+        // Bash `}` is a grouping terminator only when standalone and followed by whitespace/operator/EOF.
+        if (
+          buf.length === 0 &&
+          (
+            next === undefined ||
+            next === " " ||
+            next === "\t" ||
+            next === "\n" ||
+            next === "\r" ||
+            next === ";" ||
+            next === "|" ||
+            next === "&" ||
+            next === ")"
+          )
+        ) {
+          flushSegment();
+          continue;
+        }
+      } else {
+        const lastVarOpen = buf.lastIndexOf("${");
+        const hasUnclosedVarBrace = lastVarOpen >= 0 && buf.indexOf("}", lastVarOpen + 2) < 0;
+        if (buf !== "{" && !hasUnclosedVarBrace) {
+          flushSegment();
+          continue;
+        }
+      }
+    }
+
     if (ch === "\n" || ch === "\r" || ch === ";") {
       flushSegment();
       continue;
@@ -267,6 +374,11 @@ export function splitShellSegments(command: string, shell: ShellKind = "bash"): 
     if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
       flushSegment();
       i++;
+      continue;
+    }
+
+    if (shell === "bash" && ch === "&" && cleaned[i - 1] !== ">" && cleaned[i - 1] !== "<" && next !== ">") {
+      flushSegment();
       continue;
     }
 
@@ -288,26 +400,30 @@ export function splitShellSegments(command: string, shell: ShellKind = "bash"): 
   return segments;
 }
 
+const HOME_ANCHORS = [
+  "~",
+  "$home",
+  "${home}",
+  "%userprofile%",
+  "$env:userprofile",
+  "${env:userprofile}",
+] as const;
+
 function isHomeAnchor(lower: string): boolean {
-  return (
-    lower === "~" ||
-    lower.startsWith("~/") ||
-    lower === "$home" ||
-    lower.startsWith("$home/") ||
-    lower === "${home}" ||
-    lower.startsWith("${home}/") ||
-    lower === "%userprofile%" ||
-    lower.startsWith("%userprofile%/") ||
-    lower === "$env:userprofile" ||
-    lower.startsWith("$env:userprofile/")
-  );
+  return HOME_ANCHORS.some((anchor) => lower === anchor || lower.startsWith(`${anchor}/`));
 }
 
 /** Lexically normalize slashes, `.` and `..` segments for POSIX and Windows paths. */
 export function normalizePathToken(raw: string): string {
-  let p = raw.trim().replace(/\\/g, "/");
+  let p = raw.trim().replace(/^[\\/]{2}[?.][\\/]/, "");
+  p = p.replace(/\\/g, "/");
   if (p === "") return "";
   p = p.replace(/\/+/g, "/");
+
+  // Treat a bare trailing wildcard as its parent root (`/*`, `C:\\*`, `/c/*`, `~/*`).
+  if (p === "/*") p = "/";
+  else if (/^[A-Za-z]:\/\*$/.test(p)) p = p.slice(0, 2);
+  else p = p.replace(/\/\*$/, "");
 
   const lower = p.toLowerCase();
   if (isHomeAnchor(lower)) {
@@ -356,11 +472,13 @@ function collapseRelativeParts(rest: string, anchoredAtRoot: boolean): string {
 
 /** Resolve a target path against virtualCwd when relative, then lexically normalize. */
 function resolveTargetPath(rawTarget: string, virtualCwd: string | null): string {
-  const trimmed = rawTarget.trim().replace(/\\/g, "/");
-  const lower = trimmed.toLowerCase();
+  const trimmed = rawTarget.trim();
+  const normalizedSlash = trimmed.replace(/\\/g, "/");
+  const lower = normalizedSlash.toLowerCase();
   if (
-    trimmed.startsWith("/") ||
+    normalizedSlash.startsWith("/") ||
     /^[a-z]:/i.test(trimmed) ||
+    /^[\\/]{2}[?.][\\/]/.test(trimmed) ||
     isHomeAnchor(lower)
   ) {
     return normalizePathToken(trimmed);
@@ -377,46 +495,66 @@ function resolveTargetPath(rawTarget: string, virtualCwd: string | null): string
 const homePath = normalizePathToken(homedir());
 const gitBashHome = homePath.replace(/^([A-Za-z]):\//, "/$1/");
 
-/** Check whether a path refers to a broad filesystem/drive/home root. */
-export function isBroadRootPath(rawTarget: string, virtualCwd: string | null, allowRoots: string[]): boolean {
-  const target = resolveTargetPath(rawTarget, virtualCwd);
+function expandHomeAnchor(target: string): string {
+  const lower = target.toLowerCase();
+  for (const anchor of HOME_ANCHORS) {
+    if (lower === anchor) return homePath;
+    if (lower.startsWith(`${anchor}/`)) {
+      return normalizePathToken(`${homePath}/${target.slice(anchor.length + 1)}`);
+    }
+  }
+  return target;
+}
+
+function isHomeOrAncestor(target: string, home: string): boolean {
+  const t = target.toLowerCase();
+  const h = home.toLowerCase();
+  if (!t) return false;
+  if (t === h) return true;
+  return h.startsWith(t.endsWith("/") ? t : `${t}/`);
+}
+
+function nativePath(target: string): string {
+  return process.platform === "win32" ? target.replace(/^\/(?:mnt\/)?([a-z])\//i, "$1:/") : target;
+}
+
+/** Only find and recursive grep need the additional Git root check. */
+export function isBroadRootPath(rawTarget: string, virtualCwd: string | null, allowRoots: string[], includeGit = false): boolean {
+  const target = resolveTargetPath(includeGit && (rawTarget === "$PWD" || rawTarget === "${PWD}") ? "." : rawTarget, virtualCwd);
   if (target === "" || target === ".") return false;
 
   const lower = target.toLowerCase();
   for (const allowed of allowRoots) {
-    if (normalizePathToken(allowed).toLowerCase() === lower) {
+    if (nativePath(normalizePathToken(allowed).toLowerCase()) === nativePath(lower)) {
       return false;
     }
   }
 
-  if (process.platform === "win32") {
-    if (lower === homePath.toLowerCase() || lower === gitBashHome.toLowerCase()) return true;
-  } else if (target === homePath) {
-    return true;
+  const expanded = expandHomeAnchor(target);
+  for (const candidate of [target, expanded]) {
+    if (isHomeOrAncestor(candidate, homePath)) return true;
+    if (isHomeOrAncestor(candidate, gitBashHome)) return true;
   }
   if (lower === "/") return true;
   if (/^\/[a-z]$/.test(lower)) return true;
   if (/^\/mnt\/[a-z]$/.test(lower)) return true;
   if (/^[a-z]:$/.test(lower)) return true;
-  if (
-    lower === "~" ||
-    lower === "$home" ||
-    lower === "${home}" ||
-    lower === "%userprofile%" ||
-    lower === "$env:userprofile"
-  ) {
+  if ((HOME_ANCHORS as readonly string[]).includes(lower)) {
     return true;
   }
 
-  return false;
+  // A worktree has a .git file instead of a directory. No Git process or tree walk required.
+  return includeGit && existsSync(`${nativePath(expanded)}/.git`);
 }
 
 /** Strip leading env assignments (`FOO=1`), PowerShell call operator (`&`), and wrappers. */
-function unwrapCommandTokens(tokens: Token[], shell: ShellKind): Token[] {
+export function unwrapCommandTokens(tokens: Token[], shell: ShellKind): Token[] {
+  const queue = [...tokens];
   let i = 0;
-  while (i < tokens.length) {
-    const t = tokens[i];
-    if (shell === "powershell" && !t.quoted && (t.text === "&" || (t.text === "." && i + 1 < tokens.length))) {
+  let splitExpansions = 0;
+  while (i < queue.length) {
+    const t = queue[i];
+    if (shell === "powershell" && !t.quoted && (t.text === "&" || (t.text === "." && i + 1 < queue.length))) {
       i++;
       continue;
     }
@@ -427,44 +565,91 @@ function unwrapCommandTokens(tokens: Token[], shell: ShellKind): Token[] {
     const lower = t.text.toLowerCase();
     if (SHELL_WRAPPERS.has(lower)) {
       i++;
+      if (lower === "exec") {
+        while (i < queue.length && queue[i].text.startsWith("-")) {
+          const flag = queue[i].text;
+          i++;
+          if ((flag === "-a" || flag === "--argv0") && i < queue.length) i++;
+        }
+      }
       continue;
     }
     if (lower === "env") {
       i++;
-      while (i < tokens.length && (tokens[i].text.startsWith("-") || ENV_ASSIGN_RE.test(tokens[i].text))) {
+      while (i < queue.length) {
+        const text = queue[i].text;
+        if (!text.startsWith("-") && !ENV_ASSIGN_RE.test(text)) break;
         i++;
+        if (text === "--") break;
+        if (text === "-u" || text === "--unset" || text === "-C" || text === "--chdir") {
+          if (i < queue.length) i++;
+          continue;
+        }
+        // GNU `env -S STRING` / `-SSTRING` / `--split-string=STRING` executes STRING itself; tokenize and splice it back.
+        const attachedSplit = /^-[i0v]*S(.*)$/.exec(text);
+        if (
+          (attachedSplit !== null || text === "--split-string" || text.startsWith("--split-string=")) &&
+          splitExpansions < 8
+        ) {
+          let splitArg: string | undefined;
+          if (text.startsWith("--split-string=")) {
+            splitArg = text.slice("--split-string=".length);
+          } else if (attachedSplit && attachedSplit[1].length > 0) {
+            splitArg = attachedSplit[1];
+          } else if (i < queue.length) {
+            splitArg = queue[i].text;
+            i++;
+          }
+          if (splitArg) {
+            const expanded = splitShellSegments(splitArg, shell).flat();
+            if (expanded.length > 0) {
+              queue.splice(i, 0, ...expanded);
+              splitExpansions++;
+            }
+          }
+          continue;
+        }
       }
       continue;
     }
     if (lower === "timeout") {
       i++;
-      while (i < tokens.length && tokens[i].text.startsWith("-")) {
-        const flag = tokens[i].text;
+      while (i < queue.length && queue[i].text.startsWith("-")) {
+        const flag = queue[i].text;
         i++;
-        if ((flag === "-k" || flag === "-s" || flag === "--kill-after" || flag === "--signal") && i < tokens.length) {
+        if ((flag === "-k" || flag === "-s" || flag === "--kill-after" || flag === "--signal") && i < queue.length) {
           i++;
         }
       }
-      if (i < tokens.length) i++;
+      if (i < queue.length) i++;
       continue;
     }
     if (lower === "nice") {
       i++;
-      if (i < tokens.length && (tokens[i].text === "-n" || tokens[i].text === "--adjustment")) {
-        i += 2;
+      while (i < queue.length && queue[i].text.startsWith("-")) {
+        const flag = queue[i].text;
+        if (flag === "--") {
+          i++;
+          break;
+        }
+        if (flag === "-n" || flag === "--adjustment") {
+          i += 2;
+          continue;
+        }
+        i++;
       }
       continue;
     }
     break;
   }
-  return tokens.slice(i);
+  return queue.slice(i);
 }
 
-function baseCommandName(raw: string): string {
+export function baseCommandName(raw: string): string {
   const normalized = raw.replace(/\\/g, "/");
   const idx = normalized.lastIndexOf("/");
   const base = idx >= 0 ? normalized.slice(idx + 1) : normalized;
-  return base.toLowerCase().replace(/\.exe$/, "");
+  return base.toLowerCase().replace(/\.(?:exe|cmd|bat)$/, "");
 }
 
 function parseNonNegativeInt(raw: string | undefined): number | null {
@@ -479,12 +664,27 @@ function buildBlockReason(rule: string, matchedTarget: string, guidance: string)
     rule,
     matchedTarget,
     reason:
-      `[shell-guard:${rule}] 已拦截无边界全盘/根目录递归扫描（目标路径: "${matchedTarget}"）。\n` +
+      `[shell-guard:${rule}] 已拦截无边界递归扫描（目标路径: "${matchedTarget}"）。\n` +
       `建议：${guidance}`,
   };
 }
 
+function searchArgs(args: Token[]): Token[] {
+  // Redirects are not paths. In particular, grep -r pattern 2>/dev/null still searches cwd.
+  const result: Token[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const { text, quoted } = args[i];
+    if (!quoted && /^(?:\d*|&)[<>]/.test(text)) {
+      if (/^(?:\d*|&)(?:>>?|<)$/.test(text)) i++;
+      continue;
+    }
+    result.push(args[i]);
+  }
+  return result;
+}
+
 function checkPosixFind(args: Token[], virtualCwd: string | null, config: ShellGuardConfig): ScopeGuardDecision {
+  args = searchArgs(args);
   const maxAllowed = config.scopeGuard.maxAllowedFindDepth;
   const paths: string[] = [];
   let inPaths = true;
@@ -510,9 +710,7 @@ function checkPosixFind(args: Token[], virtualCwd: string | null, config: ShellG
 
     if (text === "-maxdepth") {
       const depth = parseNonNegativeInt(args[i + 1]?.text);
-      if (depth !== null && depth <= maxAllowed) {
-        boundedDepth = true;
-      }
+      boundedDepth = depth !== null && depth <= maxAllowed;
       i++;
     }
   }
@@ -521,11 +719,11 @@ function checkPosixFind(args: Token[], virtualCwd: string | null, config: ShellG
 
   const targets = paths.length > 0 ? paths : ["."];
   for (const target of targets) {
-    if (isBroadRootPath(target, virtualCwd, config.scopeGuard.allowRoots)) {
+    if (isBroadRootPath(target, virtualCwd, config.scopeGuard.allowRoots, true)) {
       return buildBlockReason(
         "unbounded-find",
         target,
-        `请先读取项目配置文件（如 .claude/settings.local.json、pom.xml）确认精确目录，将搜索路径缩小到具体子目录（如本地仓库路径），加 -maxdepth ${maxAllowed}，或改用 Pi 原生 find / grep 工具。`,
+        `请优先用文件查询工具，或指定子目录，或加 -maxdepth ${maxAllowed}。`,
       );
     }
   }
@@ -534,20 +732,13 @@ function checkPosixFind(args: Token[], virtualCwd: string | null, config: ShellG
 }
 
 function checkPosixGrep(args: Token[], virtualCwd: string | null, config: ShellGuardConfig): ScopeGuardDecision {
+  args = searchArgs(args);
   let recursive = false;
   let hasExplicitPattern = false;
   const positionals: string[] = [];
   let afterDoubleDash = false;
 
   const VALUE_FLAGS = new Set([
-    "-e",
-    "-f",
-    "-m",
-    "-A",
-    "-B",
-    "-C",
-    "-d",
-    "-D",
     "--regexp",
     "--file",
     "--max-count",
@@ -555,7 +746,6 @@ function checkPosixGrep(args: Token[], virtualCwd: string | null, config: ShellG
     "--exclude",
     "--exclude-dir",
     "--exclude-from",
-    "--directories",
     "--devices",
   ]);
 
@@ -566,26 +756,55 @@ function checkPosixGrep(args: Token[], virtualCwd: string | null, config: ShellG
       continue;
     }
     if (!afterDoubleDash && text.startsWith("-") && text !== "-") {
-      if (text === "-r" || text === "-R" || text === "--recursive" || text === "--dereference-recursive") {
-        recursive = true;
+      if (text.startsWith("--")) {
+        if (text === "--recursive" || text === "--dereference-recursive" || text === "--directories=recurse") {
+          recursive = true;
+          continue;
+        }
+        if (text === "--directories") {
+          if (args[++i]?.text === "recurse") recursive = true;
+          continue;
+        }
+        if (text === "--regexp" || text === "--file") {
+          hasExplicitPattern = true;
+          i++;
+          continue;
+        }
+        if (text.startsWith("--regexp=") || text.startsWith("--file=")) {
+          hasExplicitPattern = true;
+          continue;
+        }
+        if (VALUE_FLAGS.has(text)) {
+          i++;
+          continue;
+        }
         continue;
       }
-      if (!text.startsWith("--") && /^-[A-Za-z]*[rR][A-Za-z]*$/.test(text)) {
-        recursive = true;
-        continue;
-      }
-      if (text === "-e" || text === "-f" || text === "--regexp" || text === "--file") {
-        hasExplicitPattern = true;
-        i++;
-        continue;
-      }
-      if (text.startsWith("--regexp=") || text.startsWith("--file=")) {
-        hasExplicitPattern = true;
-        continue;
-      }
-      if (VALUE_FLAGS.has(text)) {
-        i++;
-        continue;
+      // Parse clustered short flags (`-rn`, `-ePATTERN`, `-rePATTERN`) so an attached
+      // pattern that contains `r`/`R` is not mistaken for the recursive flag.
+      let k = 1;
+      while (k < text.length) {
+        const ch = text[k];
+        if (ch === "r" || ch === "R") {
+          recursive = true;
+          k++;
+          continue;
+        }
+        if (ch === "e" || ch === "f") {
+          hasExplicitPattern = true;
+          if (k === text.length - 1) i++;
+          break;
+        }
+        if (ch === "d") {
+          const action = text.slice(k + 1) || args[++i]?.text;
+          if (action === "recurse") recursive = true;
+          break;
+        }
+        if ("mABCD".includes(ch)) {
+          if (k === text.length - 1) i++;
+          break;
+        }
+        k++;
       }
       continue;
     }
@@ -598,11 +817,11 @@ function checkPosixGrep(args: Token[], virtualCwd: string | null, config: ShellG
   const targets = pathArgs.length > 0 ? pathArgs : ["."];
 
   for (const target of targets) {
-    if (isBroadRootPath(target, virtualCwd, config.scopeGuard.allowRoots)) {
+    if (isBroadRootPath(target, virtualCwd, config.scopeGuard.allowRoots, true)) {
       return buildBlockReason(
         "unbounded-grep",
         target,
-        "请将搜索目录限定到具体项目或模块路径，或改用 Pi 原生 grep / find 工具。",
+        "请优先用内容查询工具，或将搜索限定到具体子目录。",
       );
     }
   }
@@ -611,6 +830,7 @@ function checkPosixGrep(args: Token[], virtualCwd: string | null, config: ShellG
 }
 
 function checkPosixRg(args: Token[], virtualCwd: string | null, config: ShellGuardConfig): ScopeGuardDecision {
+  args = searchArgs(args);
   const maxAllowed = config.scopeGuard.maxAllowedFindDepth;
   let boundedDepth = false;
   let hasExplicitPattern = false;
@@ -619,16 +839,6 @@ function checkPosixRg(args: Token[], virtualCwd: string | null, config: ShellGua
   let afterDoubleDash = false;
 
   const VALUE_FLAGS = new Set([
-    "-e",
-    "-f",
-    "-g",
-    "-t",
-    "-T",
-    "-A",
-    "-B",
-    "-C",
-    "-m",
-    "-d",
     "--regexp",
     "--file",
     "--glob",
@@ -647,29 +857,53 @@ function checkPosixRg(args: Token[], virtualCwd: string | null, config: ShellGua
       continue;
     }
     if (!afterDoubleDash && text.startsWith("-") && text !== "-") {
-      if (text === "--files") {
-        filesOnlyMode = true;
+      if (text.startsWith("--")) {
+        if (text === "--files") {
+          filesOnlyMode = true;
+          continue;
+        }
+        const separateDepth = text === "--max-depth" || text === "--maxdepth";
+        const attachedDepth = /^--max-?depth=(\d+)$/.exec(text);
+        if (separateDepth || attachedDepth) {
+          const depth = parseNonNegativeInt(separateDepth ? args[++i]?.text : attachedDepth?.[1]);
+          boundedDepth = depth !== null && depth <= maxAllowed;
+          continue;
+        }
+        if (text === "--regexp" || text === "--file") {
+          hasExplicitPattern = true;
+          i++;
+          continue;
+        }
+        if (text.startsWith("--regexp=") || text.startsWith("--file=")) {
+          hasExplicitPattern = true;
+          continue;
+        }
+        if (VALUE_FLAGS.has(text)) {
+          i++;
+          continue;
+        }
         continue;
       }
-      const separateDepth = text === "-d" || text === "--max-depth" || text === "--maxdepth";
-      const attachedDepth = /^(?:-d|--max-?depth=)(\d+)$/.exec(text);
-      if (separateDepth || attachedDepth) {
-        const depth = parseNonNegativeInt(separateDepth ? args[++i]?.text : attachedDepth?.[1]);
-        boundedDepth = depth !== null && depth <= maxAllowed;
-        continue;
-      }
-      if (text === "-e" || text === "-f" || text === "--regexp" || text === "--file") {
-        hasExplicitPattern = true;
-        i++;
-        continue;
-      }
-      if (text.startsWith("--regexp=") || text.startsWith("--file=")) {
-        hasExplicitPattern = true;
-        continue;
-      }
-      if (VALUE_FLAGS.has(text)) {
-        i++;
-        continue;
+      // Parse clustered short flags (`-d2`, `-iePATTERN`, `-g*.java`) so attached values are handled accurately.
+      let k = 1;
+      while (k < text.length) {
+        const ch = text[k];
+        if (ch === "e" || ch === "f") {
+          hasExplicitPattern = true;
+          if (k === text.length - 1) i++;
+          break;
+        }
+        if (ch === "d") {
+          const rawDepth = k < text.length - 1 ? text.slice(k + 1) : args[++i]?.text;
+          const depth = parseNonNegativeInt(rawDepth);
+          boundedDepth = depth !== null && depth <= maxAllowed;
+          break;
+        }
+        if ("gtTABCm".includes(ch)) {
+          if (k === text.length - 1) i++;
+          break;
+        }
+        k++;
       }
       continue;
     }
@@ -701,10 +935,16 @@ function checkPosixFsWalk(
   virtualCwd: string | null,
   config: ShellGuardConfig,
 ): ScopeGuardDecision {
+  args = searchArgs(args);
   const maxAllowed = config.scopeGuard.maxAllowedFindDepth;
   let recursive = cmdName !== "ls";
   let boundedDepth = false;
   const targets: string[] = [];
+  const valueFlags = cmdName === "tree"
+    ? new Set(["-I", "-P", "-o", "--ignore", "--pattern", "--file", "--timefmt", "--sort"])
+    : cmdName === "ls"
+      ? new Set(["-I", "-w", "-T", "--ignore", "--hide", "--sort", "--time-style", "--format", "--block-size"])
+      : new Set(["-d", "--max-depth", "--exclude", "-X", "--exclude-from", "-B", "--block-size", "-t", "--threshold"]);
 
   for (let i = 0; i < args.length; i++) {
     const text = args[i].text;
@@ -716,15 +956,22 @@ function checkPosixFsWalk(
       } else if (cmdName === "tree") {
         if (text === "-L") {
           const depth = parseNonNegativeInt(args[i + 1]?.text);
-          if (depth !== null && depth <= maxAllowed) boundedDepth = true;
+          boundedDepth = depth !== null && depth <= maxAllowed;
           i++;
+          continue;
         }
-      } else if (cmdName === "du") {
-        // Note: `du -s` and `du --max-depth` only limit display depth; `du` still walks the full tree.
-        if (text === "-d" || text === "--max-depth" || text === "--exclude" || text === "-X" || text === "--exclude-from") {
-          i++;
+        const attached = /^-L(\d+)$/.exec(text);
+        if (attached) {
+          const depth = parseNonNegativeInt(attached[1]);
+          boundedDepth = depth !== null && depth <= maxAllowed;
+          continue;
         }
       }
+      if (valueFlags.has(text)) {
+        i++;
+        continue;
+      }
+      if (/^--[^=]+=.*/.test(text)) continue;
       continue;
     }
     targets.push(text);
@@ -757,24 +1004,25 @@ function checkPowerShellGci(args: Token[], virtualCwd: string | null, config: Sh
 
   for (let i = 0; i < args.length; i++) {
     const text = args[i].text;
-    const lower = text.toLowerCase();
+    const colon = text.startsWith("-") ? text.indexOf(":") : -1;
+    const lower = (colon > 0 ? text.slice(0, colon) : text).toLowerCase();
+    const attachedValue = colon > 0 ? text.slice(colon + 1) : undefined;
+    const readValue = () => attachedValue !== undefined ? attachedValue : args[++i]?.text;
 
     if (lower.startsWith("-")) {
       if (lower === "-r" || lower === "-recurse" || (lower.startsWith("-re") && "-recurse".startsWith(lower))) {
-        recurse = true;
+        const raw = attachedValue?.trim().toLowerCase();
+        recurse = !(raw === "$false" || raw === "false" || raw === "0");
         continue;
       }
       if (lower === "-depth") {
         hasDepthFlag = true;
-        depthValue = parseNonNegativeInt(args[i + 1]?.text);
-        i++;
+        depthValue = parseNonNegativeInt(readValue());
         continue;
       }
       if (lower === "-path" || lower === "-literalpath") {
-        if (args[i + 1]) {
-          targets.push(args[i + 1].text);
-          i++;
-        }
+        const value = readValue();
+        if (value) targets.push(value);
         continue;
       }
       if (
@@ -785,7 +1033,7 @@ function checkPowerShellGci(args: Token[], virtualCwd: string | null, config: Sh
         lower === "-erroraction" ||
         lower === "-ea"
       ) {
-        i++;
+        if (attachedValue === undefined) i++;
         continue;
       }
       continue;
@@ -802,7 +1050,7 @@ function checkPowerShellGci(args: Token[], virtualCwd: string | null, config: Sh
 
   const effectiveTargets = targets.length > 0 ? targets : ["."];
   for (const target of effectiveTargets) {
-    if (isBroadRootPath(target, virtualCwd, config.scopeGuard.allowRoots)) {
+    if (isBroadRootPath(target, virtualCwd, config.scopeGuard.allowRoots, true)) {
       return buildBlockReason(
         "unbounded-powershell-recurse",
         target,
@@ -814,9 +1062,11 @@ function checkPowerShellGci(args: Token[], virtualCwd: string | null, config: Sh
   return { action: "allow" };
 }
 
-/**
- * Inspect a bash or powershell command for high-confidence unbounded root/drive scans.
- */
+function isDirectoryChange(shell: ShellKind, cmd: string): boolean {
+  return cmd === "cd" || (shell === "powershell" && (cmd === "set-location" || cmd === "sl" || cmd === "chdir"));
+}
+
+/** Inspect a bash or powershell command for unbounded root and repository scans. */
 export function inspectShellCommand(
   shell: ShellKind,
   command: string,
@@ -838,7 +1088,7 @@ export function inspectShellCommand(
     const args = seg.slice(1);
 
     // Track explicit directory changes within the same command string.
-    if (cmd === "cd" || (shell === "powershell" && (cmd === "set-location" || cmd === "sl" || cmd === "chdir"))) {
+    if (isDirectoryChange(shell, cmd)) {
       const dest = args.find((t) => !t.text.startsWith("-"))?.text;
       if (dest) {
         virtualCwd = resolveTargetPath(dest, virtualCwd);
@@ -878,19 +1128,7 @@ export function inspectShellCommand(
   return { action: "allow" };
 }
 
-function compilePatterns(patterns: string[]): RegExp[] {
-  const compiled: RegExp[] = [];
-  for (const p of patterns) {
-    try {
-      compiled.push(new RegExp(p, "i"));
-    } catch {
-      // Ignore malformed user regexes safely.
-    }
-  }
-  return compiled;
-}
-
-function isBuildSegment(cmdToken: string, args: Token[], buildRes: RegExp[]): boolean {
+function isBuildSegment(cmdToken: string, args: Token[], buildRes: readonly RegExp[]): boolean {
   const cmdName = baseCommandName(cmdToken);
   const firstSub = args.find((a) => !a.text.startsWith("-"))?.text.toLowerCase() ?? "";
 
@@ -910,7 +1148,7 @@ function isBuildSegment(cmdToken: string, args: Token[], buildRes: RegExp[]): bo
   return buildRes.some((re) => re.test(cmdToken) || re.test(cmdName));
 }
 
-function isSearchSegment(cmdToken: string, searchRes: RegExp[]): boolean {
+function isSearchSegment(cmdToken: string, searchRes: readonly RegExp[]): boolean {
   const cmdName = baseCommandName(cmdToken);
   return searchRes.some((re) => re.test(cmdToken) || re.test(cmdName));
 }
@@ -926,8 +1164,8 @@ export function resolveDefaultTimeout(
   config: ShellGuardConfig,
 ): TimeoutResolution {
   const segments = splitShellSegments(command, shell);
-  const buildRes = compilePatterns(config.timeouts.buildPatterns);
-  const searchRes = compilePatterns(config.timeouts.searchPatterns);
+  const buildRes = getCompiledPatterns(config.timeouts.buildPatterns);
+  const searchRes = getCompiledPatterns(config.timeouts.searchPatterns);
 
   let sawBuild = false;
   let sawSearch = false;
@@ -945,7 +1183,7 @@ export function resolveDefaultTimeout(
       sawBuild = true;
     } else if (isSearchSegment(cmdToken, searchRes)) {
       sawSearch = true;
-    } else if (!PIPE_FILTER_COMMANDS.has(cmdName)) {
+    } else if (!isDirectoryChange(shell, cmdName) && !PIPE_FILTER_COMMANDS.has(cmdName)) {
       sawOther = true;
     }
   }

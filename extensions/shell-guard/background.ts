@@ -10,8 +10,8 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { splitShellSegments } from "./scope-guard.ts";
-import { ShellTasks } from "./shell-tasks.ts";
+import { baseCommandName, splitShellSegments, unwrapCommandTokens } from "./scope-guard.ts";
+import { clipUtf8, ShellTasks } from "./shell-tasks.ts";
 
 type Result = ReturnType<ShellTasks["status"]>;
 type Summary = ReturnType<ShellTasks["list"]>[number];
@@ -43,14 +43,6 @@ const taskParams = Type.Object({
 
 const MAX_FORMAT_BYTES = 3700;
 const SHELL_NAMES = new Set(["bash", "sh", "pwsh", "powershell", "cmd"]);
-
-function clipUtf8(text: string, maxBytes: number) {
-  const bytes = Buffer.from(text, "utf8");
-  if (bytes.length <= maxBytes) return text;
-  let end = maxBytes;
-  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
-  return bytes.subarray(0, end).toString("utf8");
-}
 
 function line(s: Summary) {
   return `${s.task_id} ${s.status} (${s.wall_time_seconds}s${s.exit_code === null ? "" : `, exit ${s.exit_code}`}${s.stdin_open ? ", stdin open" : ""})`;
@@ -106,19 +98,78 @@ function sessionTasks(pi: ExtensionAPI, ctx: ExtensionContext) {
       ctx.ui.setStatus("shell-guard", running > 0 ? `bg ${running} running · ${line(task)}` : undefined);
     }
     if (notify) {
-      pi.sendMessage(
-        { customType: "shell-task", content: `Shell task ${line(task)}. Check shell_task output.`, display: true },
-        { deliverAs: "followUp", triggerTurn: true },
-      );
+      try {
+        pi.sendMessage(
+          { customType: "shell-task", content: `Shell task ${line(task)}. Check shell_task output.`, display: true },
+          { deliverAs: "followUp", triggerTurn: true },
+        );
+      } catch {
+        // Notification failures must not crash the background task callback.
+      }
     }
   });
   return tasks;
 }
 
-function shellBaseName(raw: string) {
-  const normalized = raw.replace(/\\/g, "/");
-  const index = normalized.lastIndexOf("/");
-  return (index >= 0 ? normalized.slice(index + 1) : normalized).toLowerCase().replace(/\.exe$/, "");
+function shellArgsAreBare(name: string, shellArgs: string[]): boolean {
+  if (name === "cmd") {
+    for (const arg of shellArgs) {
+      const lower = arg.toLowerCase();
+      if (lower === "/k") return true;
+      if (lower === "/c") return false;
+      if (lower.startsWith("/")) continue;
+      return false;
+    }
+    return true;
+  }
+
+  if (name === "bash" || name === "sh") {
+    for (let i = 0; i < shellArgs.length; i++) {
+      const lower = shellArgs[i].toLowerCase();
+      if (lower === "--") return i === shellArgs.length - 1;
+      if (!lower.startsWith("-") && !lower.startsWith("+")) return false;
+      if (lower === "--command" || /^-[^-]*c/.test(lower)) return false;
+      if (/^[+-][a-z]*o$/.test(lower)) {
+        i++;
+        continue;
+      }
+      if (["--rcfile", "--init-file"].includes(lower)) {
+        i++;
+        continue;
+      }
+    }
+    return true;
+  }
+
+  let noExit = false;
+  for (let i = 0; i < shellArgs.length; i++) {
+    const lower = shellArgs[i].toLowerCase();
+    if (lower === "--") return noExit || i === shellArgs.length - 1;
+    if (lower === "-noexit" || (lower.startsWith("-noexit:") && !/:(?:\$?false|0)$/.test(lower))) {
+      noExit = true;
+      continue;
+    }
+    if (!lower.startsWith("-")) return noExit;
+    if (
+      ["-c", "-command", "--command", "-f", "-file", "-encodedcommand", "--encodedcommand", "-e"].includes(lower) ||
+      lower.startsWith("-command:") ||
+      lower.startsWith("-file:") ||
+      lower.startsWith("-encodedcommand:")
+    ) {
+      return noExit;
+    }
+    if (
+      [
+        "-executionpolicy", "-ep", "-windowstyle", "-w", "-workingdirectory", "-wd",
+        "-outputformat", "-of", "-inputformat", "-if", "-configurationname",
+        "-version", "-custompipename", "-settingsfile", "-psconsolefile",
+      ].includes(lower)
+    ) {
+      i++;
+      continue;
+    }
+  }
+  return true;
 }
 
 /**
@@ -127,96 +178,18 @@ function shellBaseName(raw: string) {
  */
 export function isBareInteractiveShell(command: string): boolean {
   const segments = splitShellSegments(command, "bash");
-  if (segments.length !== 1 || segments[0].length === 0) return false;
-  const tokens = segments[0].map((token) => token.text);
-  let index = 0;
-  while (index < tokens.length) {
-    const token = tokens[index];
-    const lower = token.toLowerCase();
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
-      index++;
-      continue;
-    }
-    if (lower === "env") {
-      index++;
-      while (index < tokens.length && tokens[index].startsWith("-")) {
-        const option = tokens[index];
-        index++;
-        if (["-u", "--unset", "-C", "--chdir"].includes(option) && index < tokens.length) index++;
-      }
-      continue;
-    }
-    if (lower === "timeout") {
-      index++;
-      while (index < tokens.length && tokens[index].startsWith("-")) {
-        const option = tokens[index];
-        index++;
-        if (["-k", "-s", "--kill-after", "--signal"].includes(option) && index < tokens.length) index++;
-      }
-      if (index < tokens.length) index++; // duration
-      continue;
-    }
-    if (["command", "builtin", "exec", "nohup", "time", "sudo"].includes(lower)) {
-      index++;
-      continue;
-    }
-    if (lower === "nice") {
-      index++;
-      if (index < tokens.length && (tokens[index] === "-n" || tokens[index] === "--adjustment")) index++;
-      continue;
-    }
-    break;
+  for (const rawSegment of segments) {
+    const tokens = unwrapCommandTokens(rawSegment, "bash").map((token) => token.text);
+    if (tokens.length === 0) continue;
+    let index = 0;
+    while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index])) index++;
+    const rawName = tokens[index];
+    if (!rawName) continue;
+    const name = baseCommandName(rawName);
+    if (!SHELL_NAMES.has(name)) continue;
+    if (shellArgsAreBare(name, tokens.slice(index + 1))) return true;
   }
-  const rawName = tokens[index];
-  if (!rawName) return false;
-  const name = shellBaseName(rawName);
-  if (!SHELL_NAMES.has(name)) return false;
-  const shellArgs = tokens.slice(index + 1);
-
-  if (name === "cmd") {
-    for (const arg of shellArgs) {
-      const lower = arg.toLowerCase();
-      if (/^\/[ck]$/.test(lower)) return false;
-      if (!lower.startsWith("/")) return false;
-    }
-    return true;
-  }
-
-  for (let i = 0; i < shellArgs.length; i++) {
-    const lower = shellArgs[i].toLowerCase();
-    if (lower === "--") return i === shellArgs.length - 1;
-    if (!lower.startsWith("-")) return false;
-    if (name === "bash" || name === "sh") {
-      if (lower === "--command" || /^-[^-]*c/.test(lower)) return false;
-      if (lower === "-o" || lower === "+o" || lower === "-O" || lower === "+O" || /^[-+]?[a-z]*[oO]$/.test(lower)) {
-        i++;
-        continue;
-      }
-      if (["--rcfile", "--init-file"].includes(lower)) {
-        i++;
-        continue;
-      }
-    } else {
-      if (
-        ["-c", "-command", "--command", "-f", "-file", "-encodedcommand", "--encodedcommand", "-e"].includes(lower) ||
-        lower.startsWith("-command:") ||
-        lower.startsWith("-file:")
-      ) {
-        return false;
-      }
-      if (
-        [
-          "-executionpolicy", "-ep", "-windowstyle", "-w", "-workingdirectory", "-wd",
-          "-outputformat", "-of", "-inputformat", "-if", "-configurationname",
-          "-version", "-custompipename", "-settingsfile", "-psconsolefile",
-        ].includes(lower)
-      ) {
-        i++;
-        continue;
-      }
-    }
-  }
-  return true;
+  return false;
 }
 
 function managedEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
@@ -250,6 +223,7 @@ async function assertWorkingDirectory(cwd: string) {
 
 export function registerBackgroundShell(pi: ExtensionAPI) {
   let tasks: ShellTasks | undefined;
+  const syncTools = new Map<string, ReturnType<typeof createBashToolDefinition>>();
   const getTasks = (ctx: ExtensionContext) => {
     if (!tasks) tasks = sessionTasks(pi, ctx);
     return tasks;
@@ -257,6 +231,7 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
   const clearTasks = async (ctx?: ExtensionContext) => {
     const current = tasks;
     tasks = undefined;
+    syncTools.clear();
     if (current) {
       try {
         await current.shutdown();
@@ -268,8 +243,17 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
   };
 
   pi.on("session_start", async (_event, ctx) => {
-    await clearTasks(ctx);
+    const previous = tasks;
     tasks = sessionTasks(pi, ctx);
+    syncTools.clear();
+    if (ctx.hasUI) ctx.ui.setStatus("shell-guard", undefined);
+    if (previous) {
+      try {
+        await previous.shutdown();
+      } catch {
+        // Shutdown must not prevent the next session from being initialized.
+      }
+    }
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     await clearTasks(ctx);
@@ -277,6 +261,7 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
   pi.registerCommand("bg", {
     description: usage,
     async handler(args, ctx) {
+      if (!ctx.hasUI) return;
       try {
         ctx.ui.notify(await bgCommand(getTasks(ctx), args), "info");
       } catch (err) {
@@ -286,9 +271,8 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
   });
 
   const native = createBashToolDefinition(process.cwd());
-  const syncTools = new Map<string, ReturnType<typeof createBashToolDefinition>>();
   const getSyncBashTool = (cwd: string, shellPath: string | undefined, commandPrefix: string | undefined) => {
-    const key = `${shellPath ?? ""}\0${commandPrefix ?? ""}`;
+    const key = `${cwd}\0${shellPath ?? ""}\0${commandPrefix ?? ""}`;
     let tool = syncTools.get(key);
     if (!tool) {
       tool = createBashToolDefinition(cwd, { shellPath, commandPrefix });
@@ -348,10 +332,11 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
         interactive: args.interactive,
       });
       try {
+        if (args.notify_on_exit) session.armNotify(id);
         const result = await session.wait(id, args.yield_time_ms ?? 0, signal);
-        if (result.status === "running" && args.notify_on_exit) session.armNotify(id);
         return reply(result);
       } catch (err) {
+        if (args.notify_on_exit) session.disarmNotify(id);
         await session.kill(id).catch(() => undefined);
         throw err;
       }
@@ -384,7 +369,7 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
         case "wait": return reply(await session.wait(id, params.wait_ms ?? 10000, signal));
         case "stdin": {
           if (!params.data && !params.eof) throw new Error("Provide data or eof: true");
-          return reply(await session.input(id, params.data ?? "", !!params.eof));
+          return reply(await session.input(id, params.data ?? "", !!params.eof, { signal }));
         }
         default: throw new Error(`Unknown action ${action}`);
       }

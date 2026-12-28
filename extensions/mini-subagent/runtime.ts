@@ -7,10 +7,8 @@ import {
   SettingsManager,
   SessionManager,
   createAgentSession,
-  createBashToolDefinition,
   getAgentDir,
   type AgentSession,
-  type SlashCommandInfo,
 } from "@earendil-works/pi-coding-agent";
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -59,6 +57,7 @@ export interface CreateChildRuntimeOptions {
   model?: string;
   thinking?: string;
   commands: readonly GuardCommand[];
+  fffPath?: string;
   agentDir?: string;
   expectedShellGuardPath?: string;
 }
@@ -75,19 +74,73 @@ export interface ChildRuntime {
 }
 
 const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const CLEANUP_STEP_TIMEOUT_MS = 5000;
+const FORBIDDEN_EDIT_BASH_PARAMS = ["background", "yield_time_ms", "interactive", "notify_on_exit"] as const;
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
 function realFile(filePath: string): string | undefined {
   try {
-    const real = fs.realpathSync(filePath);
+    const real = fs.realpathSync.native(filePath);
     return fs.statSync(real).isFile() ? real : undefined;
   } catch {
     return undefined;
   }
 }
 
-function expectedShellGuardPath(override?: string): string | undefined {
-  return realFile(override ?? path.resolve(moduleDir, "../shell-guard/index.ts"));
+function trustedFffEntry(entry: string | undefined, agentDir: string): string | undefined {
+  if (!entry) return undefined;
+  const installed = realFile(path.join(agentDir, "npm/node_modules/@ff-labs/pi-fff/src/index.ts"));
+  const candidate = realFile(entry);
+  return installed && candidate && comparablePath(candidate) === comparablePath(installed) ? installed : undefined;
+}
+
+function comparablePath(p: string): string {
+  const resolved = path.resolve(p);
+  const tail: string[] = [];
+  let current = resolved;
+  let canonical = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(current);
+      canonical = tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+      break;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+function expectedShellGuardPaths(override?: string): string[] {
+  if (override) {
+    const real = realFile(override);
+    if (!real) return [];
+    const result = [real];
+    const base = path.basename(real).toLowerCase();
+    if (base === "index.ts" || base === "guard-only.ts") {
+      const sibling = realFile(path.join(path.dirname(real), base === "index.ts" ? "guard-only.ts" : "index.ts"));
+      if (sibling) result.push(sibling);
+    }
+    return result;
+  }
+  const candidates = [
+    path.resolve(moduleDir, "../shell-guard/guard-only.ts"),
+    path.resolve(moduleDir, "../shell-guard/index.ts"),
+  ];
+  return candidates.map(realFile).filter((value): value is string => Boolean(value));
+}
+
+function shellGuardLoadPath(validatedPath: string): string {
+  const base = path.basename(validatedPath).toLowerCase();
+  if (base === "guard-only.ts") return validatedPath;
+  if (base === "index.ts") {
+    const sibling = realFile(path.join(path.dirname(validatedPath), "guard-only.ts"));
+    if (sibling) return sibling;
+  }
+  return validatedPath;
 }
 
 function commandPath(command: GuardCommand): string | undefined {
@@ -103,15 +156,16 @@ function findUniqueGuard(commands: readonly GuardCommand[], names: string[], lab
     if (!names.includes(command.name)) continue;
     const real = commandPath(command);
     if (!real) continue;
-    if (!found.has(real)) found.set(real, { path: real, command });
+    const key = comparablePath(real);
+    if (!found.has(key)) found.set(key, { path: real, command });
   }
   if (found.size === 0) throw new Error(`Required guard extension is not loaded: ${label}`);
   if (found.size > 1) throw new Error(`Ambiguous guard extension sources for ${label}`);
   return [...found.values()][0];
 }
 
-function validateShellGuard(realPath: string, command: GuardCommand, expected?: string) {
-  if (expected && realPath === expected) return realPath;
+function validateShellGuard(realPath: string, command: GuardCommand, expectedPaths: string[]): string {
+  if (expectedPaths.some((expected) => comparablePath(expected) === comparablePath(realPath))) return realPath;
   const info = command.sourceInfo;
   if (info?.scope === "user" && info.source === "local" && (info.origin === undefined || info.origin === "top-level")) {
     return realPath;
@@ -150,7 +204,11 @@ function validateCcSafetyNet(realPath: string, command: GuardCommand) {
     : typeof piManifest?.extensions === "string"
       ? [piManifest.extensions]
       : [];
-  const matches = declared.some((entry) => typeof entry === "string" && realFile(path.resolve(packageRoot!, entry)) === realPath);
+  const matches = declared.some((entry) => {
+    if (typeof entry !== "string") return false;
+    const declaredPath = realFile(path.resolve(packageRoot!, entry));
+    return declaredPath !== undefined && comparablePath(declaredPath) === comparablePath(realPath);
+  });
   if (!matches) throw new Error(`cc-safety-net package.json does not declare extension entry: ${realPath}`);
   const info = command.sourceInfo;
   if (info?.origin && info.origin !== "package") {
@@ -164,11 +222,12 @@ export function discoverGuardPaths(
   options: { requireShell?: boolean; expectedShellGuard?: string } = {},
 ): GuardPaths {
   const requireShell = options.requireShell === true;
-  const expectedShell = expectedShellGuardPath(options.expectedShellGuard);
+  const expectedShells = expectedShellGuardPaths(options.expectedShellGuard);
   let shellGuard: string | undefined;
   if (requireShell) {
-    const found = findUniqueGuard(commands, ["shell-guard", "bg"], "shell-guard");
-    shellGuard = validateShellGuard(found.path, found.command, expectedShell);
+    const found = findUniqueGuard(commands, ["shell-guard"], "shell-guard");
+    const validated = validateShellGuard(found.path, found.command, expectedShells);
+    shellGuard = shellGuardLoadPath(validated);
   }
   const ccFound = findUniqueGuard(commands, ["cc-safety-net"], "cc-safety-net");
   const ccSafety = validateCcSafetyNet(ccFound.path, ccFound.command);
@@ -242,7 +301,7 @@ function loadedRealPaths(loader: DefaultResourceLoader): Set<string> {
     for (const candidate of [extension.resolvedPath, extension.path]) {
       if (typeof candidate === "string") {
         const real = realFile(candidate);
-        if (real) paths.add(real);
+        if (real) paths.add(comparablePath(real));
       }
     }
   }
@@ -256,25 +315,55 @@ function requireNoLoaderErrors(loader: DefaultResourceLoader, stage: string) {
   }
 }
 
-async function disposeSessionSafely(session: AgentSession, modelRuntime: ModelRuntime): Promise<string[]> {
+function boundedStep<T>(promise: Promise<T>, label: string, timeoutMs = CLEANUP_STEP_TIMEOUT_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+export async function disposeSessionSafely(
+  session: AgentSession,
+  modelRuntime: ModelRuntime,
+  stepTimeoutMs = CLEANUP_STEP_TIMEOUT_MS,
+): Promise<string[]> {
   const errors: string[] = [];
   try {
-    await session.abort();
+    await boundedStep(Promise.resolve().then(() => session.abort()), "abort", stepTimeoutMs);
   } catch (error) {
     errors.push(`abort failed: ${error instanceof Error ? error.message : String(error)}`);
   }
   try {
-    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    await boundedStep(Promise.resolve().then(() => session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" })), "session_shutdown", stepTimeoutMs);
   } catch (error) {
     errors.push(`session_shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
   }
   try {
-    session.dispose();
+    await boundedStep(Promise.resolve().then(() => session.dispose()), "dispose", stepTimeoutMs);
   } catch (error) {
     errors.push(`dispose failed: ${error instanceof Error ? error.message : String(error)}`);
   }
   try {
-    await modelRuntime.dispose();
+    await boundedStep(Promise.resolve().then(() => modelRuntime.dispose()), "model runtime dispose", stepTimeoutMs);
   } catch (error) {
     errors.push(`model runtime dispose failed: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -295,8 +384,10 @@ export async function createChildRuntime(options: CreateChildRuntimeOptions): Pr
     expectedShellGuard: options.expectedShellGuardPath,
   });
   const guardList = [guards.cc_safety_net_path, guards.shell_guard_path].filter((value): value is string => Boolean(value));
-  if (new Set(guardList).size !== guardList.length) throw new Error("Guard extension paths must be distinct");
+  if (new Set(guardList.map(comparablePath)).size !== guardList.length) throw new Error("Guard extension paths must be distinct");
 
+  // FFF binds its index to session_start's cwd. Never reuse the parent's worktree index.
+  const installedFff = trustedFffEntry(options.fffPath, agentDir);
   const settingsManager = SettingsManager.inMemory(inheritSettings(parentSettings) as never);
   const modelRuntime = await ModelRuntime.create({
     authPath: path.join(agentDir, "auth.json"),
@@ -311,58 +402,131 @@ export async function createChildRuntime(options: CreateChildRuntimeOptions): Pr
       (await modelRuntime.checkAuth(request.provider)) !== undefined;
     if (!hasAuth) throw new Error(`No authentication configured for ${request.provider}/${request.id}`);
 
-    const loader = new DefaultResourceLoader({
-      cwd: options.cwd,
-      agentDir,
-      settingsManager,
-      noExtensions: true,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      additionalExtensionPaths: guardList,
-    });
-    await loader.reload();
-    requireNoLoaderErrors(loader, "Child extension load");
-    const loadedPaths = loadedRealPaths(loader);
-    for (const guardPath of guardList) {
-      if (!loadedPaths.has(guardPath)) throw new Error(`Required guard extension was not loaded: ${guardPath}`);
-    }
+    const buildSession = async (includeFff: boolean) => {
+      const tools = mode === "readonly"
+        ? ["read", "grep", "find", "ls"]
+        : ["read", "edit", "write", "bash", "grep", "find", "ls"];
+      if (includeFff) tools.push("fffind", "ffgrep");
+      const loader = new DefaultResourceLoader({
+        cwd: options.cwd,
+        agentDir,
+        settingsManager,
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        additionalExtensionPaths: includeFff && installedFff ? [...guardList, installedFff] : guardList,
+      });
+      await loader.reload();
+      const loadedPaths = loadedRealPaths(loader);
+      for (const guardPath of guardList) {
+        if (!loadedPaths.has(comparablePath(guardPath))) throw new Error(`Required guard extension was not loaded: ${guardPath}`);
+      }
+      requireNoLoaderErrors(loader, "Child extension load");
 
-    const sessionManager = SessionManager.inMemory(options.cwd);
-    const tools = mode === "readonly"
-      ? ["read", "grep", "find", "ls"]
-      : ["read", "edit", "write", "bash", "grep", "find", "ls"];
-    const customTools = mode === "edit" ? [createBashToolDefinition(options.cwd)] : undefined;
-    const created = await createAgentSession({
-      cwd: options.cwd,
-      agentDir,
-      modelRuntime,
-      model,
-      thinkingLevel: request.thinking,
-      tools,
-      ...(customTools ? { customTools: customTools as any } : {}),
-      resourceLoader: loader,
-      sessionManager,
-      settingsManager,
-    } as any);
-    session = created.session;
-    const bindErrors: string[] = [];
-    await session.bindExtensions({
-      mode: "print",
-      onError: (error) => bindErrors.push(`${error.extensionPath} ${error.event}: ${error.error}`),
-    });
-    requireNoLoaderErrors(loader, "Child extension load after bind");
-    if (bindErrors.length > 0) throw new Error(`Child extension bind failed: ${bindErrors.join("; ")}`);
+      let createdSession: AgentSession | undefined;
+      try {
+        const sessionManager = SessionManager.inMemory(options.cwd);
+        const created = await createAgentSession({
+          cwd: options.cwd,
+          agentDir,
+          modelRuntime,
+          model,
+          thinkingLevel: request.thinking,
+          tools,
+          resourceLoader: loader,
+          sessionManager,
+          settingsManager,
+        } as any);
+        createdSession = created.session;
+        const bindErrors: string[] = [];
+        await createdSession.bindExtensions({
+          mode: "print",
+          onError: (error) => bindErrors.push(`${error.extensionPath} ${error.event}: ${error.error}`),
+        });
+        requireNoLoaderErrors(loader, "Child extension load after bind");
+        if (bindErrors.length > 0) throw new Error(`Child extension bind failed: ${bindErrors.join("; ")}`);
+
+        if (includeFff) {
+          // FFF can activate extra tools at session_start. Preserve the child allowlist.
+          createdSession.setActiveToolsByName(tools);
+          if (createdSession.getCallableToolNames().some((name) => !tools.includes(name))) {
+            throw new Error("Unexpected tool in FFF child runtime");
+          }
+        }
+        return { session: createdSession, loader };
+      } catch (error) {
+        if (createdSession) {
+          try {
+            await createdSession.dispose();
+          } catch {
+            // Best effort; the required guards or fallback path report the real failure.
+          }
+        }
+        throw error;
+      }
+    };
+
+    let built: { session: AgentSession; loader: DefaultResourceLoader };
+    if (installedFff) {
+      try {
+        built = await buildSession(true);
+      } catch {
+        // FFF is optional: load only the required guards and keep native grep/find.
+        built = await buildSession(false);
+      }
+    } else {
+      built = await buildSession(false);
+    }
+    session = built.session;
+    const loader = built.loader;
 
     if (mode === "edit") {
-      const probe = await session.extensionRunner.emitToolCall({
+      // Fail closed if a non-guard-only extension registered background shell tools or parameters.
+      const registeredTools = (session.agent?.state?.tools ?? []) as Array<{ name?: string; parameters?: { properties?: Record<string, unknown> } }>;
+      const extensionTools = loader.getExtensions().extensions.flatMap((extension) => [...extension.tools.values()]) as Array<{
+        definition?: { name?: string; parameters?: { properties?: Record<string, unknown> } };
+        name?: string;
+        parameters?: { properties?: Record<string, unknown> };
+      }>;
+      const hasExtensionShellTask = loader.getExtensions().extensions.some((extension) => extension.tools.has("shell_task"));
+      if (hasExtensionShellTask || registeredTools.some((tool) => tool?.name === "shell_task")) {
+        throw new Error("edit subagent must not expose shell_task (use guard-only shell-guard entry)");
+      }
+      const bashCandidates = [
+        registeredTools.find((tool) => tool?.name === "bash"),
+        ...extensionTools
+          .map((entry) => entry?.definition ?? entry)
+          .filter((tool) => tool?.name === "bash"),
+      ];
+      for (const bashTool of bashCandidates) {
+        const bashProps = bashTool?.parameters?.properties ?? {};
+        const forbiddenParam = FORBIDDEN_EDIT_BASH_PARAMS.find((param) => param in bashProps);
+        if (forbiddenParam) {
+          throw new Error(`edit subagent bash tool must be foreground-only (unexpected parameter: ${forbiddenParam})`);
+        }
+      }
+
+      const shellCommands = ["find /", "find C:\\"];
+      for (const [index, command] of shellCommands.entries()) {
+        const probe = await session.extensionRunner.emitToolCall({
+          type: "tool_call",
+          toolName: "bash",
+          toolCallId: `mini-subagent-shell-probe-${index}`,
+          input: { command },
+        });
+        if (!probe || probe.block !== true) {
+          throw new Error(`shell-guard is not active for edit subagent (probe: ${command}; policy may be off)`);
+        }
+      }
+      const ccProbe = await session.extensionRunner.emitToolCall({
         type: "tool_call",
         toolName: "bash",
-        toolCallId: "mini-subagent-guard-probe",
-        input: { command: "find /" },
+        toolCallId: "mini-subagent-cc-probe",
+        input: { command: "rm -rf /" },
       });
-      if (!probe || probe.block !== true) {
-        throw new Error("shell-guard is not active for edit subagent (policy may be off)");
+      if (!ccProbe || ccProbe.block !== true) {
+        throw new Error("cc-safety-net is not active for edit subagent");
       }
     }
 

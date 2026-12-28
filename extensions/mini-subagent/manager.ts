@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
   cleanupChildRuntime,
   createChildRuntime,
@@ -76,6 +77,7 @@ export interface ParentSnapshot {
   thinkingLevel?: string;
   settings: ParentSettings;
   commands: readonly GuardCommand[];
+  fffPath?: string;
   agentDir?: string;
 }
 
@@ -110,6 +112,8 @@ interface RunState {
   timeoutHandle?: NodeJS.Timeout;
   abortTimer?: NodeJS.Timeout;
   startedAt: number;
+  startMessageCount: number;
+  priorAssistantMessages: Set<unknown>;
 }
 
 interface QueuedMessage {
@@ -162,6 +166,7 @@ interface AgentRecord {
   closePromise?: Promise<void>;
   closeRequested: boolean;
   removeWorktreeRequested: boolean;
+  explicitRemovalAttemptedInClose: boolean;
   evicted: boolean;
   pendingTerminal?: "failed" | "timed_out";
   childCleanupPromise?: Promise<string[]>;
@@ -211,20 +216,90 @@ function extractAssistantText(message: { content?: unknown } | undefined): strin
     .join("\n");
 }
 
-function lastAssistantMessage(session: ChildRuntime["session"]): { content?: unknown; stopReason?: string } | undefined {
-  const state = (session as unknown as { state?: { messages?: unknown[] } }).state;
-  const messages = Array.isArray(state?.messages) ? state!.messages : [];
-  for (let i = messages.length - 1; i >= 0; i--) {
+function sessionMessages(session: ChildRuntime["session"] | undefined): unknown[] {
+  const state = (session as unknown as { state?: { messages?: unknown[] } } | undefined)?.state;
+  return Array.isArray(state?.messages) ? state!.messages : [];
+}
+
+function lastAssistantMessage(
+  session: ChildRuntime["session"] | undefined,
+  startMessageCount = 0,
+  priorAssistantMessages?: ReadonlySet<unknown>,
+): { content?: unknown; stopReason?: string } | undefined {
+  const messages = sessionMessages(session);
+  for (let i = messages.length - 1; i >= startMessageCount; i--) {
     const message = messages[i] as { role?: string; content?: unknown; stopReason?: string };
-    if (message?.role === "assistant") return message;
+    if (message?.role === "assistant" && !priorAssistantMessages?.has(message)) return message;
   }
   return undefined;
 }
 
+function comparablePath(p: string): string {
+  const resolved = path.resolve(p);
+  const tail: string[] = [];
+  let current = resolved;
+  let canonical = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(current);
+      canonical = tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+      break;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+function isInsidePath(parent: string, child: string): boolean {
+  const relative = path.relative(comparablePath(parent), comparablePath(child));
+  return (
+    relative === "" ||
+    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
+}
+
+function gitCommonDir(dir: string): string | undefined {
+  let current = comparablePath(dir);
+  while (true) {
+    const gitEntry = path.join(current, ".git");
+    try {
+      const stat = fs.statSync(gitEntry);
+      if (stat.isDirectory()) return comparablePath(gitEntry);
+      const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(gitEntry, "utf8"));
+      if (match) {
+        let gitDir = path.resolve(current, match[1].trim());
+        // Linked worktrees point at <main>/.git/worktrees/<name>; compare the common store.
+        if (path.basename(path.dirname(gitDir)).toLowerCase() === "worktrees") {
+          gitDir = path.dirname(path.dirname(gitDir));
+        }
+        return comparablePath(gitDir);
+      }
+      return comparablePath(gitEntry);
+    } catch {
+      // No .git here; keep walking toward the filesystem root.
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+function workScopesOverlap(a: string, b: string): boolean {
+  if (isInsidePath(a, b) || isInsidePath(b, a)) return true;
+  const repoA = gitCommonDir(a);
+  const repoB = gitCommonDir(b);
+  return repoA !== undefined && repoB !== undefined && repoA === repoB;
+}
+
 export class MiniSubagentManager {
   private readonly records = new Map<string, AgentRecord>();
-  private readonly deps: Required<Pick<ManagerOptions, "createRuntime" | "createWorktree" | "inspectWorktree" | "cleanupWorktreeAuto" | "removeWorktreeExplicit" | "now">> & ManagerOptions;
+  private deps: Required<Pick<ManagerOptions, "createRuntime" | "createWorktree" | "inspectWorktree" | "cleanupWorktreeAuto" | "removeWorktreeExplicit" | "now">> & ManagerOptions;
   private readonly closeGraceMs: number;
+  private readonly evictionPromises = new Set<Promise<void>>();
   private closed = false;
   private lastActiveCount = -1;
 
@@ -239,6 +314,11 @@ export class MiniSubagentManager {
       now: options.now ?? (() => Date.now()),
     };
     this.closeGraceMs = options.closeGraceMs ?? 1500;
+  }
+
+  detachCallbacks(): void {
+    this.deps.sendFollowUp = undefined;
+    this.deps.onActiveCountChange = undefined;
   }
 
   private get now() {
@@ -262,15 +342,23 @@ export class MiniSubagentManager {
     this.deps.onActiveCountChange?.(count);
   }
 
-  private slotConflict(mode: AgentMode, isolation: Isolation, excludeId?: string): string | undefined {
+  private slotConflict(mode: AgentMode, isolation: Isolation, requestedCwd: string, excludeId?: string): string | undefined {
     const active = [...this.records.values()].filter((record) => record.id !== excludeId && isActive(record.status));
     if (isolation === "worktree" && mode !== "edit") return "readonly agents cannot use worktree isolation";
     if (active.length >= MINI_SUBAGENT_LIMITS.maxActive) {
       return `active subagent limit reached (max ${MINI_SUBAGENT_LIMITS.maxActive})`;
     }
     if (mode === "edit" && isolation === "none") {
-      const count = active.filter((record) => record.mode === "edit" && record.isolation === "none").length;
-      if (count >= MINI_SUBAGENT_LIMITS.maxEditNone) return "edit+none subagent limit reached (max 1)";
+      const conflicting = active.filter(
+        (record) => record.mode === "edit" && record.isolation === "none" && workScopesOverlap(requestedCwd, record.requestedCwd),
+      );
+      if (conflicting.length >= MINI_SUBAGENT_LIMITS.maxEditNone) {
+        return (
+          `edit+none conflict: another active edit subagent (${conflicting[0].id}) is working in the same Git repository or an overlapping directory. ` +
+          `For concurrent editing in the same repo, use isolation: "worktree" (max ${MINI_SUBAGENT_LIMITS.maxEditWorktree}), ` +
+          `or specify a separate cwd per repository for independent parallel edits.`
+        );
+      }
     }
     if (mode === "edit" && isolation === "worktree") {
       const count = active.filter((record) => record.mode === "edit" && record.isolation === "worktree").length;
@@ -312,7 +400,11 @@ export class MiniSubagentManager {
       throw new Error(`Working directory does not exist: ${requestedCwd}`);
     }
     if (!cwdStat.isDirectory()) throw new Error(`Working directory is not a directory: ${requestedCwd}`);
-    const conflict = this.slotConflict(mode, isolation);
+    const agentDir = parent.agentDir ?? getAgentDir();
+    if (isInsidePath(agentDir, requestedCwd)) {
+      throw new Error(`Working directory cannot be inside agentDir: ${requestedCwd}`);
+    }
+    const conflict = this.slotConflict(mode, isolation, requestedCwd);
     if (conflict) throw new Error(conflict);
 
     const id = `agent-${randomUUID().slice(0, 8)}`;
@@ -343,6 +435,7 @@ export class MiniSubagentManager {
       waiters: new Set(),
       closeRequested: false,
       removeWorktreeRequested: false,
+      explicitRemovalAttemptedInClose: false,
       evicted: false,
     };
     this.records.set(id, record);
@@ -377,6 +470,7 @@ export class MiniSubagentManager {
         model: params.model,
         thinking: params.thinking,
         commands: parent.commands,
+        fffPath: parent.fffPath,
         agentDir: parent.agentDir,
       });
       record.child = child;
@@ -403,9 +497,10 @@ export class MiniSubagentManager {
     record.pendingTerminal = "failed";
     record.error = errorMessage(error);
     record.contextUsage = this.readContextUsage(record);
-    await cleanupPromise;
+    const cleanupErrors = await cleanupPromise;
+    if (cleanupErrors.length > 0) record.error = `${record.error}; cleanup failed: ${cleanupErrors.join("; ")}`;
     if (this.closed || record.closeRequested) return;
-    await this.releaseWorktreeOnFailure(record);
+    await this.cleanupWorktree(record, false);
     if (this.closed || record.closeRequested) return;
     record.pendingTerminal = undefined;
     record.status = "failed";
@@ -438,13 +533,17 @@ export class MiniSubagentManager {
     return record.childCleanupPromise;
   }
 
-  private async releaseWorktreeOnFailure(record: AgentRecord) {
+  private async cleanupWorktree(record: AgentRecord, explicit: boolean): Promise<void> {
     if (!record.worktree || record.worktree.removed) return;
     try {
-      const result = await this.deps.cleanupWorktreeAuto(record.worktree.path, record.worktree.baseHead);
+      const result = explicit
+        ? await this.deps.removeWorktreeExplicit(record.worktree.path, record.worktree.repoRoot)
+        : await this.deps.cleanupWorktreeAuto(record.worktree.path, record.worktree.baseHead);
       if (result.info) record.worktree.info = result.info;
       if (result.removed) {
         record.worktree.removed = true;
+        record.worktree.cleanupError = undefined;
+        record.worktree.retainReason = undefined;
       } else if (result.cleanup_error) {
         record.worktree.cleanupError = result.cleanup_error;
       } else if (result.reason) {
@@ -482,6 +581,11 @@ export class MiniSubagentManager {
     }
     if (event.type === "compaction_end") {
       record.compactions++;
+      if (record.currentRun && !record.currentRun.finished) {
+        // Compaction may rewrite/shrink history after the current run appended an assistant message;
+        // reset to 0 and rely on priorAssistantMessages to exclude pre-run assistant objects.
+        record.currentRun.startMessageCount = 0;
+      }
       this.appendLog(record, "compaction_end");
       return;
     }
@@ -520,6 +624,11 @@ export class MiniSubagentManager {
 
   private startRun(record: AgentRecord, text: string, notifyOnExit: boolean) {
     const token = ++record.runSeq;
+    const session = record.child?.session;
+    const existingMessages = sessionMessages(session);
+    const priorAssistantMessages = new Set<unknown>(
+      existingMessages.filter((message) => (message as { role?: string } | undefined)?.role === "assistant"),
+    );
     const run: RunState = {
       token,
       notifyOnExit,
@@ -529,6 +638,8 @@ export class MiniSubagentManager {
       finished: false,
       cancelled: false,
       startedAt: this.now(),
+      startMessageCount: existingMessages.length,
+      priorAssistantMessages,
     };
     record.currentRun = run;
     record.lastRunToken = token;
@@ -544,7 +655,6 @@ export class MiniSubagentManager {
     timer.unref?.();
     run.timeoutHandle = timer;
     this.emitActiveCount();
-    const session = record.child?.session;
     if (!session) {
       run.finished = true;
       clearTimeout(timer);
@@ -566,7 +676,7 @@ export class MiniSubagentManager {
     let finalStatus: AgentStatus;
     let finalError: string | undefined;
     const session = record.child?.session;
-    const assistant = session ? lastAssistantMessage(session) : undefined;
+    const assistant = lastAssistantMessage(session, run.startMessageCount, run.priorAssistantMessages);
     const maxTurnsError = `max_turns exceeded (${record.maxTurns})`;
     if (run.maxTurnsExceeded && run.aborted) {
       finalStatus = "failed";
@@ -613,8 +723,9 @@ export class MiniSubagentManager {
   }
 
   private async completeTerminalCleanup(record: AgentRecord, run: RunState, status: "failed" | "timed_out", error: string) {
-    await this.cleanupChild(record);
+    const cleanupErrors = await this.cleanupChild(record);
     if (record.closeRequested || this.closed) return;
+    if (cleanupErrors.length > 0) error = `${error}; cleanup failed: ${cleanupErrors.join("; ")}`;
     record.pendingTerminal = undefined;
     record.status = status;
     record.error = error;
@@ -629,7 +740,7 @@ export class MiniSubagentManager {
 
   private deliverQueued(record: AgentRecord) {
     if (record.status !== "completed" || record.queue.length === 0 || record.closeRequested || this.closed) return;
-    const conflict = this.slotConflict(record.mode, record.isolation, record.id);
+    const conflict = this.slotConflict(record.mode, record.isolation, record.requestedCwd, record.id);
     if (conflict) {
       record.error = `Queued message was not started: ${conflict}`;
       record.queue = [];
@@ -645,6 +756,12 @@ export class MiniSubagentManager {
     this.clearRunTimers(run);
     record.currentRun = undefined;
     record.queue = [];
+    const assistant = lastAssistantMessage(record.child?.session, run.startMessageCount, run.priorAssistantMessages);
+    if (assistant) {
+      const clipped = clipUtf8Head(extractAssistantText(assistant), MINI_SUBAGENT_LIMITS.maxResultBytes);
+      record.resultText = clipped.text;
+      record.resultCacheTruncated = clipped.truncated;
+    }
     record.contextUsage = this.readContextUsage(record);
     record.status = "closing";
     record.pendingTerminal = "timed_out";
@@ -682,18 +799,22 @@ export class MiniSubagentManager {
 
   async status(params: StatusParams, signal?: AbortSignal) {
     if (!params.agent_id) {
-      return { agents: await Promise.all([...this.records.values()].map((record) => this.baseView(record))) };
+      const agents = await Promise.all([...this.records.values()].map(async (record) => {
+        if (record.status !== "starting") await this.refreshWorktreeInfoOnce(record);
+        return this.view(record);
+      }));
+      return { agents };
     }
     const record = this.getRecord(params.agent_id);
     const waitMs = params.wait_ms ?? 0;
     if (waitMs > 0) await this.waitForRecord(record, waitMs, signal);
     const terminal = isTerminal(record.status);
     if (waitMs > 0 && terminal) record.consumedRunTokens.add(record.lastRunToken);
-    if (record.worktree && !record.worktree.removed) await this.refreshWorktreeInfo(record);
+    if (record.status !== "starting") await this.refreshWorktreeInfoOnce(record);
     return this.fullStatusView(record, params);
   }
 
-  private async refreshWorktreeInfo(record: AgentRecord) {
+  private async refreshWorktreeInfoOnce(record: AgentRecord) {
     if (!record.worktree || record.worktree.removed) return;
     try {
       record.worktree.info = await this.deps.inspectWorktree(record.worktree.path, record.worktree.baseHead);
@@ -704,15 +825,13 @@ export class MiniSubagentManager {
 
   private waitForRecord(record: AgentRecord, waitMs: number, signal?: AbortSignal) {
     const waitToken = record.currentRun?.token;
-    const starting = record.status === "starting";
     const done = () => {
       if (record.pendingTerminal) return false;
+      if (record.status === "closing") return false;
       if (record.status === "closed") return true;
-      if (record.status === "closing") return true;
       if (waitToken !== undefined) {
         return record.currentRun?.token !== waitToken || record.status === "timed_out";
       }
-      if (starting) return isTerminal(record.status);
       return isTerminal(record.status);
     };
     if (done()) return Promise.resolve();
@@ -765,7 +884,7 @@ export class MiniSubagentManager {
       return this.spawnView(record);
     }
     if (record.status === "completed") {
-      const conflict = this.slotConflict(record.mode, record.isolation, record.id);
+      const conflict = this.slotConflict(record.mode, record.isolation, record.requestedCwd, record.id);
       if (conflict) throw new Error(conflict);
       if (!record.child) throw new Error(`Agent ${record.id} cannot accept a new run without a live session`);
       this.startRun(record, params.message, notifyOnExit);
@@ -781,19 +900,23 @@ export class MiniSubagentManager {
     if (params.agent_id === "all") {
       const records = [...this.records.values()];
       await Promise.allSettled(records.map((record) => this.requestClose(record, false, waitMode)));
-      return { agents: await Promise.all(records.map((record) => this.baseView(record))) };
+      const agents = await Promise.all(records.map(async (record) => {
+        if (record.status !== "starting") await this.refreshWorktreeInfoOnce(record);
+        return this.view(record);
+      }));
+      return { agents };
     }
     const record = this.getRecord(params.agent_id);
     await this.requestClose(record, params.remove_worktree === true, waitMode);
-    if (record.worktree && !record.worktree.removed) await this.refreshWorktreeInfo(record);
-    return this.baseView(record);
+    if (record.status !== "starting") await this.refreshWorktreeInfoOnce(record);
+    return this.view(record);
   }
 
   private async requestClose(record: AgentRecord, removeWorktree: boolean, waitMode: CloseWaitMode): Promise<void> {
     if (removeWorktree) record.removeWorktreeRequested = true;
     if (record.status === "closed") {
       if (removeWorktree && record.worktree && !record.worktree.removed) {
-        await this.removeExplicit(record);
+        await this.cleanupWorktree(record, true);
       }
       return;
     }
@@ -821,25 +944,15 @@ export class MiniSubagentManager {
         timer.unref?.();
       }),
     ]);
-    if ((record.status as AgentStatus) === "closed" && removeWorktree && record.worktree && !record.worktree.removed) {
-      await this.removeExplicit(record);
-    }
-  }
-
-  private async removeExplicit(record: AgentRecord) {
-    if (!record.worktree || record.worktree.removed) return;
-    try {
-      const result = await this.deps.removeWorktreeExplicit(record.worktree.path, record.worktree.repoRoot);
-      if (result.info) record.worktree.info = result.info;
-      if (result.removed) {
-        record.worktree.removed = true;
-        record.worktree.cleanupError = undefined;
-        record.worktree.retainReason = undefined;
-      } else {
-        record.worktree.cleanupError = result.cleanup_error ?? "Worktree removal failed";
-      }
-    } catch (error) {
-      record.worktree.cleanupError = errorMessage(error);
+    if (
+      (record.status as AgentStatus) === "closed" &&
+      removeWorktree &&
+      !record.explicitRemovalAttemptedInClose &&
+      record.worktree &&
+      !record.worktree.removed
+    ) {
+      record.explicitRemovalAttemptedInClose = true;
+      await this.cleanupWorktree(record, true);
     }
   }
 
@@ -860,22 +973,12 @@ export class MiniSubagentManager {
         record.error = record.error ?? `cleanup failed: ${cleanupErrors.join("; ")}`;
       }
       if (record.worktree && !record.worktree.removed) {
-        try {
-          const result = record.removeWorktreeRequested
-            ? await this.deps.removeWorktreeExplicit(record.worktree.path, record.worktree.repoRoot)
-            : await this.deps.cleanupWorktreeAuto(record.worktree.path, record.worktree.baseHead);
-          if (result.info) record.worktree.info = result.info;
-          if (result.removed) {
-            record.worktree.removed = true;
-            record.worktree.cleanupError = undefined;
-            record.worktree.retainReason = undefined;
-          } else if (result.cleanup_error) {
-            record.worktree.cleanupError = result.cleanup_error;
-          } else if (result.reason) {
-            record.worktree.retainReason = result.reason;
-          }
-        } catch (error) {
-          record.worktree.cleanupError = errorMessage(error);
+        const initialExplicit = record.removeWorktreeRequested;
+        if (initialExplicit) record.explicitRemovalAttemptedInClose = true;
+        await this.cleanupWorktree(record, initialExplicit);
+        if (!initialExplicit && record.removeWorktreeRequested && !record.worktree.removed) {
+          record.explicitRemovalAttemptedInClose = true;
+          await this.cleanupWorktree(record, true);
         }
       }
     } finally {
@@ -899,7 +1002,10 @@ export class MiniSubagentManager {
       const oldest = candidates[0];
       oldest.evicted = true;
       this.records.delete(oldest.id);
-      void this.disposeEvicted(oldest);
+      const promise = this.disposeEvicted(oldest)
+        .catch(() => undefined)
+        .finally(() => this.evictionPromises.delete(promise));
+      this.evictionPromises.add(promise);
     }
   }
 
@@ -908,25 +1014,18 @@ export class MiniSubagentManager {
     record.queue = [];
     if (record.closePromise) {
       try { await record.closePromise; } catch { /* ignore */ }
-    } else {
-      try { await this.performClose(record); } catch { /* ignore */ }
+      return;
     }
-    if (record.worktree && !record.worktree.removed) {
-      try {
-        const result = await this.deps.cleanupWorktreeAuto(record.worktree.path, record.worktree.baseHead);
-        if (result.info) record.worktree.info = result.info;
-        if (result.removed) record.worktree.removed = true;
-        else if (result.cleanup_error) record.worktree.cleanupError = result.cleanup_error;
-      } catch (error) {
-        record.worktree.cleanupError = errorMessage(error);
-      }
-    }
+    try { await this.performClose(record); } catch { /* ignore */ }
   }
 
   async shutdown(): Promise<void> {
     this.closed = true;
     const records = [...this.records.values()];
     await Promise.allSettled(records.map((record) => this.requestClose(record, false, "full")));
+    while (this.evictionPromises.size > 0) {
+      await Promise.allSettled([...this.evictionPromises]);
+    }
     this.emitActiveCount();
   }
 
@@ -967,10 +1066,7 @@ export class MiniSubagentManager {
     if (record.worktree.retainReason) view.worktree_retained_reason = record.worktree.retainReason;
   }
 
-  private async baseView(record: AgentRecord): Promise<Record<string, unknown>> {
-    if (record.worktree && !record.worktree.removed && record.status !== "starting") {
-      await this.refreshWorktreeInfo(record);
-    }
+  private view(record: AgentRecord): Record<string, unknown> {
     const contextUsage = record.child ? this.readContextUsage(record) : (record.contextUsage ?? { tokens: null, context_window: 0, percent: null, compactions: record.compactions });
     const view: Record<string, unknown> = {
       agent_id: record.id,
@@ -1014,8 +1110,8 @@ export class MiniSubagentManager {
     };
   }
 
-  private async fullStatusView(record: AgentRecord, params: StatusParams) {
-    const base = await this.baseView(record);
+  private fullStatusView(record: AgentRecord, params: StatusParams) {
+    const base = this.view(record);
     const page = this.resultPage(record, params.result_offset ?? 0);
     return {
       ...base,
@@ -1026,9 +1122,9 @@ export class MiniSubagentManager {
 
   async details(agentId: string) {
     const record = this.getRecord(agentId);
-    if (record.worktree && !record.worktree.removed) await this.refreshWorktreeInfo(record);
+    if (record.status !== "starting") await this.refreshWorktreeInfoOnce(record);
     return {
-      ...(await this.baseView(record)),
+      ...this.view(record),
       result: record.resultText,
       log: record.log,
       result_cache_truncated: record.resultCacheTruncated,
