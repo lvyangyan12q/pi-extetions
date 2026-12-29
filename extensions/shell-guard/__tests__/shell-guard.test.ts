@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_CONFIG, mergeConfig, type ShellGuardConfig } from "../config.ts";
+import { DEFAULT_CONFIG, getDefaultConfigPath, loadConfig, mergeConfig, type ShellGuardConfig } from "../config.ts";
 import { registerShellGuard } from "../index.ts";
 import { inspectShellCommand, resolveDefaultTimeout } from "../scope-guard.ts";
 
@@ -277,10 +277,7 @@ describe("scope-guard: synchronous sleep and polling detection", () => {
     if (blocked.action === "block") {
       assert.match(blocked.reason, /240/);
       assert.match(blocked.reason, /阻塞当前回合与异步唤醒通知/);
-      assert.match(blocked.reason, /shell_task/);
-      assert.match(blocked.reason, /结束本轮回复/);
-      assert.match(blocked.reason, /自动唤醒下一轮/);
-      assert.doesNotMatch(blocked.reason, /mini-subagent|agent_status/);
+      assert.doesNotMatch(blocked.reason, /shell_task|结束本轮回复|自动唤醒下一轮|mini-subagent|agent_status/);
     }
 
     const powershellBlocked = [
@@ -390,6 +387,23 @@ describe("timeout policy & config bounds", () => {
     }
   });
 
+  it("uses the isolated Pi agent directory for shell-guard.json and falls back to the home directory", (t) => {
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    const dir = mkdtempSync(join(tmpdir(), "shell-config-"));
+    t.after(() => {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+      rmSync(dir, { recursive: true, force: true });
+    });
+    process.env.PI_CODING_AGENT_DIR = dir;
+    const path = join(dir, "shell-guard.json");
+    writeFileSync(path, JSON.stringify({ timeouts: { defaultSeconds: 17 } }));
+    assert.equal(getDefaultConfigPath(), path);
+    assert.equal(loadConfig().timeouts.defaultSeconds, 17);
+    delete process.env.PI_CODING_AGENT_DIR;
+    assert.equal(getDefaultConfigPath(), join(homedir(), ".pi", "agent", "shell-guard.json"));
+  });
+
   it("does not misclassify fast npm/go/docker info commands as 600s builds", () => {
     assert.deepEqual(resolveDefaultTimeout("bash", "npm --version", DEFAULT_CONFIG), {
       timeoutSeconds: 60,
@@ -423,10 +437,13 @@ describe("extension entry hooks (index.ts)", () => {
     registerShellGuard(mockPi, configOverride ?? mergeConfig(undefined));
 
     return {
-      async emitToolCall(toolName: string, input: Record<string, unknown>, ctx: Record<string, unknown> = {}) {
+      async emit(event: string, payload = {}, ctx = {}) {
+        for (const fn of handlers.get(event) ?? []) await fn({ type: event, ...payload }, ctx);
+      },
+      async emitToolCall(toolName: string, input: Record<string, unknown>, ctx: Record<string, unknown> = {}, toolCallId = "tc-1") {
         const list = handlers.get("tool_call") ?? [];
         for (const fn of list) {
-          const out = await fn({ type: "tool_call", toolName, toolCallId: "tc-1", input }, ctx);
+          const out = await fn({ type: "tool_call", toolName, toolCallId, input }, ctx);
           if (out?.block) return out;
         }
         return undefined;
@@ -591,8 +608,75 @@ describe("extension entry hooks (index.ts)", () => {
     assert.doesNotMatch(sections.shell_guard_policy, /fffind|ffgrep/);
   });
 
-  it("preserves existing systemPromptOptions.sections from other extensions", async () => {
+  it("accumulates only pure short waits across turns, ignoring probes and resetting on work and user input", async () => {
     const h = createHarness();
+    const sleep = () => h.emitToolCall("bash", { command: "sleep 4 6; echo waited" });
+    assert.equal(await sleep(), undefined);
+    await h.emit("turn_start");
+    assert.equal(await h.emitToolCall("bash", { command: "sleep 14" }, {}, "mini-subagent-shell-probe-1"), undefined);
+    assert.equal(await h.emitToolCall("powershell", { command: "Start-Sleep -Milliseconds 10000" }), undefined);
+    await h.emitToolCall("bash", { command: "echo probe" }, {}, "mini-subagent-shell-probe-0");
+    const blocked = await h.emitToolCall("bash", { command: "timeout /t 10" });
+    assert.equal(blocked.block, true);
+    assert.match(blocked.reason, /\[shell-guard:sync-sleep\].*30/);
+    assert.doesNotMatch(blocked.reason, /shell_task|自动唤醒/);
+    for (const reset of [
+      () => h.emitToolCall("bash", { command: "sleep 5 && git status" }),
+      () => h.emit("input", { source: "interactive" }),
+      () => h.emit("tool_result", { toolName: "write", isError: false }),
+      () => h.emitBeforeAgentStart({ messageType: "user" }),
+    ]) {
+      await reset();
+      assert.equal(await sleep(), undefined);
+      assert.equal(await sleep(), undefined);
+      assert.equal((await sleep()).block, true);
+    }
+  });
+
+  it("keeps session mode until explicit reload and reports only actual, non-probe blocks", async () => {
+    const h = createHarness(mergeConfig({ scopeGuard: { mode: "confirm" } }));
+    let notice = "";
+    const ctx = { hasUI: true, ui: { notify(text: string) { notice = text; }, confirm: async () => true } };
+    const command = (args: string) => h.commands.get("shell-guard")!.handler(args, ctx);
+    await command("mode off");
+    await h.emit("session_start");
+    for (let i = 0; i < 4; i++) assert.equal(await h.emitToolCall("bash", { command: "sleep 10" }), undefined);
+    assert.equal(await h.emitToolCall("bash", { command: "find /" }), undefined);
+    await command("reload");
+    assert.match(notice, /mode=confirm/);
+    assert.equal(await h.emitToolCall("bash", { command: "find /" }, ctx), undefined);
+    const probe = await h.emitToolCall("bash", { command: "find /" }, {}, "mini-subagent-shell-probe-0");
+    assert.equal(probe.block, true);
+    await command("status");
+    assert.match(notice, /阻断\/熔断 0 次/);
+    await h.emitToolCall("bash", { command: "SECRET=private_value find /" });
+    await command("status");
+    assert.match(notice, /阻断\/熔断 1 次.*\[shell-guard:unbounded-find\]/);
+    assert.doesNotMatch(notice, /private_value/);
+    await h.emit("session_shutdown");
+    await command("status");
+    assert.match(notice, /阻断\/熔断 0 次/);
+  });
+
+  it("gates background hints on active tools and keeps forced prompts idempotent across blocks", async () => {
+    const active = ["bash", "shell_task"];
+    const h = createHarness(undefined, active);
+    const forced = async (systemPrompt: string) => (await h.emitBeforeAgentStart({
+      systemPrompt, systemPromptOptions: { sections: {}, forceSystemPrompt: systemPrompt },
+    }) as { systemPrompt: string }).systemPrompt;
+    const prompt = await forced("base");
+    assert.match(prompt, /shell_task/);
+    assert.match((await h.emitToolCall("bash", { command: "sleep 60" })).reason, /shell_task/);
+    assert.equal(await forced(prompt), prompt);
+    active.pop();
+    const next = await forced(prompt);
+    assert.equal(next.match(/<shell_guard_policy>/g)?.length, 1);
+    assert.doesNotMatch(next, /shell_task|background: true|notify_on_exit|yield_time_ms/);
+    assert.doesNotMatch((await h.emitToolCall("bash", { command: "sleep 60" })).reason, /shell_task|自动唤醒/);
+  });
+
+  it("preserves existing systemPromptOptions.sections from other extensions", async () => {
+    const h = createHarness(undefined, ["bash", "shell_task"]);
     const sections: Record<string, string> = {
       other_extension: "existing instructions",
     };

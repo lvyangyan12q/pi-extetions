@@ -2,6 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { formatDiagnostic } from "../_shared/core/diagnostics.ts";
+import { isInsideOrEqual, readActivePiBotEditScopes, workScopesOverlap } from "../_shared/core/repo-scope.ts";
+import { clipUtf8Head, clipUtf8Tail, sliceUtf8ByBytes } from "../_shared/core/utf8.ts";
 import {
   cleanupChildRuntime,
   createChildRuntime,
@@ -92,6 +95,8 @@ export type CloseWaitMode = "grace" | "full";
 export interface ManagerOptions {
   sendFollowUp?: (summary: FollowUpSummary) => void;
   onActiveCountChange?: (activeCount: number) => void;
+  onEditConflict?: (message: string, callId?: string) => void;
+  readActivePiBotEditScopes?: typeof readActivePiBotEditScopes;
   createRuntime?: typeof createChildRuntime;
   createWorktree?: typeof createWorktree;
   inspectWorktree?: typeof inspectWorktree;
@@ -103,7 +108,6 @@ export interface ManagerOptions {
 
 interface RunState {
   token: number;
-  notifyOnExit: boolean;
   turns: number;
   maxTurnsExceeded: boolean;
   aborted: boolean;
@@ -150,6 +154,8 @@ interface AgentRecord {
   error?: string;
   turns: number;
   compactions: number;
+  logEvents: number;
+  lastPoll?: string;
   log: string;
   resultText: string;
   resultCacheTruncated: boolean;
@@ -189,22 +195,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function clipUtf8Tail(text: string, maxBytes: number): string {
-  const bytes = Buffer.from(text, "utf8");
-  if (bytes.length <= maxBytes) return text;
-  let start = bytes.length - maxBytes;
-  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
-  return bytes.subarray(start).toString("utf8");
-}
-
-function clipUtf8Head(text: string, maxBytes: number): { text: string; truncated: boolean } {
-  const bytes = Buffer.from(text, "utf8");
-  if (bytes.length <= maxBytes) return { text, truncated: false };
-  let end = maxBytes;
-  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
-  return { text: bytes.subarray(0, end).toString("utf8"), truncated: true };
-}
-
 function extractAssistantText(message: { content?: unknown } | undefined): string {
   if (!message) return "";
   const content = message.content;
@@ -234,67 +224,6 @@ function lastAssistantMessage(
   return undefined;
 }
 
-function comparablePath(p: string): string {
-  const resolved = path.resolve(p);
-  const tail: string[] = [];
-  let current = resolved;
-  let canonical = resolved;
-  while (true) {
-    try {
-      const real = fs.realpathSync.native(current);
-      canonical = tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
-      break;
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) break;
-      tail.push(path.basename(current));
-      current = parent;
-    }
-  }
-  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
-}
-
-function isInsidePath(parent: string, child: string): boolean {
-  const relative = path.relative(comparablePath(parent), comparablePath(child));
-  return (
-    relative === "" ||
-    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
-}
-
-function gitCommonDir(dir: string): string | undefined {
-  let current = comparablePath(dir);
-  while (true) {
-    const gitEntry = path.join(current, ".git");
-    try {
-      const stat = fs.statSync(gitEntry);
-      if (stat.isDirectory()) return comparablePath(gitEntry);
-      const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(gitEntry, "utf8"));
-      if (match) {
-        let gitDir = path.resolve(current, match[1].trim());
-        // Linked worktrees point at <main>/.git/worktrees/<name>; compare the common store.
-        if (path.basename(path.dirname(gitDir)).toLowerCase() === "worktrees") {
-          gitDir = path.dirname(path.dirname(gitDir));
-        }
-        return comparablePath(gitDir);
-      }
-      return comparablePath(gitEntry);
-    } catch {
-      // No .git here; keep walking toward the filesystem root.
-    }
-    const parent = path.dirname(current);
-    if (parent === current) return undefined;
-    current = parent;
-  }
-}
-
-function workScopesOverlap(a: string, b: string): boolean {
-  if (isInsidePath(a, b) || isInsidePath(b, a)) return true;
-  const repoA = gitCommonDir(a);
-  const repoB = gitCommonDir(b);
-  return repoA !== undefined && repoB !== undefined && repoA === repoB;
-}
-
 export class MiniSubagentManager {
   private readonly records = new Map<string, AgentRecord>();
   private deps: Required<Pick<ManagerOptions, "createRuntime" | "createWorktree" | "inspectWorktree" | "cleanupWorktreeAuto" | "removeWorktreeExplicit" | "now">> & ManagerOptions;
@@ -319,6 +248,7 @@ export class MiniSubagentManager {
   detachCallbacks(): void {
     this.deps.sendFollowUp = undefined;
     this.deps.onActiveCountChange = undefined;
+    this.deps.onEditConflict = undefined;
   }
 
   private get now() {
@@ -342,7 +272,7 @@ export class MiniSubagentManager {
     this.deps.onActiveCountChange?.(count);
   }
 
-  private slotConflict(mode: AgentMode, isolation: Isolation, requestedCwd: string, excludeId?: string): string | undefined {
+  private slotConflict(mode: AgentMode, isolation: Isolation, requestedCwd: string, excludeId?: string, callId?: string): string | undefined {
     const active = [...this.records.values()].filter((record) => record.id !== excludeId && isActive(record.status));
     if (isolation === "worktree" && mode !== "edit") return "readonly agents cannot use worktree isolation";
     if (active.length >= MINI_SUBAGENT_LIMITS.maxActive) {
@@ -352,12 +282,18 @@ export class MiniSubagentManager {
       const conflicting = active.filter(
         (record) => record.mode === "edit" && record.isolation === "none" && workScopesOverlap(requestedCwd, record.requestedCwd),
       );
-      if (conflicting.length >= MINI_SUBAGENT_LIMITS.maxEditNone) {
-        return (
-          `edit+none conflict: another active edit subagent (${conflicting[0].id}) is working in the same Git repository or an overlapping directory. ` +
-          `For concurrent editing in the same repo, use isolation: "worktree" (max ${MINI_SUBAGENT_LIMITS.maxEditWorktree}), ` +
-          `or specify a separate cwd per repository for independent parallel edits.`
-        );
+      const local = conflicting.length >= MINI_SUBAGENT_LIMITS.maxEditNone ? conflicting[0] : undefined;
+      const bot = !local && (this.deps.readActivePiBotEditScopes ?? readActivePiBotEditScopes)()
+        .find((scope) => workScopesOverlap(requestedCwd, scope.cwd));
+      if (local || bot) {
+        const owner = bot
+          ? `active pi-bot ${bot.team}/${bot.bot} (cwd ${bot.cwd})`
+          : `active edit subagent ${local!.id} (cwd ${local!.requestedCwd})`;
+        const release = bot ? `, stop it with /bot stop ${bot.bot}` : "";
+        const message = `edit+none conflict with ${owner}: same worktree or an overlapping directory. ` +
+          `Use isolation: "worktree" (max ${MINI_SUBAGENT_LIMITS.maxEditWorktree}), specify a separate cwd${release}, or wait for completion.`;
+        this.deps.onEditConflict?.(message, callId);
+        return formatDiagnostic("mini-subagent", "edit_conflict", message);
       }
     }
     if (mode === "edit" && isolation === "worktree") {
@@ -367,7 +303,7 @@ export class MiniSubagentManager {
     return undefined;
   }
 
-  spawn(params: SpawnParams, parent: ParentSnapshot): Record<string, unknown> {
+  spawn(params: SpawnParams, parent: ParentSnapshot, callId?: string): Record<string, unknown> {
     if (this.closed) throw new Error("mini-subagent manager is shut down");
     const role = params.role?.trim();
     if (!role) throw new Error("role must be a non-empty string");
@@ -401,10 +337,10 @@ export class MiniSubagentManager {
     }
     if (!cwdStat.isDirectory()) throw new Error(`Working directory is not a directory: ${requestedCwd}`);
     const agentDir = parent.agentDir ?? getAgentDir();
-    if (isInsidePath(agentDir, requestedCwd)) {
+    if (isInsideOrEqual(agentDir, requestedCwd)) {
       throw new Error(`Working directory cannot be inside agentDir: ${requestedCwd}`);
     }
-    const conflict = this.slotConflict(mode, isolation, requestedCwd);
+    const conflict = this.slotConflict(mode, isolation, requestedCwd, undefined, callId);
     if (conflict) throw new Error(conflict);
 
     const id = `agent-${randomUUID().slice(0, 8)}`;
@@ -424,6 +360,7 @@ export class MiniSubagentManager {
       status: "starting",
       turns: 0,
       compactions: 0,
+      logEvents: 0,
       log: "",
       resultText: "",
       resultCacheTruncated: false,
@@ -509,7 +446,7 @@ export class MiniSubagentManager {
     record.queue = [];
     wakeWaiters(record);
     this.emitActiveCount();
-    this.scheduleNotify(record, 0, "failed", record.notifyOnExit);
+    this.scheduleNotify(record, 0, "failed");
     this.evictHistory();
   }
 
@@ -577,6 +514,7 @@ export class MiniSubagentManager {
       if (!run || run.finished || record.status !== "running") return;
       run.turns++;
       record.turns = run.turns;
+      wakeWaiters(record);
       return;
     }
     if (event.type === "compaction_end") {
@@ -605,6 +543,8 @@ export class MiniSubagentManager {
   private appendLog(record: AgentRecord, line: string) {
     record.log = record.log ? `${record.log}\n${line}` : line;
     record.log = clipUtf8Tail(record.log, MINI_SUBAGENT_LIMITS.maxLogBytes);
+    record.logEvents++;
+    wakeWaiters(record);
   }
 
   private async abortSession(record: AgentRecord) {
@@ -631,7 +571,6 @@ export class MiniSubagentManager {
     );
     const run: RunState = {
       token,
-      notifyOnExit,
       turns: 0,
       maxTurnsExceeded: false,
       aborted: false,
@@ -642,6 +581,8 @@ export class MiniSubagentManager {
       priorAssistantMessages,
     };
     record.currentRun = run;
+    record.notifyOnExit = notifyOnExit;
+    record.lastPoll = undefined;
     record.lastRunToken = token;
     record.status = "running";
     record.pendingTerminal = undefined;
@@ -654,6 +595,7 @@ export class MiniSubagentManager {
     const timer = setTimeout(() => this.onTimeout(record, run), record.timeoutSeconds * 1000);
     timer.unref?.();
     run.timeoutHandle = timer;
+    wakeWaiters(record);
     this.emitActiveCount();
     if (!session) {
       run.finished = true;
@@ -714,7 +656,7 @@ export class MiniSubagentManager {
     record.error = finalError;
     record.endedAt = this.now();
     wakeWaiters(record);
-    this.scheduleNotify(record, token, finalStatus, run.notifyOnExit);
+    this.scheduleNotify(record, token, finalStatus);
     this.emitActiveCount();
     if (record.queue.length > 0 && !record.closeRequested && !this.closed) {
       queueMicrotask(() => this.deliverQueued(record));
@@ -733,7 +675,7 @@ export class MiniSubagentManager {
     record.currentRun = undefined;
     record.queue = [];
     wakeWaiters(record);
-    this.scheduleNotify(record, run.token, status, run.notifyOnExit);
+    this.scheduleNotify(record, run.token, status);
     this.emitActiveCount();
     this.evictHistory();
   }
@@ -769,8 +711,8 @@ export class MiniSubagentManager {
     void this.completeTerminalCleanup(record, run, "timed_out", record.error);
   }
 
-  private scheduleNotify(record: AgentRecord, token: number, status: AgentStatus, notifyOnExit: boolean) {
-    if (!notifyOnExit) return;
+  private scheduleNotify(record: AgentRecord, token: number, status: AgentStatus) {
+    if (!record.notifyOnExit) return;
     queueMicrotask(() => {
       if (this.closed || record.evicted || record.closeRequested) return;
       if (record.consumedRunTokens.has(token) || record.notifiedRunTokens.has(token)) return;
@@ -797,7 +739,29 @@ export class MiniSubagentManager {
     return record.contextUsage ?? { tokens: null, context_window: 0, percent: null, compactions: record.compactions };
   }
 
-  async status(params: StatusParams, signal?: AbortSignal) {
+  // Sample before any wait or Git inspection. Elapsed time and presentation options are not progress.
+  private progress(record: AgentRecord): string {
+    return `${record.lastRunToken}:${record.status}:${record.turns}:${record.logEvents}:${this.readContextUsage(record).tokens}`;
+  }
+
+  beginPoll(id: string) {
+    const record = this.getRecord(id);
+    if (!isActive(record.status) || record.closeRequested) return;
+    const fingerprint = this.progress(record);
+    const progressed = record.lastPoll !== undefined && record.lastPoll !== fingerprint;
+    record.lastPoll = fingerprint;
+    return { fingerprint, progressed };
+  }
+
+  pollSnapshot(params: StatusParams & { agent_id: string }, armIfUnchanged?: string) {
+    const record = this.getRecord(params.agent_id);
+    const armed = armIfUnchanged !== undefined && !record.closeRequested && isActive(record.status) &&
+      this.progress(record) === armIfUnchanged;
+    if (armed) record.notifyOnExit = true;
+    return { armed, status: this.fullStatusView(record, params) };
+  }
+
+  async status(params: StatusParams, signal?: AbortSignal, untilProgress?: string) {
     if (!params.agent_id) {
       const agents = await Promise.all([...this.records.values()].map(async (record) => {
         if (record.status !== "starting") await this.refreshWorktreeInfoOnce(record);
@@ -807,7 +771,7 @@ export class MiniSubagentManager {
     }
     const record = this.getRecord(params.agent_id);
     const waitMs = params.wait_ms ?? 0;
-    if (waitMs > 0) await this.waitForRecord(record, waitMs, signal);
+    if (waitMs > 0) await this.waitForRecord(record, waitMs, signal, untilProgress);
     const terminal = isTerminal(record.status);
     if (waitMs > 0 && terminal) record.consumedRunTokens.add(record.lastRunToken);
     if (record.status !== "starting") await this.refreshWorktreeInfoOnce(record);
@@ -823,9 +787,10 @@ export class MiniSubagentManager {
     }
   }
 
-  private waitForRecord(record: AgentRecord, waitMs: number, signal?: AbortSignal) {
+  private waitForRecord(record: AgentRecord, waitMs: number, signal?: AbortSignal, untilProgress?: string) {
     const waitToken = record.currentRun?.token;
     const done = () => {
+      if (untilProgress !== undefined && this.progress(record) !== untilProgress) return true;
       if (record.pendingTerminal) return false;
       if (record.status === "closing") return false;
       if (record.status === "closed") return true;
@@ -871,7 +836,7 @@ export class MiniSubagentManager {
     });
   }
 
-  async send(params: SendParams) {
+  async send(params: SendParams, callId?: string) {
     if (this.closed) throw new Error("mini-subagent manager is shut down");
     if (typeof params.message !== "string" || !params.message.trim()) throw new Error("message must be a non-empty string");
     const record = this.getRecord(params.agent_id);
@@ -884,7 +849,7 @@ export class MiniSubagentManager {
       return this.spawnView(record);
     }
     if (record.status === "completed") {
-      const conflict = this.slotConflict(record.mode, record.isolation, record.requestedCwd, record.id);
+      const conflict = this.slotConflict(record.mode, record.isolation, record.requestedCwd, record.id, callId);
       if (conflict) throw new Error(conflict);
       if (!record.child) throw new Error(`Agent ${record.id} cannot accept a new run without a live session`);
       this.startRun(record, params.message, notifyOnExit);
@@ -1091,21 +1056,13 @@ export class MiniSubagentManager {
   }
 
   private resultPage(record: AgentRecord, offset: number) {
-    const bytes = Buffer.from(record.resultText, "utf8");
-    const total = bytes.length;
-    const requested = Number.isFinite(offset) ? Math.max(0, Math.trunc(offset)) : 0;
-    let start = Math.min(requested, total);
-    while (start < total && (bytes[start] & 0xc0) === 0x80) start++;
-    let end = Math.min(start + MINI_SUBAGENT_LIMITS.resultPageBytes, total);
-    while (end > start && end < total && (bytes[end] & 0xc0) === 0x80) end--;
-    const result = bytes.subarray(start, end).toString("utf8");
-    const next = end < total ? end : null;
+    const page = sliceUtf8ByBytes(record.resultText, Number.isFinite(offset) ? offset : 0, MINI_SUBAGENT_LIMITS.resultPageBytes);
     return {
-      result,
-      truncated: next !== null,
-      total_bytes: total,
-      offset: start,
-      next_offset: next,
+      result: page.text,
+      truncated: page.next_offset !== null,
+      total_bytes: page.total_bytes,
+      offset: page.start,
+      next_offset: page.next_offset,
       result_cache_truncated: record.resultCacheTruncated,
     };
   }

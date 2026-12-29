@@ -208,13 +208,15 @@ test("loads via lazy jiti, registers 4 tools + /bot with schema <= 4.5 KB, and f
     await handler({ type: "session_start", reason: "startup" }, mock.ctx);
   }
 
-  await assert.rejects(
-    () =>
-      mock.tools
-        .get("bot_manage")
-        .execute("call-1", { action: "init_team" }, undefined, undefined, mock.ctx),
-    (err: any) => err?.code === "gate_failed",
-  );
+  // Outside hc the control tools fail closed with a structured, redacted error result.
+  const closed = await mock.tools
+    .get("bot_manage")
+    .execute("call-1", { action: "init_team" }, undefined, undefined, mock.ctx);
+  assert.equal(closed.isError, true);
+  assert.equal(closed.structuredContent.ok, false);
+  assert.equal(closed.structuredContent.code, "gate_failed");
+  assert.match(closed.structuredContent.diagnostic, /^\[pi-bot:gate_failed\] /);
+  assert.equal(closed.structuredContent.message, closed.structuredContent.diagnostic.slice("[pi-bot:gate_failed] ".length));
 
   for (const handler of mock.handlers.get("session_shutdown") ?? []) {
     await handler({ type: "session_shutdown", reason: "quit" }, mock.ctx);
@@ -1208,7 +1210,7 @@ test("tool execute forwards AbortSignal to bot_send and bot_task returns structu
   assert.deepEqual(JSON.parse(sendResult.content[0].text), sendResult.structuredContent);
 });
 
-test("tool_call guard blocks mutating tools only for readonly worker identities", async (t) => {
+test("tool_call guard: readonly workers are default-denied and unverified workers get the read-only core only", async (t) => {
   const mod = await loadExtensionModule("../index.ts");
   const register = mod.default;
   const root = setupTempBotRoot(t, "pi-bot-index-readonly-");
@@ -1237,14 +1239,32 @@ test("tool_call guard blocks mutating tools only for readonly worker identities"
     },
     dispose() {},
   };
+  const previousId = process.env.HC_TERMINAL_ID;
+  process.env.HC_TERMINAL_ID = "term_coder";
+  t.after(() => {
+    if (previousId === undefined) delete process.env.HC_TERMINAL_ID;
+    else process.env.HC_TERMINAL_ID = previousId;
+  });
   const mock = createPiMock(root);
   register(mock.pi, { manager: fakeManager, enableWatchers: false });
-  for (const handler of mock.handlers.get("session_start") ?? []) {
-    await handler({ type: "session_start", reason: "startup" }, mock.ctx);
-  }
+  const restart = async () => {
+    for (const handler of mock.handlers.get("session_start") ?? []) {
+      await handler({ type: "session_start", reason: "startup" }, mock.ctx);
+    }
+  };
+  await restart();
   const toolCallHandlers = mock.handlers.get("tool_call") ?? [];
   assert.ok(toolCallHandlers.length >= 1);
+  const guard = async (toolName: string, input: Record<string, unknown> = {}) => {
+    let result: any;
+    for (const handler of toolCallHandlers) {
+      result = await handler({ type: "tool_call", toolName, toolCallId: "tc", input }, mock.ctx);
+    }
+    return result;
+  };
 
+  // Verified readonly worker: default-deny. Unknown MCP tools and search tools without
+  // verified provenance are denied just like the known mutating tools.
   for (const toolName of [
     "edit",
     "write",
@@ -1255,42 +1275,67 @@ test("tool_call guard blocks mutating tools only for readonly worker identities"
     "agent_close",
     "shell_task",
     "codemode",
+    "mcp__codebase-memory__store",
+    "fffind",
+    "ffgrep",
   ]) {
-    let result: any;
-    for (const handler of toolCallHandlers) {
-      result = await handler({ type: "tool_call", toolName, toolCallId: "tc", input: {} }, mock.ctx);
-    }
-    assert.deepEqual(result, {
-      block: true,
-      reason: `pi-bot readonly worker cannot invoke mutating tool: ${toolName}`,
-    });
+    assert.deepEqual(
+      await guard(toolName),
+      { block: true, reason: `[pi-bot:readonly] Readonly worker cannot invoke ${toolName}` },
+      toolName,
+    );
   }
 
-  for (const toolName of [
-    "read",
-    "grep",
-    "find",
-    "ls",
-    "bot_manage",
-    "bot_task",
-    "bot_send",
-    "bot_inbox",
-  ]) {
-    let result: any;
-    for (const handler of toolCallHandlers) {
-      result = await handler({ type: "tool_call", toolName, toolCallId: "tc", input: {} }, mock.ctx);
-    }
-    assert.equal(result, undefined, toolName);
+  // Collaboration is allowed only in shapes that cannot mutate the team or block the worker.
+  for (const [toolName, input] of [
+    ["read", {}],
+    ["grep", {}],
+    ["find", {}],
+    ["ls", {}],
+    ["agent_status", {}],
+    ["bot_manage", { action: "status" }],
+    ["bot_task", { action: "list" }],
+    ["bot_send", { to: "coder" }],
+    ["bot_inbox", {}],
+  ] as const) {
+    assert.equal(await guard(toolName, input), undefined, toolName);
+  }
+  for (const [toolName, input] of [
+    ["bot_manage", { action: "stop" }],
+    ["bot_manage", { action: "start", mode: "edit" }],
+    ["bot_task", { action: "cancel" }],
+    ["bot_send", { to: "all" }],
+    ["bot_send", { to: "coder", wait_ms: 1000 }],
+  ] as const) {
+    assert.equal((await guard(toolName, input))?.block, true, `${toolName} ${JSON.stringify(input)}`);
   }
 
-  fakeManager.identity.mode = "edit";
-  for (const toolName of ["edit", "write", "bash", "powershell"]) {
-    let result: any;
-    for (const handler of toolCallHandlers) {
-      result = await handler({ type: "tool_call", toolName, toolCallId: "tc", input: {} }, mock.ctx);
-    }
-    assert.equal(result, undefined, toolName);
+  // Identity whose live terminal no longer matches the team record: nothing but the read-only core.
+  fakeManager.identity = { ...fakeManager.identity, verified: false };
+  await restart();
+  for (const toolName of ["edit", "write", "bash", "fffind", "agent_status", "bot_send", "bot_inbox", "bot_manage"]) {
+    assert.deepEqual(
+      await guard(toolName, { action: "status" }),
+      { block: true, reason: `[pi-bot:identity_unverified] Worker identity unverified. Cannot invoke ${toolName}` },
+      toolName,
+    );
   }
+  for (const toolName of ["read", "grep", "find", "ls"]) {
+    assert.equal(await guard(toolName), undefined, toolName);
+  }
+
+  // Edit workers and coordinators are not governed by this guard.
+  fakeManager.identity = { ...fakeManager.identity, verified: true, mode: "edit" };
+  await restart();
+  for (const toolName of ["edit", "write", "bash", "powershell", "bot_send"]) {
+    assert.equal(await guard(toolName), undefined, toolName);
+  }
+  fakeManager.identity = { kind: "coordinator", team: "default", member: "coordinator", can_spawn: true, terminal_id: "term_coord" };
+  await restart();
+  for (const toolName of ["edit", "bash", "agent_spawn", "bot_manage"]) {
+    assert.equal(await guard(toolName, { action: "stop" }), undefined, toolName);
+  }
+
 });
 
 test("/bot teams lists active and closed teams, marks current team, and rejects extra args", async (t) => {

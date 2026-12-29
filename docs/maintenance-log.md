@@ -1,16 +1,16 @@
 # Pi 本地扩展与运行环境维护日志
 
 > 维护目录：`F:\ai-project\my-pi-extentions`（所有自研扩展源码统一放在 `extensions/`，所有文档统一放在 `docs/`）  
-> 运行基线：Windows、Node.js v24、`@earendil-works/pi-coding-agent@1.12.0`，主工作仓库 `dcom`。  
-> 本文件为总维护日志（按时间倒序记录已完成变更、当前有效基线及后续待优化问题）；单扩展架构设计归档于同目录：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[pi-bot-design.md](pi-bot-design.md)。
+> 运行基线：Windows、Node.js v24、`@earendil-works/pi-coding-agent@1.11.0`（2026-12-29 核对本机实际安装版本；此前条目中的 `1.12.0` 与实际不符，以本行为准），主工作仓库 `dcom`。  
+> 本文件为总维护日志（按时间倒序记录已完成变更、当前有效基线及后续待优化问题）；单扩展架构设计归档于同目录：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[pi-bot-design.md](pi-bot-design.md)；三扩展共用的治理规则见 [governance-design.md](governance-design.md)。
 
 ---
 
-## 一、当前有效基线（截至 2026-12-27）
+## 一、当前有效基线（截至 2026-12-29）
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合）+ `extensions/mini-subagent`（4 工具 + `/agents` + `git worktree` 隔离，共享 `extensions/_shared/worktree.ts`）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板） | `npm test` **186/186 通过**；Pi `v1.12.0` 加载 9 个扩展、0 报错、`shell-guard` 探针正常拦截 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合）+ `extensions/mini-subagent`（4 工具 + `/agents` + `git worktree` 隔离）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板）；三者共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **234/234 通过**（17 个文件）；默认 8.3 短路径 `TEMP` 下同样全绿，无需规避 |
 | 启用插件 | `modern-web-guidance`、`pi-web-access`、`@juicesharp/rpiv-todo`、`pi-sleep-agent`、`cc-safety-net` | 全部正常加载；`pi-subagents`（含 `pi-subagents/`、`missions/`）、`pi-deltabox`、`@plannotator/pi-extension` 及旧 `orca-*`/`jev.ts` 残留已清理移除 |
 | 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 11 个 1M 级模型：9 个 `1,000,000` 窗口设 `reserveTokens=820000`；2 个 `1,048,576` 窗口（`cc-switch-zhipu-glm/glm-5.3`、`glm-5.3-flash`）设 `reserveTokens=868576`；`keepRecentTokens=20000`。3 个 `codex`（272k/500k）模型保持默认 `16384/20000`。 | `SettingsManager` 解析 0 报错；11 个 1M 模型触发线均为 `> 180,000` tokens；残留 `contextMode` 段已删除 |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
@@ -28,6 +28,27 @@
 ---
 
 ## 二、更新记录日志
+
+### 2026-12-29 · 三扩展统一治理（`extensions/_shared/core` + `_shared/pi`）与缺陷修复
+
+1. **共享模块两层化**：新建 `_shared/core/{repo-scope,utf8,poll-guard,tool-policy,diagnostics}.ts`（纯 Node 内置模块，零运行时外部依赖）与 `_shared/pi/{governance,prompt-section,capabilities}.ts`（对 SDK 仅 type-only 引用）；共享状态经 `globalThis[Symbol.for("my-pi-extensions.governance.v1")]` 注册表按 `sessionId` 隔离，`session_shutdown` 清理；`_shared/worktree.ts` 改为复用 `repo-scope`。`governance.test.ts` 以静态检查固化边界：`core` 不得 import SDK/`typebox`，`pi` 仅 type-only，无 `index.ts` 桶文件，扩展互不 import，`shell-guard` 规则文件不提其他扩展的工具名。
+2. **轮询熔断与自动唤醒**：`PollGuard`（键为工具+目标）对 `shell_task`、`agent_status`、`bot_manage status`、`bot_inbox`、`bot_send wait_ms` 第 2 次指纹不变 `warn`、第 3 次 `break`；同一回合纯短 `sleep` 跨工具累计 >= 30s 亦 `break`；指纹按键序规范化比较（修复键序不同被误判为进展的隐患）。新用户输入、非扩展 `input`、成功 `write`/`edit` 才重置，自动唤醒回合不重置。**仅在唤醒已确认布防时**熔断消息才建议结束回合：`shell_task` 熔断前先 `armNotify(taskId)` 并返回 `wake_armed`。修复 `ShellTasks.wait()` 在终止状态已被 `wait` 结果带回后仍投递 `triggerTurn` followUp 的重复触发。
+3. **物理工作树写作用域**：`resolveWorktreeRoot`（最近的含 `.git` 文件/目录的祖先）+ `workScopesOverlap` 取代 `gitCommonDir`，同一仓库的两个 linked worktree 可并行 `edit+none`，父子目录仍互斥；`mini-subagent` 在 spawn/排队投递前经 `readActivePiBotEditScopes()` 无锁探测 pi-bot 编辑 Bot，冲突信息含 `team/bot (cwd …)` 并建议 `isolation: "worktree"` 或 `/bot stop <bot>`。
+4. **只读默认拒绝与身份门控**：`evaluateReadonlyTool` 以白名单取代黑名单，未知工具一律拒绝，`bot_*` 按角色限形（只读 `status`、单播无等待等）；pi-bot `discoverIdentity()` 失败或 Worker 实时终端与团队记录不匹配（`verified: false`）时只放行 `read/grep/find/ls`；`fffind/ffgrep` 需来源校验通过。4 个 `bot_*` 工具把 `PiBotError`（`.name/.code` 鸭子识别，跨模块副本兼容）格式化为 `isError` 结构化结果并脱敏。
+5. **其他缺陷修复**：pi-bot `startBot` 拒绝以 `agentDir`（遵循 `PI_CODING_AGENT_DIR`）、`PI_BOT_ROOT`、worktree 基目录作为 edit cwd，嵌套仓库按重叠判定；`waitForReply` 由 10ms 轮询改为 `fs.watch` + 250ms `unref` 兜底；`--exclude-tools` 复用 `KNOWN_MUTATING_TOOLS`。shell-guard `getDefaultConfigPath()` 遵循 `PI_CODING_AGENT_DIR`；`sync-sleep` 拦截仅在 `shell_task` 激活时追加改用提示。`mini-subagent` 的 `manager.test.ts` 中“linked worktree 与主仓库冲突”的旧断言改为可并行。
+6. **测试**：新增 `governance.test.ts`（14）；`npm test` **234/234 通过**（17 个文件，Node v24.22.3），默认 `TEMP=C:\Users\ADMINI~1\…`（8.3 短路径）与 `realpathSync.native` 长路径下均全绿：
+
+   | 扩展 | 测试文件 | 用例数 |
+   |---|---:|---:|
+   | `_shared` | 1 | 14 |
+   | `shell-guard` | 5 | 59 |
+   | `mini-subagent` | 4 | 32 |
+   | `pi-bot` | 7 | 129 |
+   | **合计** | **17** | **234** |
+
+   顺带消除 8.3 短路径 `TEMP` 下的历史失败：`pi-bot` `manager.test.ts` fixture 将 bot root 与工作目录分离且路径比较改用规范化路径（干净 HEAD 同条件复现失败，已对比验证）；`worktree-integration.test.ts` fixture 改用 `realpathSync.native`。另修复 `diagnostics.ts` `redact()` 的缺陷：ENV 风格变量名的替代项在 `/i` 下会匹配任意普通单词，导致 `isolation: "worktree"`、`wake_armed: true` 等正常诊断文本被误遮蔽，现改为大小写敏感并补回归断言。逐文件覆盖重点见 [README.md](../README.md) 测试表。
+7. **文档**：新建 [governance-design.md](governance-design.md)（依赖契约、轮询熔断与自动唤醒、写作用域与无锁探测边界、只读白名单、诊断格式与已知限制）；同步更新 [README.md](../README.md)（修正失效的 `D:/…/pi-extetions` 路径为当前仓库路径、测试表刷新）、[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[pi-bot-design.md](pi-bot-design.md) 中与现行实现不符的描述。
+8. **评审收口（复审 3 项）**：（P1）`agent_status` 去掉 `!params.wait_ms` 绕过——不传 `wait_ms` 的连查现在同样计入 `PollGuard`（`beginPoll` 对非活跃状态返回空，已完成子 Agent 的 `result_offset` 分页不受影响；`include_log` 首次开启与 `result_offset` 翻页视为新读取），`poll_break` 与 `shell_task`/`pi-bot` 对齐返回 `isError: true`；新增 `index.test.ts` 用例并反向验证（加回绕过即失败）。（P2）工具描述去重：自动唤醒指引仅在 `mini_subagent_policy` 系统提示分区，`agent_spawn` 只留并发与只读槽位规则，`agent_status` 只留 `wait_ms`/分页/自动唤醒简述。（P2）`governance.test.ts` 新增 `pi-bot/dashboard.ts` 传递导入图静态校验；pi-bot `poll()` 透传 `callId` 到 `diagnostics.record`。测试计数 `_shared` 14 / `mini-subagent` 32 / 合计 234；残留子代理 worktree 已清理并复审通过。
 
 ### 2026-12-27 · `extensions/pi-bot` Phase 1 + Phase 2 完成
 
@@ -118,6 +139,6 @@
 1. **统一目录归属**：所有 Pi 自研扩展源码统一放在 `F:\ai-project\my-pi-extentions\extensions\<name>\`；所有相关文档统一放在 `F:\ai-project\my-pi-extentions\docs\`，不散落到临时目录或其他业务仓库。
 2. **文档分层原则**：
    - 总维护日志仅保留 [maintenance-log.md](maintenance-log.md) 一份；每次配置改动、扩展发布或根因修复完成后，在“二、更新记录日志”顶部追加记录，并同步刷新基线与待优化问题。
-   - 单个扩展的详细架构与契约设计按 `docs/<extension>-design.md` 归档（当前：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[pi-bot-design.md](pi-bot-design.md)）。
+   - 单个扩展的详细架构与契约设计按 `docs/<extension>-design.md` 归档（当前：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[pi-bot-design.md](pi-bot-design.md)）；跨扩展共用的治理规则归档于 [governance-design.md](governance-design.md)，新增共享模块须同时补充其静态边界检查。
 3. **同步根 README**：新增扩展或变更扩展对外能力、限制与文档入口时，同步更新仓库根 [README.md](../README.md)。
 4. **事实与边界纪律**：严格区分“已落盘实测结果”、“待自然观察项”和“规划中项”；文档中不写入任何 API Key、Token、数据库密码或私有订阅地址。

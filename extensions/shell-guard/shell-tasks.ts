@@ -4,6 +4,7 @@ import { closeSync, mkdtempSync, openSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { clipUtf8Head, clipUtf8Tail } from "../_shared/core/utf8.ts";
 
 const LOG_LIMIT = 8 * 1024 * 1024;
 const MAX_RUNNING = 5;
@@ -39,7 +40,7 @@ type Task = {
   fd?: number;
   logWriteFailed: boolean;
   notify: boolean;
-  notifyHeld: boolean;
+  activeWaits: number;
   registered: boolean;
   deadline?: NodeJS.Timeout;
   drain?: NodeJS.Timeout;
@@ -105,14 +106,6 @@ function wakeWaiters(task: Task) {
   for (const wake of task.waiters) wake();
 }
 
-export function clipUtf8(text: string, maxBytes: number) {
-  const bytes = Buffer.from(text, "utf8");
-  if (bytes.length <= maxBytes) return text;
-  let end = maxBytes;
-  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
-  return bytes.subarray(0, end).toString("utf8");
-}
-
 function summary(task: Task) {
   const stream = task.child.stdin;
   return {
@@ -122,7 +115,7 @@ function summary(task: Task) {
     exit_code: task.code,
     wall_time_seconds: Math.round(((task.ended ?? Date.now()) - task.started) / 100) / 10,
     stdin_open: task.state === "running" && !task.stopping && stream.writable && !stream.writableEnded && !stream.destroyed,
-    ...(task.error ? { error: clipUtf8(task.error, 500) } : {}),
+    ...(task.error ? { error: clipUtf8Head(task.error, 500).text } : {}),
   };
 }
 
@@ -139,17 +132,13 @@ function snapshot(task: Task, lines = 80) {
   const keep = requested + (text.endsWith("\n") ? 1 : 0);
   const lineCut = split.length > keep;
   const selected = (lineCut ? split.slice(-keep) : split).join("\n");
-  const selectedBytes = Buffer.from(selected, "utf8");
-  let outputStart = 0;
-  if (selectedBytes.length > 3000) {
-    outputStart = selectedBytes.length - 3000;
-    while (outputStart < selectedBytes.length && (selectedBytes[outputStart] & 0xc0) === 0x80) outputStart++;
-  }
-  const output = selectedBytes.subarray(outputStart).toString("utf8");
+  const output = clipUtf8Tail(selected, 3000);
   return {
     ...summary(task),
+    wake_armed: task.state === "running" && task.stopping !== "cancelled" && task.notify,
+    output_bytes: task.bytes,
     output,
-    truncated: task.bytes > raw.length || lineCut || selectedBytes.length > 3000,
+    truncated: task.bytes > raw.length || lineCut || selected !== output,
     log_path: task.log,
     log_truncated: task.bytes > LOG_LIMIT || task.logWriteFailed,
   };
@@ -188,9 +177,8 @@ export class ShellTasks {
 
   armNotify(id: string) {
     const task = this.get(id);
-    if (task.state !== "running") return false;
+    if (this.closed || task.state !== "running" || task.stopping === "cancelled") return false;
     task.notify = true;
-    task.notifyHeld = true;
     return true;
   }
 
@@ -198,7 +186,12 @@ export class ShellTasks {
     const task = this.tasks.get(id);
     if (!task) return;
     task.notify = false;
-    task.notifyHeld = false;
+  }
+
+  private publishExit(task: Task) {
+    if (!this.closed && task.activeWaits === 0) {
+      this.changed?.(summary(task), task.notify && task.state !== "cancelled");
+    }
   }
 
   async start(options: Launch): Promise<string> {
@@ -253,7 +246,7 @@ export class ShellTasks {
         fd,
         logWriteFailed: false,
         notify: false,
-        notifyHeld: false,
+        activeWaits: 0,
         registered: false,
       };
       fd = undefined; // Ownership moved to the task.
@@ -325,10 +318,7 @@ export class ShellTasks {
         currentTask.state = currentTask.stopping ?? (code === 0 ? "completed" : "failed");
         if (signal && !currentTask.stopping) currentTask.error = currentTask.error ?? `Terminated by ${signal}`;
         wakeWaiters(currentTask);
-        if (!this.closed) {
-          const shouldNotify = currentTask.notify && currentTask.state !== "cancelled";
-          this.changed?.(summary(currentTask), shouldNotify && !currentTask.notifyHeld);
-        }
+        this.publishExit(currentTask);
       });
       child.once("spawn", () => {
         if (!this.closed) {
@@ -453,31 +443,32 @@ export class ShellTasks {
 
   async wait(id: string, ms: number, signal?: AbortSignal) {
     const task = this.get(id);
+    signal?.throwIfAborted();
+    if (task.state !== "running" || ms <= 0) return snapshot(task);
+
+    // Close wakes all pending consumers. Only the last one publishes the exit,
+    // and an aborted wait must not consume a notification.
+    task.activeWaits++;
     try {
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          task.waiters.delete(wake);
+          signal?.removeEventListener("abort", wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, ms);
+        timer.unref?.();
+        task.waiters.add(wake);
+        signal?.addEventListener("abort", wake, { once: true });
+      });
       signal?.throwIfAborted();
-      if (task.state === "running" && ms > 0) {
-        await new Promise<void>((resolve) => {
-          const wake = () => {
-            clearTimeout(timer);
-            task.waiters.delete(wake);
-            signal?.removeEventListener("abort", wake);
-            resolve();
-          };
-          const timer = setTimeout(wake, ms);
-          timer.unref?.();
-          task.waiters.add(wake);
-          signal?.addEventListener("abort", wake, { once: true });
-        });
-        signal?.throwIfAborted();
-      }
-      return snapshot(task);
+      const result = snapshot(task);
+      if (result.status !== "running") task.notify = false;
+      return result;
     } finally {
-      if (task.notifyHeld) {
-        task.notifyHeld = false;
-        if (task.state !== "running") {
-          task.notify = false;
-        }
-      }
+      task.activeWaits--;
+      if (task.ended !== undefined) this.publishExit(task);
     }
   }
 

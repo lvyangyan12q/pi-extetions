@@ -1,8 +1,16 @@
 import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { createHash } from "node:crypto";
+import { registerGovernance } from "../_shared/pi/governance.ts";
+import { applyPromptSection } from "../_shared/pi/prompt-section.ts";
+import { formatDiagnostic, redact } from "../_shared/core/diagnostics.ts";
+import { comparablePath } from "../_shared/core/repo-scope.ts";
+import { evaluateReadonlyTool, KNOWN_READONLY_SEARCH_TOOLS, READONLY_CORE_TOOLS } from "../_shared/core/tool-policy.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { isPiBotError } from "./store.ts";
 import {
-  PiBotError,
   PiBotManager,
   type BotInboxInput,
   type BotManageInput,
@@ -15,17 +23,25 @@ const WORKER_PROMPT_SECTION = "pi_bot_worker";
 const DEFAULT_DEBOUNCE_MS = 200;
 const DEFAULT_POLL_MS = 5000;
 const DEFAULT_WORKER_POLL_MS = 5000;
-const READONLY_BLOCKED_TOOLS = new Set([
-  "edit",
-  "write",
-  "bash",
-  "powershell",
-  "agent_spawn",
-  "agent_send",
-  "agent_close",
-  "shell_task",
-  "codemode",
-]);
+const ASYNC_POLICY = "Check bot_inbox on new mail. With notifications active, end the turn when idle. Never sleep or repeatedly poll for replies.";
+
+function verifiedSearchTool(pi: ExtensionAPI, name: string): boolean {
+  if (!KNOWN_READONLY_SEARCH_TOOLS.some(tool => tool === name)) return false;
+  const info = pi.getAllTools?.().find(tool => tool.name === name)?.sourceInfo;
+  if (info?.scope !== "user" || info.origin !== "package" || info.source !== "npm:@ff-labs/pi-fff" || !info.path) return false;
+  const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+  const entry = path.join(agentDir, "npm/node_modules/@ff-labs/pi-fff/src/index.ts");
+  return fs.existsSync(entry) && comparablePath(info.path) === comparablePath(entry);
+}
+
+function compactDetails(details: unknown): unknown {
+  if (typeof details === "string") return redact(details, 160);
+  if (!details || typeof details !== "object") return details;
+  return Object.fromEntries(Object.entries(details).filter(([key, value]) =>
+    !/command|argv|cmd|env|token|secret|password|auth|key|stdout|stderr|body/i.test(key) &&
+    ["string", "boolean", "number"].includes(typeof value),
+  ).slice(0, 8).map(([key, value]) => [key, typeof value === "string" ? redact(value, 120) : value]));
+}
 
 export interface PiBotExtensionOptions {
   manager?: PiBotManager;
@@ -34,6 +50,7 @@ export interface PiBotExtensionOptions {
   pollIntervalMs?: number;
   workerPollIntervalMs?: number;
   enableWatchers?: boolean;
+  extraAllowedTools?: readonly string[];
 }
 
 const manageSchema = Type.Object({
@@ -121,10 +138,12 @@ const inboxSchema = Type.Object({
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
 });
 
-function toolResult(data: Record<string, unknown>): any {
+function toolResult(data: Record<string, unknown>, isError = false): any {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
     structuredContent: data as any,
+    // Failures carry ok=false plus a code (PiBotError, poll-break); ordinary results use `reason`.
+    isError: isError || (data.ok === false && typeof data.code === "string") || undefined,
     details: undefined,
   };
 }
@@ -221,6 +240,8 @@ export default function piBotExtension(
   pi: ExtensionAPI,
   options: PiBotExtensionOptions = {},
 ): void {
+  const governance = registerGovernance(pi);
+  let identityConfirmed = false;
   let manager: PiBotManager | undefined;
   let uiCtx: ExtensionContext | undefined;
   let watcher: fs.FSWatcher | undefined;
@@ -426,12 +447,14 @@ export default function piBotExtension(
     cleanupLocalState();
     const generation = watcherGeneration;
     uiCtx = ctx;
+    identityConfirmed = false;
     notifiedCoordinatorIds.clear();
     if (!fixedManager) manager = undefined;
     const instance = ensureManager(ctx);
     try {
       const identity = await instance.discoverIdentity();
       if (generation !== watcherGeneration) return;
+      identityConfirmed = identity.kind === "coordinator" || (identity.kind === "worker" && identity.verified !== false);
       if (identity.kind === "worker") {
         setupWorkerTimer();
         if (identity.terminal_id) refreshStatusBar(ctx);
@@ -455,6 +478,7 @@ export default function piBotExtension(
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    identityConfirmed = false;
     cleanupLocalState();
     const activeCtx = ctx ?? uiCtx;
     if (activeCtx?.hasUI) activeCtx.ui.setStatus(STATUS_KEY, undefined);
@@ -467,37 +491,28 @@ export default function piBotExtension(
     uiCtx = undefined;
   });
 
-  pi.on("tool_call", async (event: any) => {
-    const activeManager = manager ?? fixedManager;
-    if (
-      activeManager?.identity?.kind === "worker" &&
-      activeManager.identity.mode === "readonly" &&
-      READONLY_BLOCKED_TOOLS.has(event?.toolName)
-    ) {
-      return {
-        block: true,
-        reason: `pi-bot readonly worker cannot invoke mutating tool: ${event.toolName}`,
-      };
+  pi.on("tool_call", (event, ctx) => {
+    const instance = manager ?? fixedManager;
+    const identity = instance?.identity;
+    const name = event.toolName;
+    const pending = !identityConfirmed && (process.env.HC_TERMINAL_ID || instance?.terminalId || identity?.kind === "worker");
+    if (pending) {
+      if (READONLY_CORE_TOOLS.some(tool => tool === name)) return;
+    } else {
+      if (identity?.kind !== "worker" || identity.mode === "edit") return;
+      if (evaluateReadonlyTool(name, event.input, options.extraAllowedTools) || verifiedSearchTool(pi, name)) return;
     }
+    const rule = pending ? "identity_unverified" : "readonly";
+    const message = pending ? `Worker identity unverified. Cannot invoke ${name}` : `Readonly worker cannot invoke ${name}`;
+    governance(ctx).diagnostics.record(STATUS_KEY, rule, message, event.toolCallId);
+    return { block: true, reason: formatDiagnostic(STATUS_KEY, rule, message) };
   });
 
-  pi.on("before_agent_start", (event: any) => {
-    if (!manager || manager.identity?.kind !== "worker") return;
-    const prompt = manager.buildWorkerPrompt();
-    if (!prompt) return;
-    const promptOptions = event.systemPromptOptions;
-    if (
-      promptOptions &&
-      typeof promptOptions.sections === "object" &&
-      promptOptions.sections !== null &&
-      promptOptions.forceSystemPrompt === undefined
-    ) {
-      promptOptions.sections[WORKER_PROMPT_SECTION] = prompt;
-      return;
-    }
-    return {
-      systemPrompt: `${event.systemPrompt}\n\n<${WORKER_PROMPT_SECTION}>\n${prompt}\n</${WORKER_PROMPT_SECTION}>`,
-    };
+  pi.on("before_agent_start", (event) => {
+    const worker = manager?.identity?.kind === "worker";
+    const prompt = worker ? manager?.buildWorkerPrompt() : undefined;
+    return applyPromptSection(event, worker ? WORKER_PROMPT_SECTION : "pi_bot_coordinator",
+      prompt ? `${prompt}\n${ASYNC_POLICY}` : ASYNC_POLICY);
   });
 
   pi.on("agent_end", async (event: any) => {
@@ -513,29 +528,54 @@ export default function piBotExtension(
     }
   });
 
+  async function runTool(ctx: ExtensionContext, callId: string, run: (instance: PiBotManager) => Promise<object>) {
+    try {
+      return toolResult({ ...await run(ensureManager(ctx)) });
+    } catch (error) {
+      if (!isPiBotError(error)) throw error;
+      const { code, message, details } = error;
+      governance(ctx).diagnostics.record(STATUS_KEY, code, message, callId);
+      return toolResult({ ok: false, code, message: redact(message), details: compactDetails(details),
+        diagnostic: formatDiagnostic(STATUS_KEY, code, message) });
+    }
+  }
+
+  function poll(ctx: ExtensionContext, callId: string, tool: string, target: string, fingerprint: unknown, team: string) {
+    const { polls, diagnostics } = governance(ctx);
+    const step = polls.poll(tool, target, fingerprint);
+    if (step === "ok") return;
+    const armed = !!workerTimer || (!!pollTimer && watchedTeam === team);
+    const hint = armed ? "End this turn. New mail will wake the session." : "Check again after progress or new input.";
+    if (step === "warn") return { warning: `No progress. ${hint}` };
+    const message = `${tool} polling stopped. ${hint}`;
+    diagnostics.record(STATUS_KEY, "poll-break", message, callId);
+    return { ok: false, code: "poll-break", wake_armed: armed, message: formatDiagnostic(STATUS_KEY, "poll-break", message) };
+  }
+
   pi.registerTool({
     name: "bot_manage",
     label: "Bot manage",
     description:
       "Manage pi-bot teams: init_team, start, stop, status, focus, open_dashboard, close_team. Supports profiles, git worktree isolation, safe worktree cleanup, and the herdr-app dashboard control tab.",
     parameters: manageSchema,
-    async execute(_callId, params, _signal, _onUpdate, ctx) {
-      const instance = ensureManager(ctx);
-      const result = await instance.manage(params as BotManageInput);
-      if (
-        result.action === "init_team" ||
-        result.action === "status" ||
-        result.action === "open_dashboard"
-      ) {
-        if (instance.identity?.kind !== "worker") setupCoordinatorWatcher(result.team);
-      }
-      if (result.action === "close_team") {
-        clearCoordinatorRuntime();
-        refreshStatusBar(ctx, result.team, true);
-      } else {
-        refreshStatusBar(ctx, result.team);
-      }
-      return toolResult(result as unknown as Record<string, unknown>);
+    async execute(callId, params, _signal, _onUpdate, ctx) {
+      return runTool(ctx, callId, async (instance) => {
+        const result = await instance.manage(params as BotManageInput);
+        if (["init_team", "status", "open_dashboard"].includes(result.action) && instance.identity?.kind !== "worker") {
+          setupCoordinatorWatcher(result.team);
+        }
+        if (result.action === "close_team") clearCoordinatorRuntime();
+        refreshStatusBar(ctx, result.team, result.action === "close_team");
+        if (result.action !== "status") {
+          governance(ctx).polls.reset();
+          return result;
+        }
+        const bots = result.bots ?? (result.bot ? [result.bot] : []);
+        const progress = [bots.map(bot => [bot.name, bot.status, bot.current_task_id, bot.instance_id]),
+          result.tasks_summary, result.output, instance.getCoordinatorUnreadNotice?.()?.unread_count];
+        const decision = poll(ctx, callId, "bot_manage", `${result.team}/${params.name ?? "all"}`, progress, result.team);
+        return decision?.code ? decision : { ...result, ...decision };
+      });
     },
   });
 
@@ -545,11 +585,13 @@ export default function piBotExtension(
     description:
       "Create, list, get, or update team tasks with DFS cycle checks, deferred dependency dispatch, and Worker permission restrictions.",
     parameters: taskSchema,
-    async execute(_callId, params, _signal, _onUpdate, ctx) {
-      const instance = ensureManager(ctx);
-      const result = await instance.task(params as BotTaskInput);
-      refreshStatusBar(ctx, result.team);
-      return toolResult(result as unknown as Record<string, unknown>);
+    async execute(callId, params, _signal, _onUpdate, ctx) {
+      return runTool(ctx, callId, async (instance) => {
+        const result = await instance.task(params as BotTaskInput);
+        if (result.action === "create" || result.action === "update") governance(ctx).polls.reset();
+        refreshStatusBar(ctx, result.team);
+        return result;
+      });
     },
   });
 
@@ -559,11 +601,27 @@ export default function piBotExtension(
     description:
       "Send a message to a Bot, coordinator, or all live Bots (Coordinator only). Supports task links, reply_to, artifacts, and Coordinator-only wait_ms.",
     parameters: sendSchema,
-    async execute(_callId, params, signal, _onUpdate, ctx) {
-      const instance = ensureManager(ctx);
-      const result = await instance.send(params as BotSendInput, { signal });
-      refreshStatusBar(ctx, result.team);
-      return toolResult(result as unknown as Record<string, unknown>);
+    async execute(callId, params, signal, _onUpdate, ctx) {
+      return runTool(ctx, callId, async (instance) => {
+        const input = params as BotSendInput;
+        const team = input.team || instance.activeTeam;
+        const target = `${team}/${input.to}`;
+        const { polls } = governance(ctx);
+        let decision;
+        if (input.wait_ms) {
+          // Check before sending so a blocked retry never posts a duplicate message.
+          const { wait_ms, ...message } = input;
+          const digest = createHash("sha256").update(JSON.stringify(message)).digest("hex");
+          const unread = instance.getCoordinatorUnreadNotice?.();
+          decision = poll(ctx, callId, "bot_send", target, [digest, unread?.unread_count, unread?.ids.at(-1)], team);
+          if (decision?.code) return decision;
+        }
+        const result = await instance.send(input, { signal });
+        if (input.wait_ms && !result.reply) polls.resetExcept("bot_send", target);
+        else polls.reset();
+        refreshStatusBar(ctx, result.team);
+        return result.reply ? result : { ...result, ...decision };
+      });
     },
   });
 
@@ -573,10 +631,17 @@ export default function piBotExtension(
     description:
       "Read unread/read mailbox messages with <= 8 KB UTF-8 pagination, optional task filter, mark_read support, and message_id body_offset continuation.",
     parameters: inboxSchema,
-    async execute(_callId, params, _signal, _onUpdate, ctx) {
-      const instance = ensureManager(ctx);
-      const result = await instance.inbox(params as BotInboxInput);
-      return toolResult(result as unknown as Record<string, unknown>);
+    async execute(callId, params, _signal, _onUpdate, ctx) {
+      return runTool(ctx, callId, async (instance) => {
+        const input = params as BotInboxInput;
+        const result = await instance.inbox(input);
+        const target = `${result.team}/${input.message_id ?? input.task_id ?? "all"}`;
+        const progress = [result.remaining_unread, input.body_offset ?? 0, input.unread_only, input.limit,
+          result.messages.map(message => [message.id, message.next_offset])];
+        if (result.marked_read_count) governance(ctx).polls.reset();
+        const decision = poll(ctx, callId, "bot_inbox", target, progress, result.team);
+        return decision?.code ? decision : { ...result, ...decision };
+      });
     },
   });
 
@@ -640,7 +705,7 @@ export default function piBotExtension(
             : "(no bots)";
           const summary = result.tasks_summary ?? {};
           ctx.ui.notify(
-            `🤖 ${result.team} (${result.gui_mode ?? "headless"})\nBOTS\n${botLines}\nTASKS ${JSON.stringify(summary)}`,
+            `🤖 ${result.team} (${result.gui_mode ?? "headless"})\nBOTS\n${botLines}\nTASKS ${JSON.stringify(summary)}\n${governance(ctx).diagnostics.summary()}`,
             "info",
           );
           refreshStatusBar(ctx, result.team);
@@ -787,8 +852,8 @@ export default function piBotExtension(
         );
       } catch (err) {
         const message =
-          err instanceof PiBotError
-            ? `${err.code}: ${err.message}`
+          isPiBotError(err)
+            ? `${err.code}: ${redact(err.message)}`
             : err instanceof Error
               ? err.message
               : String(err);

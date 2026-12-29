@@ -43,7 +43,7 @@
    - 父会话的 `/new`、会话切换、fork、reload 与 `session_shutdown` 均触发同一清理链。
 3. **阻断 `shell-guard` 在子会话内开启后台 Bash（不改 `shell-guard`）**：
    - 完整加载 `shell-guard` 会注册带 `background` / `yield_time_ms` / `interactive` 的同名 `bash`，仅在 `tools` 列表排除 `shell_task` 仍能被模型触发后台任务。
-   - 利用 Pi v1.11.0 注册顺序（`agent-session.js:3065`：SDK `customTools` 最后覆盖扩展同名工具，而 `tool_call` 钩子按工具名 `"bash"` 派发），在 `edit` 子会话通过 `customTools` 传入 Pi 原生 `createBashToolDefinition(childCwd)`：既彻底屏蔽子会话后台参数，又完整保留 `shell-guard` 扫盘/超时护栏与 `cc-safety-net` 危险命令拦截，**零改动 `shell-guard`**。
+   - 子会话只加载 `shell-guard/guard-only.ts`（纯护栏入口：仅注册 `tool_call`/超时钩子，不注册 `bash`/`shell_task` 工具），并以 `tools` 白名单（`readonly`: `read/grep/find/ls`；`edit`: 追加 `edit/write/bash`）配合 `setActiveToolsByName` 锁定工具集，启动后校验无误注册的后台工具或后台参数（否则 fail-closed）。既彻底屏蔽子会话后台能力，又完整保留 `shell-guard` 扫盘/超时护栏与 `cc-safety-net` 危险命令拦截。（早期方案曾设想经 SDK `customTools` 覆盖同名 `bash`，现行实现未采用。）
 4. **安全扩展发现与禁触发 npm 安装**：
    - 子会话不得直接复制父 `packages` 或传入 `"npm:cc-safety-net"`（`DefaultResourceLoader` 仍会调用包解析器，可能在 spawn 时触发 npm 安装）。
    - 从父会话已加载命令 `pi.getCommands()` 读取 `sourceInfo.path` 并校验身份与来源：`shell-guard` 仅接受同仓预期入口或受信任用户显式配置路径；`cc-safety-net` 校验包名与 `package.json` 的 `pi.extensions` 声明（本机 2.11.1 指向 `dist/pi/index.js`），取 `realpath` 去重后仅把本地文件路径传入子 `DefaultResourceLoader({ noExtensions: true, additionalExtensionPaths })`。
@@ -84,7 +84,7 @@ stateDiagram-v2
 - **占槽态**：`starting`、`running`、`closing` 三态均占用并发槽；进入终态 `completed` / `failed` / `timed_out` / `closed` 后立即释放并发槽。
 - **并发配额**：
   - 全局活跃上限：**≤ 4** 个；
-  - `edit` + `isolation: "none"`（原地编辑）：同一 Git 仓库或重叠目录内 **≤ 1** 个（同时提醒父会话避开其修改文件）；不同仓库/互不重叠目录可并行（各自传入独立 `cwd` 并共享全局 ≤ 4 上限）；同仓并行编辑请改用 `isolation: "worktree"`；
+  - `edit` + `isolation: "none"`（原地编辑）：同一**物理工作树**（最近的含 `.git` 文件或目录的祖先；同一仓库的两个 linked worktree 视为独立）或重叠目录内 **≤ 1** 个（同时提醒父会话避开其修改文件）；不同工作树/互不重叠目录可并行（各自传入独立 `cwd` 并共享全局 ≤ 4 上限）；同工作树并行编辑请改用 `isolation: "worktree"`；spawn、排队投递与完成会话复用前还会经 `_shared/core/repo-scope.ts` 的 `readActivePiBotEditScopes()` 无锁探测活跃的 pi-bot `edit+none` Bot，冲突时返回 `[mini-subagent:edit_conflict]`（含 `team/bot (cwd …)` 与 `/bot stop` 建议）；
   - `edit` + `isolation: "worktree"`：**≤ 2** 个（计入总上限 4）；
   - `readonly` + `isolation: "worktree"`：**直接报错拒绝**（只读无需建树）。
 - **取消宽限与 `closing` 态**：`agent_close` 发起 `abort()` 后等待有限宽限期；若子工具或 Windows 子进程超时未退出，状态保持 `closing` 并继续占槽，绝不谎报 `closed`，待后台真正收尾后再转 `closed` 释放槽位。
@@ -163,6 +163,7 @@ stateDiagram-v2
    - **上下文水位可观测**：返回 `context_usage: { tokens, context_window, percent, compactions }`（来自子会话 `session.getContextUsage()` 与 `compaction_end` 统计），便于父会话和 `/agents` 观察子 Agent 上下文消耗与自动压缩次数。
    - **长结果纯内存分页**：子 Agent 完整最终文本缓存在内存上限内（如 ≤ 256 KB UTF-8）；`agent_status` 每次按 UTF-8 字符边界安全切分返回 **≤ 4 KB**，附带 `{ truncated, total_bytes, offset, next_offset }`，父会话可按需用 `result_offset` 续读，`/agents show <id>` 人工可直接看完整文本；**首版不做自动落盘文件与费用估算**，保持零额外磁盘垃圾。
    - **通知与等待去重**：每轮运行持独立 `runToken`；若 `agent_status(id, wait_ms)` 在本轮结束时已领走结果，则抑制同一 `runToken` 的 `followUp` 重复通知；反之则发送精简单条 `followUp`（仅含 `agent_id`、`role`、`status` 与提示用 `agent_status` 查看详情），父会话进入 `shutdown` 后停止一切投递。
+   - **轮询熔断**：`agent_status`（无论是否带 `wait_ms`）对同一运行中 `agent_id` 连续无进展（状态/输出字节/轮次均未变）第 2 次返回 `poll_warn`、第 3 次返回 `poll_break` 并跳过等待（`isError: true`）；已完成子 Agent 的 `result_offset` 分页不计入，`include_log` 首次开启或翻页视为新读取。因 `notify_on_exit` 默认开启，熔断消息直接建议结束回合等待自动唤醒。规则与重置条件见 [governance-design.md](governance-design.md) 第 2 节。
 
 3. **`agent_send`**
    ```ts

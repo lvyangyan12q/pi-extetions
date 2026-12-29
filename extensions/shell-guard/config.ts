@@ -55,7 +55,8 @@ export const DEFAULT_CONFIG: ShellGuardConfig = {
 };
 
 export function getDefaultConfigPath(): string {
-  return join(homedir(), ".pi", "agent", "shell-guard.json");
+  const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  return join(agentDir, "shell-guard.json");
 }
 
 function isPositiveFiniteNumber(value: unknown): value is number {

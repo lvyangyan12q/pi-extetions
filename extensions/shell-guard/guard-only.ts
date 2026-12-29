@@ -1,6 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isProbe } from "../_shared/core/diagnostics.ts";
+import { detectActiveCapabilities } from "../_shared/pi/capabilities.ts";
+import { registerGovernance } from "../_shared/pi/governance.ts";
+import { applyPromptSection } from "../_shared/pi/prompt-section.ts";
 import { loadConfig, type ScopeGuardMode, type ShellGuardConfig } from "./config.ts";
-import { inspectShellCommand, resolveDefaultTimeout, type ShellKind } from "./scope-guard.ts";
+import { buildSyncSleepBlock, inspectShellCommand, resolveDefaultTimeout, type ShellKind } from "./scope-guard.ts";
 
 const POLICY_SECTION_KEY = "shell_guard_policy";
 
@@ -14,7 +18,7 @@ const PURE_FOREGROUND_POLICY = [
 const INTERACTIVE_BACKGROUND_POLICY = [
   PURE_FOREGROUND_POLICY,
   "- For long commands, use background: true or yield_time_ms and monitor them with shell_task.",
-  "- Never wait with synchronous sleep loops for a running background command or asynchronous subagent/subtask (such as sleep 60, sleep 240, or sleep 60; tail ...). Use shell_task (wait/status/output) for background commands, or end the current turn and wait for the asynchronous wake-up notification (notify_on_exit: true).",
+  "- Never wait for a background command or asynchronous subagent/subtask with synchronous sleep loops (such as sleep 60, sleep 240, or sleep 60 followed by tail). Check shell_task briefly. Only end the current turn to await a wake-up notification when it is armed (notify_on_exit: true or wake_armed=true).",
 ].join("\n");
 
 interface ShellToolInput {
@@ -47,65 +51,60 @@ export function registerShellGuard(
   const options: RegisterShellGuardOptions = isConfig(optionsOrConfig)
     ? { configOverride: optionsOrConfig, includeBackgroundPolicy: false }
     : (optionsOrConfig ?? {});
+  const governance = registerGovernance(pi);
   const configOverride = options.configOverride;
-  const basePolicy = options.includeBackgroundPolicy ? INTERACTIVE_BACKGROUND_POLICY : PURE_FOREGROUND_POLICY;
-  function searchPolicy() {
-    const tools = pi.getActiveTools?.() ?? [];
-    if (tools.includes("fffind") && tools.includes("ffgrep")) {
-      return "Search first with fffind for paths and ffgrep for symbols or content. Fall back to Pi native grep/find when available.";
-    }
-    return "Prefer Pi native grep/find when available for code and file searches.";
+  let modeOverride: ScopeGuardMode | undefined;
+  let config = configOverride ?? loadConfig();
+
+  function hints() {
+    const { hasFff, hasShellTask } = detectActiveCapabilities(pi);
+    return {
+      background: options.includeBackgroundPolicy && hasShellTask,
+      search: hasFff
+        ? "Search first with fffind for paths and ffgrep for symbols or content. Fall back to Pi native grep/find when available."
+        : "Prefer Pi native grep/find when available for code and file searches.",
+    };
   }
-  let config: ShellGuardConfig = configOverride ?? loadConfig();
 
   pi.on("session_start", () => {
-    if (!configOverride) {
-      config = loadConfig();
-    }
+    config = configOverride ?? loadConfig();
+    if (modeOverride) config = { ...config, scopeGuard: { ...config.scopeGuard, mode: modeOverride } };
   });
+  pi.on("session_shutdown", () => { modeOverride = undefined; });
 
   pi.on("before_agent_start", (event) => {
     if (!config.policy.enabled) return;
-
-    const policyText = `${basePolicy}\n- ${searchPolicy()}`;
-    const promptOptions = event.systemPromptOptions;
-    if (
-      promptOptions &&
-      typeof promptOptions.sections === "object" &&
-      promptOptions.sections !== null &&
-      promptOptions.forceSystemPrompt === undefined
-    ) {
-      promptOptions.sections[POLICY_SECTION_KEY] = policyText;
-      return;
-    }
-
-    return {
-      systemPrompt: `${event.systemPrompt}\n\n<${POLICY_SECTION_KEY}>\n${policyText}\n</${POLICY_SECTION_KEY}>`,
-    };
+    const { background, search } = hints();
+    const policy = background ? INTERACTIVE_BACKGROUND_POLICY : PURE_FOREGROUND_POLICY;
+    return applyPromptSection(event, POLICY_SECTION_KEY, `${policy}\n- ${search}`);
   });
 
   pi.on("tool_call", async (event, ctx) => {
+    const { polls, diagnostics } = governance(ctx);
+    const probe = isProbe(event.toolCallId);
     const shell = getShellKind(event.toolName);
-    if (!shell) return;
-
     const input = event.input as ShellToolInput | undefined;
-    if (!input || typeof input.command !== "string" || input.command.trim() === "") {
+    if (!shell || !input || typeof input.command !== "string" || input.command.trim() === "") {
+      if (!probe) polls.sleep(0);
       return;
     }
 
-    // 1. High-confidence unbounded recursive scan guard (using ctx.cwd for relative targets)
-    const decision = inspectShellCommand(shell, input.command, config, ctx?.cwd);
+    let decision = inspectShellCommand(shell, input.command, config, ctx?.cwd);
+    if (!probe && decision.action === "allow" && polls.sleep(decision.pureSleepSeconds ?? 0) === "break") {
+      decision = buildSyncSleepBlock("连续纯等待累计至少 30 秒");
+    }
     if (decision.action === "block") {
       const isSyncSleep = decision.rule === "sync-sleep";
-      const reason = isSyncSleep ? decision.reason : `${decision.reason}\n${searchPolicy()}`;
-      if (config.scopeGuard.mode === "confirm" && ctx?.hasUI) {
-        const ok = await ctx.ui.confirm(
+      const { background, search } = hints();
+      const hint = isSyncSleep ? (background ? "等待后台命令请用 shell_task 短暂检查进度。" : "") : search;
+      const reason = hint ? `${decision.reason}\n${hint}` : decision.reason;
+      const approved = config.scopeGuard.mode === "confirm" && ctx?.hasUI &&
+        await ctx.ui.confirm(
           isSyncSleep ? "Shell Guard: 检测到同步长等待/轮询" : "Shell Guard: 检测到无边界递归扫描",
           `${reason}\n\n命令: ${input.command}\n\n确认放行该命令吗？`,
         );
-        if (!ok) return { block: true, reason };
-      } else {
-        // Default mode "block", or fail closed when no UI is available (-p / JSON mode).
+      if (!approved) {
+        diagnostics.record("shell-guard", decision.rule, reason, event.toolCallId);
         return { block: true, reason };
       }
     }
@@ -131,9 +130,10 @@ export function registerShellGuard(
       const sub = (parts[0] ?? "status").toLowerCase();
 
       if (sub === "reload") {
+        modeOverride = undefined;
         config = configOverride ?? loadConfig();
         ctx.ui.notify(
-          `shell-guard 配置已重载 (mode=${config.scopeGuard.mode}, timeout=${config.timeouts.defaultSeconds}/${config.timeouts.searchSeconds}/${config.timeouts.buildSeconds}s, max=${config.timeouts.maxSeconds}s)`,
+          `shell-guard 配置已重载，会话模式覆盖已清除 (mode=${config.scopeGuard.mode}, timeout=${config.timeouts.defaultSeconds}/${config.timeouts.searchSeconds}/${config.timeouts.buildSeconds}s, max=${config.timeouts.maxSeconds}s)`,
           "info",
         );
         return;
@@ -145,19 +145,14 @@ export function registerShellGuard(
           ctx.ui.notify("用法: /shell-guard mode <block|confirm|off>", "warning");
           return;
         }
-        config = {
-          ...config,
-          scopeGuard: {
-            ...config.scopeGuard,
-            mode: nextMode as ScopeGuardMode,
-          },
-        };
+        modeOverride = nextMode;
+        config = { ...config, scopeGuard: { ...config.scopeGuard, mode: nextMode } };
         ctx.ui.notify(`shell-guard 拦截模式已切换为: ${nextMode}（当前会话生效）`, "info");
         return;
       }
 
       ctx.ui.notify(
-        `shell-guard: mode=${config.scopeGuard.mode}, timeouts(default/search/build/max)=${config.timeouts.defaultSeconds}/${config.timeouts.searchSeconds}/${config.timeouts.buildSeconds}/${config.timeouts.maxSeconds}s, policy=${config.policy.enabled ? "on" : "off"}`,
+        `shell-guard: mode=${config.scopeGuard.mode}, timeouts(default/search/build/max)=${config.timeouts.defaultSeconds}/${config.timeouts.searchSeconds}/${config.timeouts.buildSeconds}/${config.timeouts.maxSeconds}s, policy=${config.policy.enabled ? "on" : "off"}\n${governance(ctx).diagnostics.summary()}`,
         "info",
       );
     },

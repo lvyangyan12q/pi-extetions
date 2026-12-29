@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
+import { formatDiagnostic } from "../_shared/core/diagnostics.ts";
 import { getCompiledPatterns, type ShellGuardConfig } from "./config.ts";
 
 export type ShellKind = "bash" | "powershell";
 
 export type ScopeGuardDecision =
-  | { action: "allow" }
+  | { action: "allow"; pureSleepSeconds?: number }
   | {
       action: "block";
       rule: string;
@@ -665,9 +666,8 @@ function buildBlockReason(rule: string, matchedTarget: string, guidance: string)
     action: "block",
     rule,
     matchedTarget,
-    reason:
-      `[shell-guard:${rule}] 已拦截无边界递归扫描（目标路径: "${matchedTarget}"）。\n` +
-      `建议：${guidance}`,
+    reason: formatDiagnostic("shell-guard", rule,
+      `已拦截无边界递归扫描（目标路径: "${matchedTarget}"）。\n建议：${guidance}`),
   };
 }
 
@@ -1187,14 +1187,13 @@ function formatWaitSeconds(seconds: number): string {
   return `${Number(seconds.toFixed(3))} 秒`;
 }
 
-function buildSyncSleepBlock(detail: string): ScopeGuardDecision {
+export function buildSyncSleepBlock(detail: string): ScopeGuardDecision {
   return {
     action: "block",
     rule: "sync-sleep",
     matchedTarget: detail,
-    reason:
-      `[shell-guard:sync-sleep] 已拦截同步长等待或循环轮询（检测到: ${detail}）。\n` +
-      "同步 sleep 会阻塞当前回合与异步唤醒通知；等待后台命令请用 shell_task，等待异步子 Agent/子任务请直接结束本轮回复，完成时会自动唤醒下一轮。",
+    reason: formatDiagnostic("shell-guard", "sync-sleep",
+      `已拦截同步长等待或循环轮询（检测到: ${detail}）。同步 sleep 会阻塞当前回合与异步唤醒通知，请停止轮询。`),
   };
 }
 
@@ -1259,10 +1258,10 @@ function checkSyncSleep(shell: ShellKind, segments: Token[][]): ScopeGuardDecisi
   if (pureWait && totalSeconds >= 15) {
     return buildSyncSleepBlock(`纯等待累计 ${formatWaitSeconds(totalSeconds)}`);
   }
-  return undefined;
+  return pureWait ? { action: "allow", pureSleepSeconds: totalSeconds } : undefined;
 }
 
-/** Inspect a bash or powershell command for unbounded root and repository scans. */
+/** Inspect a bash or powershell command for long waits and unbounded scans. */
 export function inspectShellCommand(
   shell: ShellKind,
   command: string,
@@ -1323,7 +1322,7 @@ export function inspectShellCommand(
     }
   }
 
-  return { action: "allow" };
+  return syncSleep ?? { action: "allow" };
 }
 
 function isBuildSegment(cmdToken: string, args: Token[], buildRes: readonly RegExp[]): boolean {

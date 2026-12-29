@@ -90,6 +90,7 @@ function createHarness(overrides: Record<string, any> = {}) {
   const calls: Record<string, any[]> = { createRuntime: [], createWorktree: [], inspect: [], autoCleanup: [], explicitRemove: [] };
   let now = 1000;
   const manager = new MiniSubagentManager({
+    readActivePiBotEditScopes: overrides.readActivePiBotEditScopes ?? (() => []),
     sendFollowUp: (summary: any) => notifications.push(summary),
     onActiveCountChange: (count: number) => activeCounts.push(count),
     createRuntime: async (options: any) => {
@@ -232,20 +233,21 @@ test("enforces global/edit/worktree slot limits including starting state, and ro
   assert.equal(failing.notifications.length, 0);
 });
 
-test("edit+none conflicts only within the same Git repo or overlapping directories", { timeout: 10000 }, async (t) => {
+test("edit+none conflicts within a Git checkout or overlapping directories, allowing linked worktrees", { timeout: 10000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mini-subagent-write-scope-"));
   t.after(() => {
     try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ }
   });
   const repoA = path.join(root, "repo-a");
   const repoASub = path.join(repoA, "sub");
+  const repoASibling = path.join(repoA, "sibling");
   const repoAWorktree = path.join(root, "repo-a-wt");
   const repoB = path.join(root, "repo-b");
   const repoBSub = path.join(repoB, "sub");
   const plainParent = path.join(root, "plain-parent");
   const plainChild = path.join(plainParent, "child");
   const plainOther = path.join(root, "plain-other");
-  for (const dir of [repoA, repoASub, repoAWorktree, repoB, repoBSub, plainParent, plainChild, plainOther]) {
+  for (const dir of [repoA, repoASub, repoASibling, repoAWorktree, repoB, repoBSub, plainParent, plainChild, plainOther]) {
     fs.mkdirSync(dir, { recursive: true });
   }
   fs.mkdirSync(path.join(repoA, ".git"));
@@ -256,7 +258,7 @@ test("edit+none conflicts only within the same Git repo or overlapping directori
   t.after(() => repos.manager.shutdown());
   const first = repos.manager.spawn(
     { role: "repo-a", prompt: "edit a", mode: "edit", notify_on_exit: false },
-    { ...repos.parent, cwd: repoA },
+    { ...repos.parent, cwd: repoASibling },
   );
   assert.equal(first.status, "starting");
   assert.throws(
@@ -267,23 +269,21 @@ test("edit+none conflicts only within the same Git repo or overlapping directori
     (error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       return /edit\+none/.test(message) && /worktree/.test(message) && /max 2/.test(message) && /cwd/.test(message) &&
-        /same Git repository or an overlapping directory/.test(message);
+        /same worktree or an overlapping directory/.test(message);
     },
   );
-  assert.throws(
-    () => repos.manager.spawn(
-      { role: "repo-a-wt", prompt: "edit a worktree", mode: "edit", cwd: repoAWorktree, notify_on_exit: false },
-      { ...repos.parent, cwd: repoA },
-    ),
-    /edit\+none.*same Git repository/,
+  const linked = repos.manager.spawn(
+    { role: "repo-a-wt", prompt: "edit a worktree", mode: "edit", cwd: repoAWorktree, notify_on_exit: false },
+    { ...repos.parent, cwd: repoA },
   );
+  assert.equal(linked.status, "starting");
   const second = repos.manager.spawn(
     { role: "repo-b", prompt: "edit b", mode: "edit", cwd: repoB, notify_on_exit: false },
     { ...repos.parent, cwd: repoA },
   );
   assert.equal(second.status, "starting");
   await waitFor(
-    () => repos.sessions.length === 2 && repos.sessions.every((session) => session.prompts.length === 1),
+    () => repos.sessions.length === 3 && repos.sessions.every((session) => session.prompts.length === 1),
     2000,
     "parallel repo edits start",
   );
@@ -312,6 +312,30 @@ test("edit+none conflicts only within the same Git repo or overlapping directori
     2000,
     "parallel non-overlapping edits start",
   );
+});
+
+test("pi-bot edit scopes are checked at spawn, queued delivery and completed-session reuse", async (t) => {
+  const scopes: Array<{ team: string; bot: string; cwd: string }> = [];
+  let reads = 0;
+  const h = createHarness({ readActivePiBotEditScopes: () => { reads++; return scopes; } });
+  t.after(() => h.manager.shutdown());
+  const edit = { role: "editor", prompt: "write", mode: "edit", notify_on_exit: false };
+  const { agent_id } = h.manager.spawn(edit, h.parent);
+  await waitFor(() => h.sessions[0]?.prompts.length === 1);
+  await h.manager.send({ agent_id, message: "queued" });
+  scopes.push({ team: "alpha", bot: "writer", cwd: path.join(h.parent.cwd, "nested") });
+  h.sessions[0].complete();
+  await waitFor(async () => (await h.manager.status({ agent_id })).error?.includes("Queued message"));
+  assert.equal(h.sessions[0].prompts.length, 1);
+  const conflict = /\[mini-subagent:edit_conflict\].*pi-bot alpha\/writer.*worktree/;
+  await assert.rejects(h.manager.send({ agent_id, message: "retry" }), conflict);
+  assert.throws(() => h.manager.spawn(edit, h.parent), conflict);
+  const before = reads;
+  h.manager.spawn({ ...edit, mode: "readonly" }, h.parent);
+  h.manager.spawn({ ...edit, isolation: "worktree" }, h.parent);
+  assert.equal(reads, before);
+  scopes.length = 0;
+  assert.equal((await h.manager.send({ agent_id, message: "clear" })).status, "running");
 });
 
 test("agent_send rejects non-running/completed states, queues while running, and reuses completed session", { timeout: 10000 }, async (t) => {
@@ -490,6 +514,13 @@ test("result pagination is UTF-8 safe and bounded; result cache and logs are cap
   h.sessions[0].complete(long);
   await waitFor(async () => (await h.manager.status({ agent_id: spawned.agent_id })).status === "completed", 2000, "pager completed");
   const total = Buffer.byteLength(long, "utf8");
+  const middle = await h.manager.status({ agent_id: spawned.agent_id, result_offset: 1 });
+  assert.equal(middle.offset, 3);
+  assert.ok(middle.result.startsWith("文🙂"));
+  const end = await h.manager.status({ agent_id: spawned.agent_id, result_offset: total + 100 });
+  assert.equal(end.offset, total);
+  assert.equal(end.result, "");
+  assert.equal(end.next_offset, null);
   let offset: number | null = 0;
   let rebuilt = "";
   let pages = 0;

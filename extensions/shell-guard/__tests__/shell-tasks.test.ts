@@ -173,7 +173,7 @@ test("marks a pipe-drain error without claiming the complete log was truncated",
   assert.equal(drained.log_truncated, false);
 });
 
-test("armNotify before wait suppresses quick terminal results and releases notifyHeld on ms=0 and abort", async (t) => {
+test("a terminal wait consumes one wake across concurrent waits, including a cancelled waiter", async (t) => {
   const events: Array<{ id: string; status: string; notify: boolean }> = [];
   const tasks = new ShellTasks((summary, notify) => events.push({ id: summary.task_id, status: summary.status, notify }));
   t.after(() => tasks.shutdown());
@@ -191,18 +191,40 @@ test("armNotify before wait suppresses quick terminal results and releases notif
   assert.equal(tasks.armNotify(job), true);
   const running = await tasks.wait(job, 0);
   assert.equal(running.status, "running");
-  await tasks.input(job, "done\n", true);
-  await tasks.wait(job, 5000);
-  assert.ok(events.some((event) => event.id === job && event.notify && event.status === "completed"));
-
-  const abortedWaitJob = await start("process.stdin.pipe(process.stdout)", true);
-  assert.equal(tasks.armNotify(abortedWaitJob), true);
+  assert.equal(running.wake_armed, true);
   const ac = new AbortController();
+  const aborted = tasks.wait(job, 5000, ac.signal);
+  const consumers = [tasks.wait(job, 5000), tasks.wait(job, 5000)];
   ac.abort();
-  await assert.rejects(tasks.wait(abortedWaitJob, 1000, ac.signal), /abort/i);
-  await tasks.input(abortedWaitJob, "after-abort\n", true);
-  await tasks.wait(abortedWaitJob, 5000);
-  assert.ok(events.some((event) => event.id === abortedWaitJob && event.notify && event.status === "completed"));
+  await assert.rejects(aborted, /abort/i);
+  await tasks.input(job, "done\n", true);
+  for (const result of await Promise.all(consumers)) {
+    assert.equal(result.status, "completed");
+    assert.equal(result.wake_armed, false);
+  }
+  assert.equal(tasks.armNotify(job), false);
+  assert.deepEqual(events.filter((event) => event.id === job && event.status === "completed"), [
+    { id: job, status: "completed", notify: false },
+  ]);
+});
+
+test("zero, elapsed and aborted waits preserve a later wake when no wait consumes completion", { timeout: 10000 }, async (t) => {
+  const notification = Promise.withResolvers<string>();
+  const tasks = new ShellTasks((summary, notify) => { if (notify) notification.resolve(summary.task_id); });
+  t.after(() => tasks.shutdown());
+  const id = await tasks.start({
+    shell: process.execPath, args: ["-e", "process.stdin.resume()"], cwd: process.cwd(), env: process.env, timeout: 5, interactive: true,
+  });
+  assert.equal(tasks.armNotify(id), true);
+  assert.equal((await tasks.wait(id, 0)).wake_armed, true);
+  assert.equal((await tasks.wait(id, 5)).wake_armed, true);
+  const ac = new AbortController();
+  const pending = tasks.wait(id, 5000, ac.signal);
+  ac.abort();
+  await assert.rejects(pending, /abort/i);
+  await tasks.input(id, "", true);
+  assert.equal(await notification.promise, id);
+  assert.equal(tasks.status(id).status, "completed");
 });
 
 test("stdin writes reject on timeout or abort instead of hanging on a full pipe", async (t) => {

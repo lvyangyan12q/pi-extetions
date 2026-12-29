@@ -369,8 +369,10 @@ function setupFixture(
     env?: NodeJS.ProcessEnv;
   } = {},
 ): Fixture {
-  const root = setupTempBotRoot(t, "pi-bot-manager-");
-  const cwd = options.cwd ?? path.join(root, "workspace");
+  const sandbox = setupTempBotRoot(t, "pi-bot-manager-");
+  const root = path.join(sandbox, "bots");
+  process.env.PI_BOT_ROOT = root;
+  const cwd = options.cwd ?? path.join(sandbox, "workspace");
   fs.mkdirSync(cwd, { recursive: true });
   let nowMs = 1_000_000_000;
   const store = new BotStore({ root, now: () => nowMs });
@@ -2391,7 +2393,7 @@ test("open_dashboard fails cleanly when tabSelect is unavailable for a newly cre
 
 test("startBot rollback keeps crashed bot with worktree_path when worktree removal fails", async (t) => {
   const f = await startCoordinatorFixture(t);
-  const repo = path.join(f.root, "repo");
+  const repo = path.join(f.cwd, "repo");
   fs.mkdirSync(path.join(repo, "src"), { recursive: true });
   const git = (...args: string[]) =>
     execFileSync("git", args, { cwd: repo, stdio: "ignore" });
@@ -2402,7 +2404,7 @@ test("startBot rollback keeps crashed bot with worktree_path when worktree remov
   git("add", ".");
   git("commit", "-q", "-m", "base");
   const previousWt = process.env.PI_BOT_WT_DIR;
-  process.env.PI_BOT_WT_DIR = path.join(f.root, "wtbase");
+  process.env.PI_BOT_WT_DIR = path.join(path.dirname(f.root), "wtbase");
   t.after(() => {
     if (previousWt === undefined) delete process.env.PI_BOT_WT_DIR;
     else process.env.PI_BOT_WT_DIR = previousWt;
@@ -2827,6 +2829,37 @@ test("team lifecycle defaults epoch to 1, increments on closed re-init, and reje
     (err: unknown) => err instanceof PiBotError && err.code === "invalid_input",
   );
   assert.equal(f.hcMock.state.runCalls.length, runsBefore);
+});
+
+test("edit workers reject protected roots, path aliases and nested repository overlaps before launch", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  const agent = path.join(f.cwd, "agent");
+  f.env.PI_CODING_AGENT_DIR = agent;
+  fs.mkdirSync(agent);
+  for (const cwd of [agent, path.join(agent, "extensions"), f.root, fs.realpathSync.native(f.root)]) {
+    await assert.rejects(f.manager.startBot({ action: "start", name: "unsafe", mode: "edit", cwd }),
+      { code: "permission_denied", message: /agentDir|PI_BOT_ROOT/ });
+  }
+  assert.equal(f.hcMock.state.runCalls.length, 0);
+  fs.mkdirSync(path.join(f.cwd, ".git"));
+  const nested = path.join(f.cwd, "nested");
+  fs.mkdirSync(path.join(nested, ".git"), { recursive: true });
+  await f.manager.startBot({ action: "start", name: "writer", mode: "edit", cwd: f.cwd });
+  await assert.rejects(f.manager.startBot({ action: "start", name: "nested", mode: "edit", cwd: nested }), /Another edit-mode Bot/);
+});
+
+test("waitForReply uses an unref'd coarse fallback when directory watches are unavailable", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "coder" });
+  const watch = t.mock.method(fs, "watch", () => { throw new Error("watch unsupported"); });
+  const match = t.mock.method(f.manager as any, "findReplyMatch");
+  // The extension normally runs in a live Pi host. Its timers alone must not keep Node alive.
+  const host = setTimeout(() => {}, 2000);
+  t.after(() => clearTimeout(host));
+  const result = await f.manager.send({ to: "coder", body: "observe", wait_ms: 330 });
+  assert.equal(result.timed_out, true);
+  assert.equal(watch.mock.callCount(), 1);
+  assert.ok(match.mock.callCount() >= 2 && match.mock.callCount() <= 4, `scans: ${match.mock.callCount()}`);
 });
 
 test("startBot counts cleanup_pending toward cap, duplicate names, and edit-mode repo conflicts", async (t) => {

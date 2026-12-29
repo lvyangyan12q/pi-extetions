@@ -41,7 +41,8 @@ function createRepo(t: TestContext): string {
   fs.writeFileSync(path.join(root, ".gitignore"), "ignored.log\noutputs/\n");
   git(root, "add", ".");
   git(root, "commit", "-q", "-m", "base");
-  return fs.realpathSync(root);
+  // Match the manager's native canonical form so 8.3 short TEMP aliases compare equal.
+  return fs.realpathSync.native(root);
 }
 
 function makeTempBase(t: TestContext, prefix = "pi-bot-wt-base-"): string {

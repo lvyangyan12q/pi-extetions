@@ -10,8 +10,11 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { formatDiagnostic, isProbe } from "../_shared/core/diagnostics.ts";
+import { clipUtf8Head } from "../_shared/core/utf8.ts";
+import { registerGovernance } from "../_shared/pi/governance.ts";
 import { baseCommandName, splitShellSegments, unwrapCommandTokens } from "./scope-guard.ts";
-import { clipUtf8, ShellTasks } from "./shell-tasks.ts";
+import { ShellTasks } from "./shell-tasks.ts";
 
 type Result = ReturnType<ShellTasks["status"]>;
 type Summary = ReturnType<ShellTasks["list"]>[number];
@@ -27,6 +30,9 @@ const summaryFields = {
 const taskSchema = Type.Object({
   ...summaryFields,
   output: Type.String(),
+  output_bytes: Type.Number(),
+  wake_armed: Type.Boolean(),
+  poll: Type.Optional(Type.String({ enum: ["warn", "break"] })),
   truncated: Type.Boolean(),
   log_path: Type.String(),
   log_truncated: Type.Boolean(),
@@ -36,7 +42,7 @@ const taskParams = Type.Object({
   action: Type.String({ enum: actions }),
   task_id: Type.Optional(Type.String({ description: "Required except for list" })),
   tail_lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "Last lines for output, up to 3000 bytes" })),
-  wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 60000, description: "Wait up to this long, default 10000 ms. Does not cancel the task." })),
+  wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 60000, description: "Brief wait (default 10000 ms). Avoid polling. A third unchanged poll skips the wait and arms auto-wake for a running task." })),
   data: Type.Optional(Type.String({ maxLength: 16384, description: "Exact stdin text, include a newline to submit a line. Do not send secrets." })),
   eof: Type.Optional(Type.Boolean({ description: "Close stdin after writing" })),
 });
@@ -52,27 +58,35 @@ function format(s: Result) {
   const text = [
     line(s),
     `Log${s.log_truncated ? " (incomplete)" : ""}: ${s.log_path}`,
-    s.error ? clipUtf8(s.error, 500) : undefined,
+    s.error,
     s.truncated ? "[output tail]" : undefined,
     s.output,
   ].filter(Boolean).join("\n");
-  return clipUtf8(text, MAX_FORMAT_BYTES);
+  return clipUtf8Head(text, MAX_FORMAT_BYTES).text;
 }
 
-function reply(s: Result, isError = s.status === "failed" || s.status === "timed_out") {
+function reply(s: Result, poll?: "warn" | "break", hint?: string) {
   const result: {
     content: { type: "text"; text: string }[];
-    structuredContent: Result;
+    structuredContent: Result & { poll?: "warn" | "break" };
     details: undefined;
     isError?: boolean;
-  } = { content: [{ type: "text", text: format(s) }], structuredContent: s, details: undefined };
-  if (isError) result.isError = true;
+  } = {
+    content: [{ type: "text", text: hint ? `${hint}\n${format(s)}` : format(s) }],
+    structuredContent: poll ? { ...s, poll } : s,
+    details: undefined,
+  };
+  if (poll === "break" || s.status === "failed" || s.status === "timed_out") result.isError = true;
   return result;
+}
+
+function progress(s: Result) {
+  return [s.status, s.output_bytes, s.exit_code, s.stdin_open];
 }
 
 const usage = "/bg [list | status ID | logs ID | send ID text | eof ID | kill ID | kill-all]";
 
-async function bgCommand(tasks: ShellTasks, args: string) {
+async function bgCommand(tasks: ShellTasks, args: string, onInput: () => void) {
   const [, action = "list", id, data] = /^(\S+)?(?:\s+(\S+))?(?:\s([\s\S]*))?$/.exec(args.trim()) ?? [];
   if (action === "list") return tasks.list().map(line).join("\n") || "No shell tasks";
   if (action === "kill-all") {
@@ -84,8 +98,12 @@ async function bgCommand(tasks: ShellTasks, args: string) {
     case "status": return line(tasks.status(id));
     case "logs": return format(tasks.status(id));
     case "kill": return line(await tasks.kill(id));
-    case "send": return line(await tasks.input(id, (data ?? "") + "\n", false));
-    case "eof": return line(await tasks.input(id, "", true));
+    case "send":
+    case "eof": {
+      const result = await tasks.input(id, action === "send" ? (data ?? "") + "\n" : "", action === "eof");
+      onInput();
+      return line(result);
+    }
     default: return usage;
   }
 }
@@ -222,6 +240,7 @@ async function assertWorkingDirectory(cwd: string) {
 }
 
 export function registerBackgroundShell(pi: ExtensionAPI) {
+  const governance = registerGovernance(pi);
   let tasks: ShellTasks | undefined;
   const syncTools = new Map<string, ReturnType<typeof createBashToolDefinition>>();
   const getTasks = (ctx: ExtensionContext) => {
@@ -263,7 +282,7 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
     async handler(args, ctx) {
       if (!ctx.hasUI) return;
       try {
-        ctx.ui.notify(await bgCommand(getTasks(ctx), args), "info");
+        ctx.ui.notify(await bgCommand(getTasks(ctx), args, () => governance(ctx).polls.reset()), "info");
       } catch (err) {
         ctx.ui.notify(String(err), "error");
       }
@@ -310,7 +329,9 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
       }
       signal?.throwIfAborted();
       if (args.interactive && isBareInteractiveShell(args.command)) {
-        throw new Error("Cannot start a bare interactive shell in the background; pass the actual command directly so shell-guard and command-level tool_call guards can inspect it. shell_task stdin is not inspected.");
+        const message = "Cannot start a bare interactive shell in the background. Pass the actual command directly so shell-guard and command-level tool_call guards can inspect it. shell_task stdin is not inspected.";
+        governance(ctx).diagnostics.record("shell-guard", "interactive-shell", message, callId);
+        throw new Error(formatDiagnostic("shell-guard", "interactive-shell", message));
       }
       await assertWorkingDirectory(ctx.cwd);
       const shell = getShellConfig(shellPath);
@@ -350,7 +371,7 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
     promptSnippet: "Inspect and control background bash tasks: list, status, output, wait, stdin, kill.",
     parameters: taskParams,
     outputSchema: Type.Union([taskSchema, Type.Object({ tasks: Type.Array(Type.Object(summaryFields)) })]),
-    async execute(_callId, params, signal, _onUpdate, ctx) {
+    async execute(callId, params, signal, _onUpdate, ctx) {
       const session = getTasks(ctx);
       const { action, task_id: id } = params;
       if (action === "list") {
@@ -362,14 +383,39 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
         };
       }
       if (!id) throw new Error("task_id required");
+      const { polls, diagnostics } = governance(ctx);
+      const probe = isProbe(callId);
       switch (action) {
-        case "status": return reply(session.status(id, 5));
-        case "output": return reply(session.status(id, params.tail_lines));
+        case "status":
+        case "output":
+        case "wait": {
+          signal?.throwIfAborted();
+          // Read live progress before starting a blocking wait. All three actions
+          // share a counter, independent of elapsed time and requested tail size.
+          const current = session.status(id, action === "status" ? 5 : action === "output" ? params.tail_lines : undefined);
+          if (current.status !== "running") return reply(current);
+          const fingerprint = progress(current);
+          const decision = probe ? "ok" : polls.poll("shell_task", id, fingerprint);
+          if (decision === "break") {
+            const armed = session.armNotify(id);
+            const message = armed
+              ? `Task ${id} unchanged, wake_armed=true. Stop polling and end the turn when ready for auto-wake.`
+              : `Task ${id} unchanged, wake_armed=false. Wait skipped. Check the task log for details.`;
+            diagnostics.record("shell-guard", "poll-break", message, callId);
+            return reply({ ...current, wake_armed: armed }, "break", formatDiagnostic("shell-guard", "poll-break", message));
+          }
+          const result = action === "wait" ? await session.wait(id, params.wait_ms ?? 10000, signal) : current;
+          if (decision === "warn" && progress(result).every((value, i) => value === fingerprint[i])) {
+            return reply(result, "warn", formatDiagnostic("shell-guard", "poll-warn", "No progress. The next unchanged poll will skip the wait."));
+          }
+          return reply(result);
+        }
         case "kill": return reply(await session.kill(id));
-        case "wait": return reply(await session.wait(id, params.wait_ms ?? 10000, signal));
         case "stdin": {
           if (!params.data && !params.eof) throw new Error("Provide data or eof: true");
-          return reply(await session.input(id, params.data ?? "", !!params.eof, { signal }));
+          const result = await session.input(id, params.data ?? "", !!params.eof, { signal });
+          if (!probe) polls.reset();
+          return reply(result);
         }
         default: throw new Error(`Unknown action ${action}`);
       }

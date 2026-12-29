@@ -65,6 +65,9 @@ test("guard-only default entry registers only pure guard hooks and /shell-guard"
   assert.equal(input.timeout, 60);
   const denied = await pure.handlers.get("tool_call")![0]({ type: "tool_call", toolName: "bash", toolCallId: "2", input: { command: "find /" } }, { cwd: "E:\\work", hasUI: false });
   assert.equal(denied?.block, true);
+  const sleep = await pure.handlers.get("tool_call")![0]({ type: "tool_call", toolName: "bash", toolCallId: "3", input: { command: "sleep 240" } }, {});
+  assert.match(sleep.reason, /\[shell-guard:sync-sleep\]/);
+  assert.doesNotMatch(sleep.reason, /shell_task|background|notify_on_exit|自动唤醒/);
 
   // /shell-guard command must safely no-op when hasUI is false.
   let notifyCalls = 0;
@@ -80,6 +83,7 @@ test("guard-only default entry registers only pure guard hooks and /shell-guard"
   const indexCommands = new Map<string, any>();
   const indexHandlers = new Map<string, Array<(event: any, ctx: any) => any>>();
   const indexPi = {
+    getActiveTools: () => [...indexTools.keys()],
     on(event: string, handler: any) {
       const list = indexHandlers.get(event) ?? [];
       list.push(handler);

@@ -6,16 +6,22 @@ Pi coding agent 的本地扩展集合。所有自研扩展源码统一放在 [`e
 
 ```text
 extensions/
-├─ _shared/worktree.ts   # mini-subagent 与 pi-bot 共享的 git worktree 隔离与安全回收模块
+├─ _shared/
+│  ├─ worktree.ts       # mini-subagent 与 pi-bot 共享的 git worktree 隔离与安全回收模块
+│  ├─ core/             # 纯 Node 内置模块的治理原语（repo-scope / utf8 / poll-guard / tool-policy / diagnostics）
+│  └─ pi/               # Pi SDK 薄适配层（governance 注册表 / prompt-section / capabilities），仅类型引用 SDK
 ├─ shell-guard/          # Shell 扫盘保护、分层超时与后台 Bash 托管
 ├─ mini-subagent/        # 进程内轻量异步子 Agent（4 工具 + /agents + worktree）
 └─ pi-bot/               # 基于 herdr-core (hc) + herdr-app 的多 Bot 联动团队（4 工具 + /bot + 看板）
 docs/
+├─ governance-design.md  # 三扩展统一治理：依赖契约、轮询熔断、写作用域、只读白名单、诊断格式
 ├─ shell-guard-design.md
 ├─ mini-subagent-design.md
 ├─ pi-bot-design.md
 └─ maintenance-log.md    # 总维护日志、当前基线与后续优化清单
 ```
+
+三扩展共用的治理规则（`_shared/core` 与 `_shared/pi` 的两层依赖契约、轮询熔断与自动唤醒、物理工作树写作用域、只读默认拒绝白名单、诊断格式与已知限制）单独归档于 [governance-design.md](docs/governance-design.md)。
 
 ## 当前扩展
 
@@ -39,9 +45,9 @@ docs/
 ```json
 {
   "extensions": [
-    "D:/programming/workspace/pi-extetions/extensions/shell-guard/index.ts",
-    "D:/programming/workspace/pi-extetions/extensions/mini-subagent/index.ts",
-    "D:/programming/workspace/pi-extetions/extensions/pi-bot/index.ts"
+    "F:/ai-project/my-pi-extentions/extensions/shell-guard/index.ts",
+    "F:/ai-project/my-pi-extentions/extensions/mini-subagent/index.ts",
+    "F:/ai-project/my-pi-extentions/extensions/pi-bot/index.ts"
   ]
 }
 ```
@@ -132,7 +138,7 @@ docs/
 - 文件锁为无外部依赖的用户态锁文件（默认 60s TTL + `.reclaim.lock` Token 化回收），单进程长时间挂起超过 TTL 时无内核级 fencing 保证。
 - Worker 允许调用本机已装的只读工具及（在 `edit` 模式下）`mini-subagent`，高并发团队请留意系统提交内存与模型上下文压缩阈值（建议对 1M 窗口模型在 `settings.json` 配置 `compaction.modelOverrides` 将自动压缩线控制在 ~180k tokens）。
 
-完整维护记录、当前基线与后续优化清单见 [维护日志](docs/maintenance-log.md)。
+完整维护记录、当前基线与后续优化清单见 [维护日志](docs/maintenance-log.md)；三扩展共用的治理规则见 [governance-design.md](docs/governance-design.md)。
 
 ---
 
@@ -150,24 +156,25 @@ npm test
 node --test extensions/pi-bot/__tests__/manager.test.ts
 ```
 
-当前共 **16 个测试文件、211 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
+当前共 **17 个测试文件、234 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
 
 | 扩展 | 测试文件 | 用例数 | 覆盖重点 |
 |---|---|---:|---|
-| `shell-guard` | [shell-guard.test.ts](extensions/shell-guard/__tests__/shell-guard.test.ts) | 28 | 无边界扫盘识别、仓库根限制、同步长等待/轮询拦截、分层超时上限、入口钩子与查询工具提示 |
+| `_shared` | [governance.test.ts](extensions/_shared/__tests__/governance.test.ts) | 14 | 路径规范化与物理工作树写作用域、pi-bot 作用域无锁探测、UTF-8 分页、`PollGuard` 熔断/重置/键序规范化、只读默认拒绝、诊断脱敏与环形缓冲、提示词分区、能力探测、会话级共享注册表；静态固化两层依赖边界、“扩展互不 import”、`pi-bot/dashboard.ts` 传递导入图零 SDK/`typebox` 运行时依赖；三扩展同进程子集加载共享账本 |
+| `shell-guard` | [shell-guard.test.ts](extensions/shell-guard/__tests__/shell-guard.test.ts) | 32 | 无边界扫盘识别、仓库根限制、同步长等待/轮询拦截与跨回合累计、分层超时上限、入口钩子、能力感知提示与诊断记录 |
 | `shell-guard` | [audit-regressions.test.ts](extensions/shell-guard/__tests__/audit-regressions.test.ts) | 6 | guard-only 纯护栏入口、深度/路径/超时回归 |
-| `shell-guard` | [shell-tasks.test.ts](extensions/shell-guard/__tests__/shell-tasks.test.ts) | 13 | 后台任务执行、stdin/EOF、超时与日志上限、进程树回收 |
-| `shell-guard` | [background-hooks.test.ts](extensions/shell-guard/__tests__/background-hooks.test.ts) | 6 | 后台工具延迟初始化、`/bg` 命令、`notify_on_exit` 唤醒 |
+| `shell-guard` | [shell-tasks.test.ts](extensions/shell-guard/__tests__/shell-tasks.test.ts) | 14 | 后台任务执行、stdin/EOF、超时与日志上限、进程树回收、熔断时自动布防唤醒 |
+| `shell-guard` | [background-hooks.test.ts](extensions/shell-guard/__tests__/background-hooks.test.ts) | 6 | 后台工具延迟初始化、`/bg` 命令、`notify_on_exit` 恰好唤醒一次与 `wait` 消费不重复投递 |
 | `shell-guard` | [background.test.ts](extensions/shell-guard/__tests__/background.test.ts) | 1 | Pi 集成加载 `bash`/`shell_task` 与重载清理 |
-| `mini-subagent` | [index.test.ts](extensions/mini-subagent/__tests__/index.test.ts) | 2 | 4 工具 + `/agents` 注册、状态栏清理与同步入参校验 |
-| `mini-subagent` | [manager.test.ts](extensions/mini-subagent/__tests__/manager.test.ts) | 15 | 并发槽、排队复用、超时/取消、`wait` 去重、分页与历史淘汰 |
+| `mini-subagent` | [index.test.ts](extensions/mini-subagent/__tests__/index.test.ts) | 3 | 4 工具 + `/agents` 注册、状态栏清理与同步入参校验、工具描述去重（自动唤醒指引仅在系统提示分区）、`agent_status` 无 `wait_ms` 连查熔断（第 2 次 warn、第 3 次 break 且 `isError`）与已完成分页不受影响 |
+| `mini-subagent` | [manager.test.ts](extensions/mini-subagent/__tests__/manager.test.ts) | 16 | 并发槽、排队复用、超时/取消、`wait` 去重、分页与历史淘汰、物理工作树写作用域与跨 pi-bot 编辑冲突 |
 | `mini-subagent` | [runtime.test.ts](extensions/mini-subagent/__tests__/runtime.test.ts) | 9 | 护栏来源校验、白名单设置、隔离运行时、子会话 FFF 与离线冷加载 |
 | `mini-subagent` | [worktree.test.ts](extensions/mini-subagent/__tests__/worktree.test.ts) | 4 | detached worktree 创建、子目录映射、干净自动回收与脏树保留 |
 | `pi-bot` | [store.test.ts](extensions/pi-bot/__tests__/store.test.ts) | 30 | 分片存储、Windows 文件锁与 `.reclaim.lock`、`.send.lock`、防循环三重守卫、8 KB 分页、Profile/MEMORY、裁剪保护 |
 | `pi-bot` | [hc-client.test.ts](extensions/pi-bot/__tests__/hc-client.test.ts) | 14 | `hc` 门控、退出码映射、`status` 归一化、`--force` 禁令、`spawnEvents` NDJSON 流 |
 | `pi-bot` | [herdr-app-client.test.ts](extensions/pi-bot/__tests__/herdr-app-client.test.ts) | 6 | 版本门控、原始 argv 构造、窗口不可用降级与参数错误区分 |
-| `pi-bot` | [manager.test.ts](extensions/pi-bot/__tests__/manager.test.ts) | 42 | 生命周期状态机（`closing`/`cleanup_pending`/`instance_id`/`team_epoch`）、实时身份复核、6 Bot/写锁、双保险唤醒、DAG 与 `pending_dispatch` 幂等派单、广播/`wait_ms`、双重所有权 |
-| `pi-bot` | [index.test.ts](extensions/pi-bot/__tests__/index.test.ts) | 13 | 4 工具 Schema 体积（<= 4.5 KB）、`/bot` 全子命令（含 `/bot teams`）、Worker 巡检防重入、`readonly` `tool_call` 拦截 |
+| `pi-bot` | [manager.test.ts](extensions/pi-bot/__tests__/manager.test.ts) | 44 | 生命周期状态机（`closing`/`cleanup_pending`/`instance_id`/`team_epoch`）、实时身份复核与 `verified` 门控、6 Bot/写锁、受保护根目录与嵌套仓库拒绝、`waitForReply` 监听降级、双保险唤醒、DAG 与 `pending_dispatch` 幂等派单、广播/`wait_ms`、双重所有权 |
+| `pi-bot` | [index.test.ts](extensions/pi-bot/__tests__/index.test.ts) | 13 | 4 工具 Schema 体积（<= 4.5 KB）、`/bot` 全子命令（含 `/bot teams`）、Worker 巡检防重入、只读默认拒绝与身份未确认 `tool_call` 拦截、`PiBotError` 结构化失败关闭 |
 | `pi-bot` | [dashboard.test.ts](extensions/pi-bot/__tests__/dashboard.test.ts) | 12 | 三栏视口预算、CJK/ANSI 裁剪、弹窗与邮件正文查看、CSI/SS3 输入解析、错误恢复与流降级 |
 | `pi-bot` | [worktree-integration.test.ts](extensions/pi-bot/__tests__/worktree-integration.test.ts) | 10 | 共享 `_shared/worktree.ts` 兼容、启动回滚、失联对账、脏树保留与单 Bot 显式强删 |
 

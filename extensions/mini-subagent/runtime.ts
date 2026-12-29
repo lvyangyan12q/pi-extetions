@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { comparablePath } from "../_shared/core/repo-scope.ts";
+import { KNOWN_READONLY_SEARCH_TOOLS, READONLY_CORE_TOOLS } from "../_shared/core/tool-policy.ts";
 import {
   DefaultResourceLoader,
   ModelRuntime,
@@ -92,26 +94,6 @@ function trustedFffEntry(entry: string | undefined, agentDir: string): string | 
   const installed = realFile(path.join(agentDir, "npm/node_modules/@ff-labs/pi-fff/src/index.ts"));
   const candidate = realFile(entry);
   return installed && candidate && comparablePath(candidate) === comparablePath(installed) ? installed : undefined;
-}
-
-function comparablePath(p: string): string {
-  const resolved = path.resolve(p);
-  const tail: string[] = [];
-  let current = resolved;
-  let canonical = resolved;
-  while (true) {
-    try {
-      const real = fs.realpathSync.native(current);
-      canonical = tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
-      break;
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) break;
-      tail.push(path.basename(current));
-      current = parent;
-    }
-  }
-  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 function expectedShellGuardPaths(override?: string): string[] {
@@ -403,10 +385,9 @@ export async function createChildRuntime(options: CreateChildRuntimeOptions): Pr
     if (!hasAuth) throw new Error(`No authentication configured for ${request.provider}/${request.id}`);
 
     const buildSession = async (includeFff: boolean) => {
-      const tools = mode === "readonly"
-        ? ["read", "grep", "find", "ls"]
-        : ["read", "edit", "write", "bash", "grep", "find", "ls"];
-      if (includeFff) tools.push("fffind", "ffgrep");
+      const tools: string[] = [...READONLY_CORE_TOOLS];
+      if (mode === "edit") tools.push("edit", "write", "bash");
+      if (includeFff) tools.push(...KNOWN_READONLY_SEARCH_TOOLS);
       const loader = new DefaultResourceLoader({
         cwd: options.cwd,
         agentDir,

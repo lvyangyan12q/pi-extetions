@@ -1,12 +1,16 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { formatDiagnostic, isProbe } from "../_shared/core/diagnostics.ts";
+import { KNOWN_READONLY_SEARCH_TOOLS } from "../_shared/core/tool-policy.ts";
+import { registerGovernance } from "../_shared/pi/governance.ts";
+import { applyPromptSection } from "../_shared/pi/prompt-section.ts";
 import {
   MiniSubagentManager,
+  type ManagerOptions,
   type CloseParams,
   type ParentSnapshot,
   type SendParams,
   type SpawnParams,
-  type StatusParams,
 } from "./manager.ts";
 import type { GuardCommand, ModelRef } from "./runtime.ts";
 
@@ -52,16 +56,17 @@ const closeSchema = Type.Object({
   remove_worktree: Type.Optional(Type.Boolean()),
 });
 
-function toolResult(data: Record<string, unknown>): any {
+function toolResult(data: Record<string, unknown>, isError = false): any {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
     structuredContent: data as any,
+    isError: isError || undefined,
     details: undefined,
   };
 }
 
 export function activeFffPath(pi: ExtensionAPI): string | undefined {
-  const names = ["fffind", "ffgrep"];
+  const names = KNOWN_READONLY_SEARCH_TOOLS;
   const active = pi.getActiveTools();
   if (!names.every((name) => active.includes(name))) return undefined;
   const tools = pi.getAllTools();
@@ -134,7 +139,8 @@ export function parseAgentsCommand(rawArgs: string) {
   return { sub, rest, id: rest.trim().split(/\s+/)[0], message: undefined, all: false, removeWorktree: false };
 }
 
-export default function miniSubagentExtension(pi: ExtensionAPI): void {
+export default function miniSubagentExtension(pi: ExtensionAPI, options: ManagerOptions = {}): void {
+  const governance = registerGovernance(pi);
   let manager: MiniSubagentManager | undefined;
   let uiCtx: ExtensionContext | undefined;
 
@@ -147,6 +153,8 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
   const ensureManager = () => {
     if (!manager) {
       manager = new MiniSubagentManager({
+        ...options,
+        onEditConflict: (message, callId) => governance(uiCtx).diagnostics.record(STATUS_KEY, "edit_conflict", message, callId),
         sendFollowUp: (summary) => {
           try {
             pi.sendMessage(
@@ -167,6 +175,9 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
     }
     return manager;
   };
+
+  pi.on("before_agent_start", (event) => applyPromptSection(event, "mini_subagent_policy",
+    "Use readonly for inspection and worktree isolation for parallel edits in the same checkout. " + AUTOWAKE_GUIDANCE));
 
   pi.on("session_start", async (_event, ctx) => {
     const previous = manager;
@@ -194,12 +205,13 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
     name: "agent_spawn",
     label: "Agent spawn",
     description:
-      `Start an asynchronous in-process subagent. Both modes use read/grep/find/ls, optional fffind/ffgrep and cc-safety-net. Edit adds edit/write and native foreground bash with shell-guard. Worktree isolation is available only for edit and is detached from baseHead, excluding uncommitted parent changes. Returns immediately with status starting. Concurrency: max 4 active; edit+none is limited to 1 per Git repository or overlapping directory (use isolation: "worktree" for max 2 parallel edits in the same repo, or separate cwd per repo). ${READONLY_SLOT_GUIDANCE} ${AUTOWAKE_GUIDANCE}`,
+      `Start an asynchronous in-process subagent. Both modes use read/grep/find/ls, optional fffind/ffgrep and cc-safety-net. Edit adds edit/write and native foreground bash with shell-guard. Worktree isolation is available only for edit and is detached from baseHead, excluding uncommitted parent changes. Returns immediately with status starting. Concurrency: max 4 active; edit+none is limited to 1 per Git checkout or overlapping directory, including active pi-bot editors (use isolation: "worktree" for max 2 parallel edits in the same repo, or separate cwd per repo). ${READONLY_SLOT_GUIDANCE}`,
     parameters: spawnSchema,
-    async execute(_callId, params, _signal, _onUpdate, ctx) {
+    async execute(callId, params, _signal, _onUpdate, ctx) {
       uiCtx = ctx;
       const instance = ensureManager();
-      const result = instance.spawn(params as SpawnParams, parentSnapshot(pi, ctx));
+      const result = instance.spawn(params as SpawnParams, parentSnapshot(pi, ctx), callId);
+      if (!isProbe(callId)) governance(ctx).polls.reset();
       return toolResult(result);
     },
   });
@@ -208,13 +220,36 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
     name: "agent_status",
     label: "Agent status",
     description:
-      `List subagents or inspect one by agent_id. wait_ms is only for brief waits—never loop it for long tasks. Supports UTF-8-safe result_offset pagination (<=4KB per response), optional recent log, context usage, and worktree status/diff stats. ${READONLY_SLOT_GUIDANCE} ${AUTOWAKE_GUIDANCE}`,
+      "List subagents or inspect one by agent_id. wait_ms is only for brief waits—never loop it for long tasks. Supports UTF-8-safe result_offset pagination (<=4KB per response), optional recent log, context usage, and worktree status/diff stats. Completed runs auto-wake the parent (notify_on_exit, default true): end your turn instead of polling; repeated no-progress checks are stopped by a circuit breaker.",
     parameters: statusSchema,
-    async execute(_callId, params, signal, _onUpdate, ctx) {
+    async execute(callId, params, signal, _onUpdate, ctx) {
       uiCtx = ctx;
       const instance = ensureManager();
-      const result = await instance.status(params as StatusParams, signal);
-      return toolResult(result as Record<string, unknown>);
+      const id = params.agent_id;
+      // Listing and synthetic probes never count. Finished agents skip beginPoll below,
+      // so paging their results with result_offset is unaffected by the breaker.
+      if (!id || isProbe(callId)) return toolResult(await instance.status(params, signal));
+      const poll = instance.beginPoll(id);
+      if (!poll) return toolResult(await instance.status(params, signal));
+
+      const { polls, diagnostics } = governance(ctx);
+      // Turning the log on or advancing a page is a new read, not a repeat of the same answer.
+      const decision = polls.poll("agent_status", id, [poll.fingerprint, params.include_log === true, params.result_offset ?? 0]);
+      const target = { ...params, agent_id: id };
+      if (poll.progressed) return toolResult(instance.pollSnapshot(target).status);
+      if (decision !== "break") {
+        const result = await instance.status(params, signal, poll.fingerprint);
+        if (decision === "ok") return toolResult(result);
+      }
+      // Recheck after a brief wait. Never promise a wake for a finished or replaced run.
+      const { armed, status } = instance.pollSnapshot(target, poll.fingerprint);
+      if (!armed) return toolResult(status);
+      const stopped = decision === "break";
+      const rule = stopped ? "poll_break" : "poll_warn";
+      const message = `agent_status ${id} has made no progress. ${stopped ? "Circuit breaker stopped this check" : "Repeated checks will be stopped"}. ` +
+        "Auto-wake is enabled. End your turn when idle and wait for notification. Do not sleep or poll again.";
+      if (stopped) diagnostics.record(STATUS_KEY, rule, message, callId);
+      return toolResult({ ...status, warning: formatDiagnostic(STATUS_KEY, rule, message), circuit_breaker: stopped }, stopped);
     },
   });
 
@@ -223,10 +258,11 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
     label: "Agent send",
     description: "Send a follow-up message to a completed subagent or enqueue one (max 4) for a running subagent. Other states reject; spawn a new agent instead.",
     parameters: sendSchema,
-    async execute(_callId, params, _signal, _onUpdate, ctx) {
+    async execute(callId, params, _signal, _onUpdate, ctx) {
       uiCtx = ctx;
       const instance = ensureManager();
-      const result = await instance.send(params as SendParams);
+      const result = await instance.send(params as SendParams, callId);
+      if (!isProbe(callId)) governance(ctx).polls.reset();
       return toolResult(result);
     },
   });
@@ -236,10 +272,11 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
     label: "Agent close",
     description: "Close one subagent or all subagents. remove_worktree=true is allowed only with a single agent_id and removes a registered worktree; clean worktrees are auto-cleaned only when safe, otherwise retained with their status fields.",
     parameters: closeSchema,
-    async execute(_callId, params, _signal, _onUpdate, ctx) {
+    async execute(callId, params, _signal, _onUpdate, ctx) {
       uiCtx = ctx;
       const instance = ensureManager();
       const result = await instance.close(params as CloseParams);
+      if (!isProbe(callId)) governance(ctx).polls.reset();
       return toolResult(result as Record<string, unknown>);
     },
   });
@@ -256,7 +293,8 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
         if (sub === "list") {
           const result = await instance.status({});
           const agents = (result as { agents?: Record<string, unknown>[] }).agents ?? [];
-          ctx.ui.notify(agents.length ? agents.map(agentLine).join("\n") : "No subagents", "info");
+          const lines = agents.length ? agents.map(agentLine).join("\n") : "No subagents";
+          ctx.ui.notify(`${lines}\n${governance(ctx).diagnostics.summary()}`, "info");
           return;
         }
         if (sub === "show") {
@@ -273,6 +311,7 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
         if (sub === "send") {
           if (!id || !(message ?? "").trim()) throw new Error("Usage: /agents send <id> <text>");
           const result = await instance.send({ agent_id: id, message: message ?? "" });
+          governance(ctx).polls.reset();
           ctx.ui.notify(agentLine(result), "info");
           return;
         }
@@ -280,12 +319,14 @@ export default function miniSubagentExtension(pi: ExtensionAPI): void {
           if (all) {
             if (removeWorktree) throw new Error("remove_worktree can only be used with a single agent_id");
             const result = await instance.close({ agent_id: "all" });
+            governance(ctx).polls.reset();
             const agents = (result as { agents?: Record<string, unknown>[] }).agents ?? [];
             ctx.ui.notify(agents.length ? agents.map(agentLine).join("\n") : "No subagents", "info");
             return;
           }
           if (!id) throw new Error("Usage: /agents close <id> [--remove-worktree]|close all");
           const result = await instance.close({ agent_id: id, remove_worktree: removeWorktree });
+          governance(ctx).polls.reset();
           ctx.ui.notify(agentLine(result as Record<string, unknown>), "info");
           return;
         }

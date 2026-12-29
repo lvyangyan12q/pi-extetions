@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { canonicalNativePath, comparablePath, isInsideOrEqual as isInside } from "./core/repo-scope.ts";
 
 export const WORKTREE_ENV = "PI_MINI_SUBAGENT_WT_DIR";
 export const PI_BOT_WORKTREE_ENV = "PI_BOT_WT_DIR";
@@ -74,36 +75,6 @@ function runGit(cwd: string, args: string[], allowFailure = false): Promise<GitR
       resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
     });
   });
-}
-
-function canonicalNativePath(p: string): string {
-  const resolved = path.resolve(p);
-  const tail: string[] = [];
-  let current = resolved;
-  while (true) {
-    try {
-      const real = fs.realpathSync.native(current);
-      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) return resolved;
-      tail.push(path.basename(current));
-      current = parent;
-    }
-  }
-}
-
-function comparablePath(p: string): string {
-  const canonical = canonicalNativePath(p);
-  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
-}
-
-function isInside(parent: string, child: string): boolean {
-  const relative = path.relative(comparablePath(parent), comparablePath(child));
-  return (
-    relative === "" ||
-    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
 }
 
 function isSamePath(left: string, right: string): boolean {

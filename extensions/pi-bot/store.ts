@@ -2,6 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { comparablePath as normalizeForCompare, isStrictlyInside as isInside } from "../_shared/core/repo-scope.ts";
+import { sliceUtf8ByBytes, utf8ByteLength } from "../_shared/core/utf8.ts";
+
+export { isInside, normalizeForCompare, sliceUtf8ByBytes, utf8ByteLength };
+export type { Utf8Slice } from "../_shared/core/utf8.ts";
 
 export const SCHEMA_VERSION = 1 as const;
 
@@ -66,6 +71,13 @@ export class PiBotError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+// ESM and reloaded extension modules can have different PiBotError constructors.
+export function isPiBotError(value: unknown): value is PiBotError {
+  if (typeof value !== "object" || value === null) return false;
+  const error = value as Partial<PiBotError>;
+  return error.name === "PiBotError" && typeof error.code === "string" && typeof error.message === "string";
 }
 
 export interface SessionFile {
@@ -369,19 +381,6 @@ export function resolveBotRoot(root?: string): string {
   return path.resolve(chosen);
 }
 
-export function normalizeForCompare(p: string): string {
-  const resolved = path.resolve(p);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-export function isInside(root: string, target: string): boolean {
-  const rootNorm = normalizeForCompare(root);
-  const targetNorm = normalizeForCompare(target);
-  const rel = path.relative(rootNorm, targetNorm);
-  if (rel === "") return false;
-  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-}
-
 function assertIdentifier(value: unknown, re: RegExp, label: string): string {
   if (typeof value !== "string" || !re.test(value)) {
     throw new PiBotError(`Invalid ${label}: ${JSON.stringify(value)}`, "invalid_input");
@@ -496,40 +495,8 @@ export function buildHcBotName(team: string, name: string): string {
   return hcName;
 }
 
-export function utf8ByteLength(text: string): number {
-  return Buffer.byteLength(text, "utf8");
-}
-
 export function isSystemBlockedAlert(message: Pick<BotMessage, "type" | "non_cascading">): boolean {
   return message.type === "blocked" && message.non_cascading === true;
-}
-
-export interface Utf8Slice {
-  text: string;
-  start: number;
-  end: number;
-  next_offset: number | null;
-  total_bytes: number;
-}
-
-export function sliceUtf8ByBytes(text: string, startByte: number, maxBytes: number): Utf8Slice {
-  const buf = Buffer.from(text, "utf8");
-  const total = buf.length;
-  let start = Math.max(0, Math.min(total, Math.trunc(startByte)));
-  // Never start in the middle of a multi-byte UTF-8 codepoint.
-  while (start < total && (buf[start] & 0xc0) === 0x80) start++;
-  let end = Math.min(total, start + Math.max(0, Math.trunc(maxBytes)));
-  if (end < total) {
-    while (end > start && (buf[end] & 0xc0) === 0x80) end--;
-  }
-  const chunk = buf.subarray(start, end);
-  return {
-    text: chunk.toString("utf8"),
-    start,
-    end,
-    next_offset: end < total ? end : null,
-    total_bytes: total,
-  };
 }
 
 const RECLAIM_LOCK_TTL_MS = 2000;
@@ -1054,7 +1021,7 @@ export class BotStore {
     const file = this.profilePath(valid);
     let realFile: string;
     try {
-      realFile = fs.realpathSync(file);
+      realFile = fs.realpathSync.native(file);
     } catch (err) {
       if (isErrno(err) && err.code === "ENOENT") {
         throw new PiBotError(`Profile not found: ${valid}`, "not_found", { profile: valid });
@@ -1065,13 +1032,7 @@ export class BotStore {
         { profile: valid },
       );
     }
-    let realRoot: string;
-    try {
-      realRoot = fs.realpathSync(this.root);
-    } catch {
-      realRoot = path.resolve(this.root);
-    }
-    if (!isInside(realRoot, realFile)) {
+    if (!isInside(this.root, realFile)) {
       throw new PiBotError(`Profile path escapes root via symlink: ${valid}`, "invalid_input", {
         profile: valid,
       });
@@ -1122,7 +1083,7 @@ export class BotStore {
     const file = this.memoryPath(team, name, profile);
     let realFile: string;
     try {
-      realFile = fs.realpathSync(file);
+      realFile = fs.realpathSync.native(file);
     } catch (err) {
       if (isErrno(err) && err.code === "ENOENT") {
         return { path: file, exists: false, text: "", truncated: false, bytes: 0 };
@@ -1133,13 +1094,7 @@ export class BotStore {
         { file },
       );
     }
-    let realRoot: string;
-    try {
-      realRoot = fs.realpathSync(this.root);
-    } catch {
-      realRoot = path.resolve(this.root);
-    }
-    if (!isInside(realRoot, realFile)) {
+    if (!isInside(this.root, realFile)) {
       throw new PiBotError(`Memory path escapes root via symlink: ${name}`, "invalid_input", {
         file,
       });
@@ -1241,7 +1196,7 @@ export class BotStore {
       } catch {
         // ignore cleanup errors
       }
-      if (err instanceof PiBotError) throw err;
+      if (isPiBotError(err)) throw err;
       throw new PiBotError(
         `Failed to write ${file}: ${err instanceof Error ? err.message : String(err)}`,
         "storage_error",

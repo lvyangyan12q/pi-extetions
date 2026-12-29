@@ -6,18 +6,24 @@ import { fileURLToPath } from "node:url";
 import {
   BotStore,
   PiBotError,
+  isPiBotError,
   createBotStore,
   validateTeamName,
   validateBotName,
   validateMemberName,
   validateTaskId,
   MAX_MESSAGE_BODY_BYTES,
-  utf8ByteLength,
-  sliceUtf8ByBytes,
-  isInside,
-  normalizeForCompare,
   isSystemBlockedAlert,
 } from "./store.ts";
+import {
+  canonicalNativePath,
+  comparablePath,
+  isInsideOrEqual,
+  resolveWorktreeRoot,
+  workScopesOverlap,
+} from "../_shared/core/repo-scope.ts";
+import { KNOWN_MUTATING_TOOLS } from "../_shared/core/tool-policy.ts";
+import { sliceUtf8ByBytes, utf8ByteLength } from "../_shared/core/utf8.ts";
 import type {
   BotMessage,
   BotRecord,
@@ -42,7 +48,7 @@ import type {
   WorktreeCleanupResult,
 } from "../_shared/worktree.ts";
 
-export { PiBotError };
+export { PiBotError, isPiBotError };
 
 export type BotMode = "readonly" | "edit";
 
@@ -219,6 +225,7 @@ export interface ManagerIdentity {
   core_id?: string;
   profile?: string | null;
   mode?: BotMode;
+  verified?: boolean;
   instance_id?: string | null;
 }
 
@@ -263,6 +270,7 @@ const DEFAULT_WAKE_MAX_ATTEMPTS = 3;
 const DEFAULT_WAKE_INITIAL_BACKOFF_MS = 5000;
 const DEFAULT_WAKE_MAX_BACKOFF_MS = 30000;
 const DEFAULT_IDLE_MIN_AGE_MS = 3000;
+const DEFAULT_WAIT_POLL_MS = 250;
 const DEFAULT_KILL_WAIT_TIMEOUT_MS = 10_000;
 const DEFAULT_KILL_POLL_INTERVAL_MS = 100;
 const FOLLOW_UP_MAX_BYTES = 512;
@@ -304,6 +312,10 @@ function isErrno(err: unknown): err is NodeJS.ErrnoException {
   return typeof err === "object" && err !== null && "code" in err;
 }
 
+function isTerminalGone(err: unknown): err is PiBotError & { code: "not_found" | "finished" } {
+  return isPiBotError(err) && (err.code === "not_found" || err.code === "finished");
+}
+
 function truncateUtf8(text: string, maxBytes: number, suffix = ""): string {
   if (utf8ByteLength(text) <= maxBytes) return text;
   const suffixBytes = utf8ByteLength(suffix);
@@ -338,7 +350,7 @@ export class PiBotManager {
   private closingTeams: Set<string>;
 
   constructor(options: PiBotManagerOptions = {}) {
-    this.store = options.store ?? createBotStore({ root: options.root, now: options.now });
+    this.store = options.store ?? createBotStore({ root: options.root ?? options.env?.PI_BOT_ROOT, now: options.now });
     this.hc = options.hc ?? options.hcClient ?? createHcClient({ env: options.env });
     this.herdrApp = options.herdrApp ?? options.herdrAppClient ?? createHerdrAppClient();
     this.env = options.env ?? process.env;
@@ -351,7 +363,7 @@ export class PiBotManager {
     this.workerWakeBackoffInitialMs = options.workerWakeBackoffInitialMs ?? DEFAULT_WAKE_INITIAL_BACKOFF_MS;
     this.workerWakeBackoffMaxMs = options.workerWakeBackoffMaxMs ?? DEFAULT_WAKE_MAX_BACKOFF_MS;
     this.workerIdleMinAgeMs = options.workerIdleMinAgeMs ?? DEFAULT_IDLE_MIN_AGE_MS;
-    this.waitPollMs = options.waitPollMs ?? 10;
+    this.waitPollMs = options.waitPollMs ?? DEFAULT_WAIT_POLL_MS;
     this.killWaitTimeoutMs =
       options.killWaitTimeoutMs ?? options.killTimeoutMs ?? DEFAULT_KILL_WAIT_TIMEOUT_MS;
     this.killPollIntervalMs =
@@ -411,7 +423,7 @@ export class PiBotManager {
       info = await this.hc.get(terminalId);
     } catch (err) {
       this.identity = null;
-      if (err instanceof PiBotError) throw err;
+      if (isPiBotError(err)) throw err;
       throw new PiBotError(
         `Failed to verify terminal identity: ${err instanceof Error ? err.message : String(err)}`,
         "gate_failed",
@@ -441,7 +453,7 @@ export class PiBotManager {
         labelRoot &&
         path.isAbsolute(labelRoot) &&
         !envRoot &&
-        path.resolve(this.store.root) !== path.resolve(labelRoot)
+        comparablePath(this.store.root) !== comparablePath(labelRoot)
       ) {
         this.store = new BotStore({ root: path.resolve(labelRoot), now: this.now });
       }
@@ -467,8 +479,11 @@ export class PiBotManager {
       const verified = Boolean(
         coreId &&
           record &&
+          teamFile?.status === "active" &&
           record.core_id === coreId &&
           record.terminal_id === terminalId &&
+          (!record.instance_id || labels.pi_bot_instance === record.instance_id) &&
+          (record.mode === "readonly" || record.mode === "edit") &&
           record.status === "live",
       );
       const mode: BotMode =
@@ -478,6 +493,7 @@ export class PiBotManager {
         team,
         member: name,
         role: record?.role ?? labels.pi_bot_role ?? name,
+        verified,
         can_spawn: verified && record?.can_spawn === true,
         terminal_id: terminalId,
         core_id: coreId,
@@ -490,7 +506,7 @@ export class PiBotManager {
       return identity;
     } catch (err) {
       this.identity = null;
-      if (err instanceof PiBotError) throw err;
+      if (isPiBotError(err)) throw err;
       throw new PiBotError(
         `Failed to verify worker identity: ${err instanceof Error ? err.message : String(err)}`,
         "gate_failed",
@@ -627,7 +643,7 @@ export class PiBotManager {
       known.push(entry);
       if (
         team.status === "active" &&
-        normalizeForCompare(team.cwd) === normalizeForCompare(this.cwd)
+        comparablePath(team.cwd) === comparablePath(this.cwd)
       ) {
         cwdMatches.push(entry);
       }
@@ -739,7 +755,7 @@ export class PiBotManager {
         changed: true,
       };
     } catch (err) {
-      if (err instanceof PiBotError && err.code === "invalid_input") throw err;
+      if (isPiBotError(err) && err.code === "invalid_input") throw err;
       return headless(err instanceof Error ? err.message : String(err));
     }
   }
@@ -881,7 +897,7 @@ export class PiBotManager {
           state: detail.state ?? entry.state,
         };
       } catch (err) {
-        if (err instanceof PiBotError && (err.code === "not_found" || err.code === "finished")) {
+        if (isTerminalGone(err)) {
           return { ...entry, state: "finished" };
         }
         throw err;
@@ -998,7 +1014,7 @@ export class PiBotManager {
           const detail = await this.hc.get(found.address ?? terminalId);
           labels = detail.labels;
         } catch (err) {
-          if (err instanceof PiBotError && (err.code === "not_found" || err.code === "finished")) {
+          if (isTerminalGone(err)) {
             dead.push({
               name: bot.name,
               reason: "hc get missing terminal",
@@ -1208,44 +1224,14 @@ export class PiBotManager {
     };
   }
 
-  private canonicalPath(inputPath: string): string {
-    const resolved = path.resolve(inputPath);
-    try {
-      return fs.realpathSync.native(resolved);
-    } catch {
-      try {
-        return fs.realpathSync(resolved);
-      } catch {
-        return resolved;
-      }
+  private assertEditableCwd(cwd: string): void {
+    const agentDir = this.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
+    if (isInsideOrEqual(agentDir, cwd)) {
+      throw new PiBotError(`Edit worker cwd cannot be inside agentDir: ${cwd}`, "permission_denied");
     }
-  }
-
-  private findRepoRoot(dir: string): string | null {
-    let current = path.resolve(dir);
-    for (;;) {
-      try {
-        if (fs.existsSync(path.join(current, ".git"))) return current;
-      } catch {
-        // ignore
-      }
-      const parent = path.dirname(current);
-      if (parent === current) return null;
-      current = parent;
+    if (isInsideOrEqual(this.store.root, cwd)) {
+      throw new PiBotError(`Edit worker cwd cannot be inside PI_BOT_ROOT: ${cwd}`, "permission_denied");
     }
-  }
-
-  private pathsConflict(
-    cwdA: string,
-    repoA: string | null,
-    cwdB: string,
-    repoB: string | null,
-  ): boolean {
-    if (repoA && repoB) {
-      return normalizeForCompare(repoA) === normalizeForCompare(repoB);
-    }
-    if (normalizeForCompare(cwdA) === normalizeForCompare(cwdB)) return true;
-    return isInside(cwdA, cwdB) || isInside(cwdB, cwdA);
   }
 
   private async findTerminalByInstanceId(instanceId: string): Promise<string | null> {
@@ -1264,7 +1250,7 @@ export class PiBotManager {
           const detail = await this.hc.get(id);
           labels = detail.labels;
         } catch (err) {
-          if (err instanceof PiBotError && (err.code === "not_found" || err.code === "finished")) {
+          if (isTerminalGone(err)) {
             continue;
           }
           throw err;
@@ -1326,9 +1312,13 @@ export class PiBotManager {
     if (isolation !== "none" && isolation !== "worktree") {
       throw new PiBotError(`Invalid isolation: ${String(isolation)}`, "invalid_input");
     }
-    const rawCwd = path.resolve(input.cwd ?? this.cwd);
-    const canonicalCwd = this.canonicalPath(rawCwd);
-    const requestedRepoRoot = this.findRepoRoot(canonicalCwd);
+    const canonicalCwd = canonicalNativePath(input.cwd ?? this.cwd);
+    if (mode === "edit") {
+      this.assertEditableCwd(canonicalCwd);
+      const worktreeBase = process.env[PI_BOT_WORKTREE_ENV]?.trim();
+      if (isolation === "worktree" && worktreeBase) this.assertEditableCwd(worktreeBase);
+    }
+    const requestedRepoRoot = resolveWorktreeRoot(canonicalCwd) ?? null;
     const role = input.role ?? profile?.role ?? name;
     const model = input.model ?? profile?.model ?? null;
     const thinking = input.thinking ?? profile?.thinking ?? null;
@@ -1393,8 +1383,7 @@ export class PiBotManager {
       if (mode === "edit" && isolation === "none") {
         for (const bot of activeBots) {
           if (bot.mode !== "edit" || bot.isolation !== "none") continue;
-          const botRepo = bot.repo_root ?? this.findRepoRoot(bot.cwd);
-          if (this.pathsConflict(canonicalCwd, requestedRepoRoot, bot.cwd, botRepo)) {
+          if (workScopesOverlap(canonicalCwd, bot.cwd)) {
             throw new PiBotError(
               `Another edit-mode Bot (${bot.name}) already occupies this repository/path without worktree isolation`,
               "invalid_input",
@@ -1558,8 +1547,9 @@ export class PiBotManager {
 
     try {
       if (isolation === "worktree") {
-        createdWorktree = await createWorktree({ cwd: rawCwd, envVar: PI_BOT_WORKTREE_ENV });
+        createdWorktree = await createWorktree({ cwd: canonicalCwd, envVar: PI_BOT_WORKTREE_ENV });
         const wt = createdWorktree;
+        if (mode === "edit") this.assertEditableCwd(wt.child_cwd);
         this.store.updateTeam(team, (current) => {
           if (!current) throw new PiBotError(`Team ${team} disappeared`, "not_found");
           const bots = { ...current.bots };
@@ -1591,7 +1581,7 @@ export class PiBotManager {
         pi_bot_instance: instanceId,
       };
       const resolvedStoreRoot = path.resolve(this.store.root);
-      if (resolvedStoreRoot !== defaultBotRoot()) {
+      if (comparablePath(resolvedStoreRoot) !== comparablePath(defaultBotRoot())) {
         labels.pi_bot_root = resolvedStoreRoot;
       }
       if (teamFileReserved.space_id) labels["herdr.space"] = teamFileReserved.space_id;
@@ -1602,12 +1592,7 @@ export class PiBotManager {
         cwd: createdWorktree?.child_cwd ?? canonicalCwd,
         labels,
         ...(mode === "readonly"
-          ? {
-              piArgs: [
-                "--exclude-tools",
-                "edit,write,bash,powershell,agent_spawn,agent_send,agent_close,shell_task,codemode",
-              ],
-            }
+          ? { piArgs: ["--exclude-tools", KNOWN_MUTATING_TOOLS.join(",")] }
           : {}),
         model,
         thinking,
@@ -1728,7 +1713,7 @@ export class PiBotManager {
     try {
       info = await this.hc.get(bot.terminal_id);
     } catch (err) {
-      if (err instanceof PiBotError && (err.code === "not_found" || err.code === "finished")) {
+      if (isTerminalGone(err)) {
         return { ok: false, reason: err.code };
       }
       throw err;
@@ -1753,9 +1738,7 @@ export class PiBotManager {
     try {
       await this.hc.kill(terminalId);
     } catch (err) {
-      if (!(err instanceof PiBotError && (err.code === "not_found" || err.code === "finished"))) {
-        throw err;
-      }
+      if (!isTerminalGone(err)) throw err;
     }
     const deadline = Date.now() + this.killWaitTimeoutMs;
     let finishedOrMissing = false;
@@ -1765,7 +1748,7 @@ export class PiBotManager {
         const state = typeof info.state === "string" ? info.state : "";
         if (state === "finished") finishedOrMissing = true;
       } catch (err) {
-        if (err instanceof PiBotError && (err.code === "not_found" || err.code === "finished")) {
+        if (isTerminalGone(err)) {
           finishedOrMissing = true;
         } else {
           throw err;
@@ -1782,9 +1765,7 @@ export class PiBotManager {
     try {
       await this.hc.rm(terminalId);
     } catch (err) {
-      if (err instanceof PiBotError && (err.code === "not_found" || err.code === "finished")) {
-        return;
-      }
+      if (isTerminalGone(err)) return;
       throw err;
     }
   }
@@ -1928,7 +1909,7 @@ export class PiBotManager {
         candidateId = await this.findTerminalByInstanceId(bot.instance_id);
       } catch (err) {
         markCleanupPending(null);
-        throw err instanceof PiBotError
+        throw isPiBotError(err)
           ? err
           : new PiBotError(
               `Failed to locate terminal for bot ${name}: ${err instanceof Error ? err.message : String(err)}`,
@@ -1956,7 +1937,7 @@ export class PiBotManager {
       try {
         info = await this.hc.get(candidateId);
       } catch (err) {
-        if (!(err instanceof PiBotError && (err.code === "not_found" || err.code === "finished"))) {
+        if (!isTerminalGone(err)) {
           markCleanupPending(candidateId);
           throw err;
         }
@@ -2216,7 +2197,7 @@ export class PiBotManager {
             return fail(String(selectResult.detail ?? selectResult.reason ?? "herdr_app_unavailable"));
           }
         } catch (err) {
-          if (err instanceof PiBotError && err.code === "invalid_input") throw err;
+          if (isPiBotError(err) && err.code === "invalid_input") throw err;
           return fail(err instanceof Error ? err.message : String(err));
         }
         return { ok: true, teamFile: currentTeam };
@@ -2258,7 +2239,7 @@ export class PiBotManager {
           return { ok: true, teamFile: recreated.teamFile, created };
         }
         if (!selected) {
-          if (selectError instanceof PiBotError && selectError.code === "invalid_input") {
+          if (isPiBotError(selectError) && selectError.code === "invalid_input") {
             throw selectError;
           }
           return fail(selectError instanceof Error ? selectError.message : "tabSelect failed");
@@ -2267,12 +2248,12 @@ export class PiBotManager {
         try {
           await this.herdrApp.spaceSelect(currentTeam.space_id);
         } catch (err) {
-          if (err instanceof PiBotError && err.code === "invalid_input") throw err;
+          if (isPiBotError(err) && err.code === "invalid_input") throw err;
         }
       }
       return { ok: true, teamFile: currentTeam, created };
     } catch (err) {
-      if (err instanceof PiBotError && err.code === "invalid_input") throw err;
+      if (isPiBotError(err) && err.code === "invalid_input") throw err;
       return fail(err instanceof Error ? err.message : String(err));
     }
   }
@@ -2414,7 +2395,7 @@ export class PiBotManager {
             const result = await this.herdrApp.spaceClose(controlTeam.space_id);
             if (result.available === false) controlCleanupNeeded = true;
           } catch (err) {
-            if (err instanceof PiBotError && err.code === "invalid_input") throw err;
+            if (isPiBotError(err) && err.code === "invalid_input") throw err;
             controlCleanupNeeded = true;
           }
         } else if (controlTeam.managed && !controlTeam.space_id && controlTeam.control_terminal_id) {
@@ -2437,10 +2418,7 @@ export class PiBotManager {
               await this.killAndRemoveTerminal(controlTeam.control_terminal_id);
             }
           } catch (err) {
-            if (
-              err instanceof PiBotError &&
-              (err.code === "not_found" || err.code === "finished")
-            ) {
+            if (isTerminalGone(err)) {
               // control terminal already gone
             } else {
               throw err;
@@ -2775,7 +2753,7 @@ export class PiBotManager {
       try {
         delivery = await this.deliverToTarget(team, actualTarget, sent);
       } catch (err) {
-        if (err instanceof PiBotError && err.code === "permission_denied") throw err;
+        if (isPiBotError(err) && err.code === "permission_denied") throw err;
         delivery = "queued_busy";
       }
       this.updateBotCurrentTask(team, actualTarget, task.id);
@@ -2798,7 +2776,7 @@ export class PiBotManager {
       });
     } catch (err) {
       if (
-        err instanceof PiBotError &&
+        isPiBotError(err) &&
         (err.code === "loop_guard_triggered" ||
           err.code === "invalid_input" ||
           err.code === "permission_denied")
@@ -2813,7 +2791,7 @@ export class PiBotManager {
     try {
       delivery = await this.deliverToTarget(team, actualTarget, sent);
     } catch (err) {
-      if (err instanceof PiBotError && err.code === "permission_denied") throw err;
+      if (isPiBotError(err) && err.code === "permission_denied") throw err;
       // Message is already persisted; only terminal wakeup failures degrade.
       delivery = "queued_busy";
     }
@@ -3455,7 +3433,7 @@ export class PiBotManager {
     try {
       info = await this.hc.get(expectedTerminalId);
     } catch (err) {
-      if (err instanceof PiBotError && (err.code === "not_found" || err.code === "finished")) {
+      if (isTerminalGone(err)) {
         await this.markBotCrashed(
           team,
           target,
@@ -3512,7 +3490,7 @@ export class PiBotManager {
         });
         return "woken_idle";
       } catch (err) {
-        if (err instanceof PiBotError) {
+        if (isPiBotError(err)) {
           if (err.code === "status_mismatch" || err.code === "timeout") return "queued_busy";
           if (err.code === "blocked") return "queued_target_blocked";
           if (err.code === "finished" || err.code === "not_found") {
@@ -3534,7 +3512,7 @@ export class PiBotManager {
         await this.hc.send(bot.terminal_id, WAKE_PROMPT, { timeoutMs: 5000 });
         return "woken_done";
       } catch (err) {
-        if (err instanceof PiBotError) {
+        if (isPiBotError(err)) {
           if (err.code === "timeout" || err.code === "status_mismatch") return "queued_busy";
           if (err.code === "blocked") return "queued_target_blocked";
           if (err.code === "finished" || err.code === "not_found") {
@@ -3684,23 +3662,19 @@ export class PiBotManager {
     return null;
   }
 
-  private sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  private sleepAbortable(ms: number, signal?: AbortSignal, watcher?: fs.FSWatcher): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
     return new Promise((resolve) => {
-      if (signal?.aborted) {
-        resolve();
-        return;
-      }
-      let settled = false;
       const finish = () => {
-        if (settled) return;
-        settled = true;
         clearTimeout(timer);
-        if (signal) signal.removeEventListener("abort", onAbort);
+        signal?.removeEventListener("abort", finish);
+        watcher?.off("change", finish);
         resolve();
       };
-      const onAbort = () => finish();
       const timer = setTimeout(finish, Math.max(0, ms));
-      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      timer.unref?.();
+      signal?.addEventListener("abort", finish, { once: true });
+      watcher?.once("change", finish);
     });
   }
 
@@ -3711,17 +3685,37 @@ export class PiBotManager {
     waitMs: number,
     signal?: AbortSignal,
   ): Promise<BotMessage | null> {
+    if (signal?.aborted) return null;
     const deadline = Date.now() + waitMs;
-    for (;;) {
-      if (signal?.aborted) return null;
-      const match = this.findReplyMatch(team, sent, to);
-      if (match) {
-        this.store.markRead(team, "coordinator", [match.id]);
-        return match;
+    let watcher: fs.FSWatcher | undefined;
+    if (waitMs > 0) {
+      // Watch the directory before scanning so an atomic rename cannot slip through setup.
+      const dir = this.store.mailboxDir(team, "coordinator");
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        watcher = fs.watch(dir, { persistent: false });
+        watcher.on("error", () => {
+          watcher?.close();
+          watcher = undefined;
+        });
+      } catch {
+        // Some filesystems don't support watch. The deadline-bounded rescan still runs.
       }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return null;
-      await this.sleepAbortable(Math.min(this.waitPollMs, remaining), signal);
+    }
+    try {
+      while (!signal?.aborted) {
+        const match = this.findReplyMatch(team, sent, to);
+        if (match) {
+          this.store.markRead(team, "coordinator", [match.id]);
+          return match;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await this.sleepAbortable(Math.min(this.waitPollMs, remaining), signal, watcher);
+      }
+      return null;
+    } finally {
+      watcher?.close();
     }
   }
 

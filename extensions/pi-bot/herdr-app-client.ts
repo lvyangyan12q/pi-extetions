@@ -1,5 +1,6 @@
-import { PiBotError, versionAtLeast } from "./hc-client.ts";
+import { isPiBotError, PiBotError } from "./store.ts";
 import {
+  versionAtLeast,
   execFileCliRunner,
   normalizeCliResult,
   type CliRunner,
@@ -342,7 +343,7 @@ export class HerdrAppClient {
       }
       return { ok: true, available: true, version: availability.version, status: parsed };
     } catch (err) {
-      if (err instanceof PiBotError) throw err;
+      if (isPiBotError(err)) throw err;
       return { ok: true, available: true, version: availability.version, status: text };
     }
   }
@@ -578,7 +579,7 @@ export class HerdrAppClient {
       }
       return { ok: true, available: true, spaces: [] };
     } catch (err) {
-      if (err instanceof PiBotError) throw err;
+      if (isPiBotError(err)) throw err;
       throw new PiBotError("Invalid JSON from herdr-app ls", "invalid_json", { stdout: text.slice(0, 2000) });
     }
   }

@@ -206,15 +206,28 @@ test("notify_on_exit wakes only after returning a running task and never on kill
   assert.equal(quick.structuredContent.status, "completed");
   assert.equal(h.messages.length, 0);
 
+  // Exit while nobody waits: exactly one wake, even if the task is checked afterwards.
   const job = await h.execute("bash", { command: "cat", background: true, interactive: true, notify_on_exit: true, yield_time_ms: 300 });
   assert.equal(job.structuredContent.status, "running");
   assert.equal(h.messages.length, 0);
   await h.execute("shell_task", { action: "stdin", task_id: job.structuredContent.task_id, data: "done\n", eof: true });
-  const done = await h.execute("shell_task", { action: "wait", task_id: job.structuredContent.task_id, wait_ms: 2000 });
-  assert.equal(done.structuredContent.status, "completed");
+  for (let i = 0; i < 300 && h.messages.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(h.messages.length, 1);
   assert.equal(h.messages[0].message.customType, "shell-task");
   assert.deepEqual(h.messages[0].options, { deliverAs: "followUp", triggerTurn: true });
+  const done = await h.execute("shell_task", { action: "wait", task_id: job.structuredContent.task_id, wait_ms: 2000 });
+  assert.equal(done.structuredContent.status, "completed");
+  assert.equal(h.messages.length, 1);
+
+  // Exit while a wait is pending: the wait result already carries the terminal state,
+  // so a second followUp would only trigger a redundant turn.
+  const watched = await h.execute("bash", { command: "cat", background: true, interactive: true, notify_on_exit: true, yield_time_ms: 300 });
+  assert.equal(watched.structuredContent.status, "running");
+  const pending = h.execute("shell_task", { action: "wait", task_id: watched.structuredContent.task_id, wait_ms: 3000 });
+  await h.execute("shell_task", { action: "stdin", task_id: watched.structuredContent.task_id, data: "done\n", eof: true });
+  const consumed = await pending;
+  assert.equal(consumed.structuredContent.status, "completed");
+  assert.equal(h.messages.length, 1);
 
   const killing = await h.execute("bash", { command: "sleep 5", background: true, notify_on_exit: true, yield_time_ms: 200 });
   assert.equal(killing.structuredContent.status, "running");
@@ -228,7 +241,8 @@ test("notify_on_exit wakes only after returning a running task and never on kill
   const timed = await h.execute("shell_task", { action: "wait", task_id: timingOut.structuredContent.task_id, wait_ms: 4000 });
   assert.equal(timed.structuredContent.status, "timed_out");
   assert.equal(timed.isError, true);
-  assert.equal(h.messages.length, beforeKill + 1);
+  // The wait already delivered the timeout; no extra turn is triggered.
+  assert.equal(h.messages.length, beforeKill);
 });
 
 test("validates managed cwd and exposes Pi session environment to background commands", async (t) => {

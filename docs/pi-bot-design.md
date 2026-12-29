@@ -230,7 +230,7 @@ export interface SessionFile {
 export interface ProfileConfig {
   name: string;
   role: string;
-  mode?: "readonly" | "edit";      // 默认 "edit"；"readonly" 不占用同仓无 worktree 写锁槽，并在运行时以 pi_bot_mode 标签 + --exclude-tools edit,write,bash,powershell,agent_spawn,agent_send,agent_close,shell_task,codemode + tool_call 守卫限制写工具，且禁止启动 edit 子 Bot
+  mode?: "readonly" | "edit";      // 默认 "edit"；"readonly" 不占用同工作树无 worktree 写锁槽，并在运行时以 pi_bot_mode 标签 + --exclude-tools（列表取自 _shared/core/tool-policy.ts 的 KNOWN_MUTATING_TOOLS）+ tool_call 默认拒绝白名单（仅放行 read/grep/find/ls、agent_status 与角色限形的 bot_*）限制写工具，且禁止启动 edit 子 Bot
   system_prompt?: string;
   model?: string;
   thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -431,7 +431,7 @@ export interface BotManageInput {
                                     // 拼装 hc_name = `bot-${team}-${name}`，校验总长 <= 32
   profile?: string;                 // Phase 2：匹配 ^[a-z][a-z0-9_-]{0,31}$，加载 <PI_BOT_ROOT>/profiles/<profile>.json
   role?: string;                    // 职责说明（写入 team.json、hc label 与提示词）
-  mode?: "readonly" | "edit";       // 默认 "edit"；"readonly" 表示只读角色（不占用同仓无 worktree 写锁槽，支持 Phase 1 同仓 coder+reviewer；hc.run 写入 --exclude-tools edit,write,bash,powershell,agent_spawn,agent_send,agent_close,shell_task,codemode，index.ts tool_call 对写工具失败关闭，且禁止只读 Worker 启动 edit 子 Bot）
+  mode?: "readonly" | "edit";       // 默认 "edit"；"readonly" 表示只读角色（不占用同工作树无 worktree 写锁槽，支持 Phase 1 同仓 coder+reviewer；hc.run 写入 --exclude-tools（KNOWN_MUTATING_TOOLS），index.ts tool_call 以默认拒绝白名单对非只读工具失败关闭，且禁止只读 Worker 启动 edit 子 Bot）
   cwd?: string;                     // 默认主会话 cwd
   isolation?: "none" | "worktree";  // 默认 "none"；Phase 2 支持 "worktree"
   model?: string;                   // 透传给 pi --model
@@ -591,11 +591,12 @@ export interface BotInboxResult {
 
 ### 5.1 核心护栏
 
-1. **严格 `herdr-core` 环境门控**：调用任何控制动作前校验 `process.env.HC_TERMINAL_ID` 与 `process.env.HC_TERMINAL_SOCKET` 存在，并校验 `hc server status` 返回正常且版本 `>= 0.1.23`（该探测结果在单会话内缓存并在任何 `hc` 调用报错时立即失效重检，避免每次工具调用重复起子进程；主 Pi 启动加载扩展本身不报错，仅在调用控制工具/命令时 fail-closed 拒绝）。严禁调用 `hc server stop/restart` 或启动裸 `herdr-app`。
+1. **严格 `herdr-core` 环境门控**：调用任何控制动作前校验 `process.env.HC_TERMINAL_ID` 与 `process.env.HC_TERMINAL_SOCKET` 存在，并校验 `hc server status` 返回正常且版本 `>= 0.1.23`（该探测结果在单会话内缓存并在任何 `hc` 调用报错时立即失效重检，避免每次工具调用重复起子进程；主 Pi 启动加载扩展本身不报错，仅在调用控制工具/命令时 fail-closed 拒绝）。严禁调用 `hc server stop/restart` 或启动裸 `herdr-app`。**身份门控**：`discoverIdentity()` 失败，或 Worker 的实时终端标签与团队记录不匹配（`verified: false`）时，`tool_call` 仅放行 `read/grep/find/ls`，其余一律 `[pi-bot:identity_unverified]` 拦截；已确认的 `readonly` Worker 按 [governance-design.md](governance-design.md) 第 4 节的默认拒绝白名单放行；4 个 `bot_*` 工具把 `PiBotError` 统一格式化为脱敏的 `isError` 结构化结果。
 2. **双重所有权校验**：仅允许 `hc kill`/`hc rm` 同时满足 `team.json` 中 `managed === true` 且 `core_id` 一致 **并且** `hc get <t> --json` 携带 `labels.pi_bot_managed === "true"` 与匹配 `pi_bot_team` 的终端；`herdr-app do space.close '{"id":"<space_id>","confirmed":true}'` 仅允许关闭 `team.json` 中 `managed === true` 的 `space_id`。
 3. **并发、写入与成本护栏**：
    - 单团队活跃（`starting` + `live`）Bot 上限 **6 个**（不含 Coordinator）。
-   - **同仓/重叠路径且 `isolation: "none"` 的 `mode: "edit"` Worker 上限 `<= 1`**（冲突键按 `fs.realpathSync` 规范化并忽略 Windows 盘符大小写：位于 Git 仓内时按 `repo_root` 判重，非 Git 目录按路径包含关系 `isInside` 判重）；同仓只读协作角色（如 `reviewer`）可通过 `mode: "readonly"` 共存，并行写同一仓库则必须使用 Phase 2 的 `isolation: "worktree"`。
+   - **同物理工作树/重叠路径且 `isolation: "none"` 的 `mode: "edit"` Worker 上限 `<= 1`**（冲突判定复用 `_shared/core/repo-scope.ts` 的 `workScopesOverlap`：路径经 `realpathSync.native` 规范化并忽略 Windows 盘符大小写，按最近的含 `.git` 的物理工作树根或路径包含关系判重；同一仓库的两个 linked worktree 可并行）；`edit` Worker 的 cwd 不得位于 `agentDir`（遵循 `PI_CODING_AGENT_DIR`）、`PI_BOT_ROOT` 或 worktree 基目录之内；同工作树只读协作角色（如 `reviewer`）可通过 `mode: "readonly"` 共存，并行写同一仓库则必须使用 Phase 2 的 `isolation: "worktree"`。该判定同时被 `mini-subagent` 以无锁只读方式探测（见 [governance-design.md](governance-design.md) 第 3 节）。
+   - **轮询熔断**：`bot_manage status`、`bot_inbox`、`bot_send wait_ms` 对同一目标连续无进展第 2 次警告、第 3 次返回 `[pi-bot:poll-break]`；仅当协调者 watcher 或 Worker 定时器在跑（唤醒已布防）时才建议结束回合等待新邮件。`waitForReply` 以 `fs.watch` 监听协调者邮箱，仅在不支持监听的文件系统上退化为 250ms `unref` 定时器兜底。
    - **所有 `hc send` 调用一律禁止 `--force`**。
    - 空闲超期提醒：`last_active_at` 超过 `idle_ttl_minutes`（默认 `60` 分钟）的存活 Bot 在状态栏与 `/bot status` 标记 `idle-stale` 提醒用户停用，防止长期空转。
 4. **Worktree 共享复用、停用与团队解散顺序（Phase 2）**：
@@ -722,6 +723,6 @@ export interface BotInboxResult {
 2. **`hc-client.test.ts`**：`HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET` 缺失门控；`hc server status` 异常、版本过低拒绝与单会话缓存/错误失效；全部 5 个退出码（`3/7/9/10/11`）精准映射；非 JSON `stderr` 回退；`hc send` 5000 ms 超时错误处理；`spawnEvents` NDJSON 分片逐行解析与 `AbortSignal` 销毁子进程；断言任何调用均永不发射 `--force`、`server stop`、`server restart`。
 3. **`herdr-app-client.test.ts`**：`--version` 校验与 `< 0.1.21` 降级为 `herdr_app_version_unsupported`；`space.new`/`tab.new`/`tab.select`/`agent.focus`/`space.close` `execFile` 原始 argv 构造；`ENOENT` 与窗口关闭/中断返回 `{ available: false }` 降级；非法参数错误按 `PiBotError` 抛出；断言绝不调用无参 `herdr-app`。
 4. **`manager.test.ts`**：团队创建（省略 `team` 默认 `"default"`）/重连对账（更新 `coordinator_terminal_id` 与重启后 `core_id`、校验 `herdr-app ls` 补建已删 `space_id`、`hc ls` 缺 `labels` 回退 `hc get`、识别已死 Worker 并将 `in_progress` 任务标 `blocked`）；Bot 名正则、保留名（`coordinator`/`all`/`dashboard`/`control`）与 32 字符复合名长度校验；启动前 `starting` 占位、6 活跃 Bot 上限与同仓/重叠目录无 worktree `mode: "edit"` `<= 1` 限制（允许同仓 `mode: "readonly"`）；`idle`（`--if idle` + 退出码 10 降级）vs `done`（不加 `--if idle` + 超时降级）vs `working` vs `blocked`/`error`/`finished` 全分支投递；Worker 唤醒 3 次上限 + 退避防重试风暴与 `hc get` `blocked`/`error` 跳过；Coordinator `wait_ms` 命中/超时/`AbortSignal` 与 Worker 传 `wait_ms` 拒绝；`to: "all"` 仅限 Coordinator 且排除自身；Worker `bot_task(update)` 字段与归属限制；`tasks/.dag.lock` 并发 DAG 环检与 `pending_notify` 原子翻转单次解锁派发、完成清除 `pi_bot_task` 标签；双重所有权拒绝误杀非托管终端/Space；`hc run` 失败/结果未知回滚与 `pi_bot_instance` 对账（无法确认保留 `cleanup_pending`）、`close_team` 先写 `closing` 排空与 `closed` 保留、`team_epoch` 默认/递增与拒绝 `closing` 初始化、`cleanup_pending` 占用槽位/重试回收、Worker 实时身份复核与旧实例防越权、`pending_dispatch` 幂等重试/水位线刷新、只读 Worker 禁止 edit 子 Bot；`close_team` 保留 `status: "closed"` `team.json` 与同名重启。
-5. **`index.test.ts`**：通过 `test-utils.ts` 惰性 `jiti` 加载扩展；校验 4 工具与 `/bot` 注册及序列化 JSON Schema `<= 4.5 KB`；非 `hc` 环境加载不报错但调用控制动作 fail-closed；Worker 基于 `hc get` 标签自识别与 `before_agent_start` 注入 `pi_bot_worker` 及 `<pi_bot_memory>` 段落；`/bot` 引号参数、`--readonly` 与多词 `send` 解析及错误提示；Coordinator `fs.watch` 防抖去重唤醒；`session_shutdown` 释放 watcher/定时器/状态栏且不杀 `--outlive-parent` Bot；只读 `tool_call` 守卫覆盖 9 个写/委派工具（含 `agent_spawn`/`shell_task`/`codemode`）。
+5. **`index.test.ts`**：通过 `test-utils.ts` 惰性 `jiti` 加载扩展；校验 4 工具与 `/bot` 注册及序列化 JSON Schema `<= 4.5 KB`；非 `hc` 环境加载不报错但调用控制动作 fail-closed；Worker 基于 `hc get` 标签自识别与 `before_agent_start` 注入 `pi_bot_worker` 及 `<pi_bot_memory>` 段落；`/bot` 引号参数、`--readonly` 与多词 `send` 解析及错误提示；Coordinator `fs.watch` 防抖去重唤醒；`session_shutdown` 释放 watcher/定时器/状态栏且不杀 `--outlive-parent` Bot；只读 `tool_call` 守卫为默认拒绝白名单（未知工具与来源未校验的搜索工具亦拦截），身份未确认时仅放行 4 个核心只读工具，`PiBotError` 以结构化 `isError` 结果失败关闭。
 6. **`dashboard.test.ts`（Phase 2）**：Bot/任务/事件三区渲染（含 `cancelled` 状态与中文宽度安全裁剪）；`Up`/`Down`/`Tab`/`t`（任务详情）/`m`（消息详情）/`Esc`/`f` 交互；`k` 后按 `y`/`n` 确认且经 `manager.stopBot` 执行所有权与 worktree 检查；`spawnEvents` 断流退回 3 s 轮询；`q`/`SIGTERM` 恢复终端模式。
 7. **`worktree-integration.test.ts`（Phase 2）**：临时 Git 仓库实测共享 `extensions/_shared/worktree.ts` 与 `mini-subagent/worktree.ts` 兼容重导出；验证 `team.json` 持久化 `{ worktree_path, child_cwd, base_head, repo_root }` 后模拟 Coordinator 重启回收；验证 `hc kill -> await finished -> hc rm -> cleanup` 顺序；验证干净树自动删除、脏树/未跟踪/忽略产物/新提交/锁定树默认保留；验证对已 `stopped`/`crashed` Bot 再次执行 `stop --remove-worktree` 直接清理残留树，以及拒绝 `all`/`close_team` 传 `remove_worktree: true`；验证未知启动结果按 `pi_bot_instance` 探测回收、失败 kill 保留 `cleanup_pending` 与工作树、`reconcileBotsWithHc` 对确认消失的 `cleanup_pending` 仅清理干净树。

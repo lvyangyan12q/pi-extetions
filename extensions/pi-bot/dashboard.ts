@@ -1,6 +1,6 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBotStore, PiBotError } from "./store.ts";
+import { createBotStore, isPiBotError } from "./store.ts";
 import type { BotMessage, BotRecord, EventFile, TaskFile, TeamFile } from "./store.ts";
 import { createHcClient, HcClient } from "./hc-client.ts";
 import { createHerdrAppClient, HerdrAppClient } from "./herdr-app-client.ts";
@@ -881,7 +881,7 @@ export class DashboardApp {
           ? `Stopped ${name}; retained ${retained.length} worktree(s)`
           : `Stopped ${name}`;
     } catch (err) {
-      if (err instanceof PiBotError) {
+      if (isPiBotError(err)) {
         this.notice = `${err.code}: ${err.message}`;
       } else {
         this.notice = err instanceof Error ? err.message : String(err);

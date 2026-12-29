@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import os from "node:os";
 import { test } from "node:test";
-import { loadExtensionModule } from "./test-utils.ts";
+import { loadExtensionModule, waitFor } from "./test-utils.ts";
 
 test("index registers 4 tools and /agents, handles status bar cleanup, and rejects invalid spawn synchronously", async () => {
   const mod = await loadExtensionModule("../index.ts");
@@ -59,16 +59,21 @@ test("index registers 4 tools and /agents, handles status bar cleanup, and rejec
   assert.match(waitMs, /auto-wake/i);
   for (const toolName of ["agent_spawn", "agent_status"]) {
     const description = tools.get(toolName).description;
-    assert.match(description, /notify_on_exit \(default true\)/i, toolName);
-    assert.match(description, /auto-wake/i, toolName);
-    assert.match(description, /wakes the parent/i, toolName);
-    assert.match(description, /end your turn directly/i, toolName);
-    assert.match(description, /bash sleep/i, toolName);
-    assert.match(description, /loop agent_status\(wait_ms\) polling/i, toolName);
-    assert.match(description, /readonly agents/i, toolName);
-    assert.match(description, /never occupy edit\+none\/edit\+worktree write slots/i, toolName);
-    assert.match(description, /global max 4 active/i, toolName);
+    assert.doesNotMatch(description, /wakes the parent in a new turn/, toolName);
+    assert.doesNotMatch(description, /loop agent_status\(wait_ms\) polling/, toolName);
   }
+  // Auto-wake guidance has one home (the system prompt section); descriptions keep only their own core rules.
+  const spawnDescription = tools.get("agent_spawn").description;
+  assert.match(spawnDescription, /edit\+none is limited to 1/);
+  assert.match(spawnDescription, /readonly agents/i);
+  assert.match(spawnDescription, /never occupy edit\+none\/edit\+worktree write slots/);
+  assert.match(spawnDescription, /global max 4 active/);
+  const statusDescription = tools.get("agent_status").description;
+  assert.match(statusDescription, /brief waits/);
+  assert.match(statusDescription, /result_offset pagination/);
+  assert.match(statusDescription, /auto-wake/);
+  assert.match(statusDescription, /circuit breaker/);
+  assert.doesNotMatch(statusDescription, /never occupy edit\+none/);
   assert.ok(commands.has("agents"));
   const ctx: any = {
     cwd: os.tmpdir(),
@@ -83,10 +88,25 @@ test("index registers 4 tools and /agents, handles status bar cleanup, and rejec
   for (const handler of handlers.get("session_start") ?? []) await handler({ type: "session_start", reason: "startup" }, ctx);
   assert.equal(statuses.at(-1), undefined);
 
+  const start = async (event: any) => {
+    for (const handler of handlers.get("before_agent_start") ?? []) {
+      const result = await handler(event, ctx);
+      if (result?.systemPrompt) event.systemPrompt = result.systemPrompt;
+    }
+    return event;
+  };
+  const structured = await start({ systemPrompt: "base", systemPromptOptions: { sections: { existing: "keep" } } });
+  assert.equal(structured.systemPromptOptions.sections.existing, "keep");
+  assert.match(structured.systemPromptOptions.sections.mini_subagent_policy, /auto-wake.*loop agent_status\(wait_ms\) polling/);
+  assert.equal(structured.systemPrompt, "base");
+  const forced = await start(await start({ systemPrompt: "base", systemPromptOptions: { sections: {}, forceSystemPrompt: "base" } }));
+  assert.equal(forced.systemPrompt.match(/<mini_subagent_policy>/g)?.length, 1);
+  assert.match(forced.systemPrompt, /^base[\s\S]*worktree/);
+
   const list = await tools.get("agent_status").execute("call-1", {}, undefined, undefined, ctx);
   assert.deepEqual(list.structuredContent, { agents: [] });
   await commands.get("agents").handler("list", ctx);
-  assert.equal(notifications.at(-1)?.text, "No subagents");
+  assert.match(notifications.at(-1)?.text ?? "", /^No subagents\n.*0 次/);
   await commands.get("agents").handler("close all", ctx);
   assert.equal(notifications.at(-1)?.text, "No subagents");
   await commands.get("agents").handler("close-all", ctx);
@@ -156,4 +176,113 @@ test("index guards throwing sendMessage callbacks without crashing", async () =>
     await new Promise((r) => setTimeout(r, 25));
   }
   for (const handler of handlers.get("session_shutdown") ?? []) await handler({ type: "session_shutdown", reason: "quit" }, ctx);
+});
+
+test("agent_status breaker covers no-wait checks on a running subagent and leaves finished-result pagination alone", { timeout: 10000 }, async () => {
+  const mod = await loadExtensionModule("../index.ts");
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  const notifications: Array<{ text: string; level: string }> = [];
+  const pi: any = {
+    on(event: string, handler: any) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerTool(tool: any) { tools.set(tool.name, tool); },
+    registerCommand(name: string, definition: any) { commands.set(name, definition); },
+    getSettings() { return { shellPath: "D:/software/Git/bin/bash.exe" }; },
+    getActiveTools() { return []; },
+    getCommands() { return []; },
+    sendMessage() {},
+  };
+  // A child that stays "running" until the test completes it with a long, paged result.
+  const listeners: Array<(event: any) => void> = [];
+  const pending: Array<() => void> = [];
+  const session: any = {
+    state: { messages: [] as any[] },
+    prompts: [] as string[],
+    usage: { tokens: 120, contextWindow: 1000, percent: 12 },
+    extensionRunner: { emit: async () => {} },
+    modelRuntime: { dispose: async () => {} },
+    subscribe(listener: (event: any) => void) {
+      listeners.push(listener);
+      return () => listeners.splice(listeners.indexOf(listener), 1);
+    },
+    emit(event: any) { for (const listener of [...listeners]) listener(event); },
+    prompt(text: string) {
+      session.prompts.push(text);
+      return new Promise<void>((resolve) => pending.push(resolve));
+    },
+    abort: async () => {},
+    dispose() {},
+    getContextUsage() { return session.usage; },
+    complete(text = "done") {
+      session.state.messages.push({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" });
+      pending.shift()?.();
+    },
+  };
+  mod.default(pi, {
+    createRuntime: async () => ({
+      session,
+      modelRuntime: session.modelRuntime,
+      loader: {},
+      settingsManager: {},
+      model: { provider: "p", id: "m" },
+      thinking: "high",
+      guards: {},
+    }),
+  });
+  const ctx: any = {
+    cwd: os.tmpdir(),
+    hasUI: true,
+    model: { provider: "p", id: "m" },
+    thinkingLevel: "high",
+    sessionManager: { getSessionId: () => "breaker-session" },
+    ui: {
+      setStatus() {},
+      notify: (text: string, level: string) => notifications.push({ text, level }),
+    },
+  };
+  const fire = async (event: string, payload: Record<string, unknown> = {}) => {
+    for (const handler of handlers.get(event) ?? []) await handler({ type: event, ...payload }, ctx);
+  };
+  await fire("session_start", { reason: "startup" });
+  const status = (input: Record<string, unknown>) => tools.get("agent_status").execute("call-st", input, undefined, undefined, ctx);
+
+  const spawned = await tools.get("agent_spawn").execute("call-sp", { role: "r", prompt: "p", mode: "readonly", notify_on_exit: false }, undefined, undefined, ctx);
+  const id = spawned.structuredContent.agent_id;
+  await waitFor(() => session.prompts.length === 1, 2000, "prompt called");
+  await waitFor(async () => (await status({ agent_id: id })).structuredContent.status === "running", 2000, "running");
+  await fire("input", { source: "interactive" }); // start the sequence from a clean ledger
+
+  const first = await status({ agent_id: id });
+  assert.equal(first.structuredContent.circuit_breaker, undefined);
+  assert.equal(first.isError, undefined);
+  const second = await status({ agent_id: id });
+  assert.match(second.structuredContent.warning, /^\[mini-subagent:poll_warn\] agent_status .*no progress/);
+  assert.equal(second.structuredContent.circuit_breaker, false);
+  assert.equal(second.isError, undefined);
+  const third = await status({ agent_id: id });
+  assert.match(third.structuredContent.warning, /^\[mini-subagent:poll_break\] /);
+  assert.equal(third.structuredContent.circuit_breaker, true);
+  assert.equal(third.isError, true);
+  assert.equal(third.structuredContent.status, "running", "the breaker still returns the current status");
+  // Switching the log on is a new read, not a repeat of the same answer.
+  const log = await status({ agent_id: id, include_log: true });
+  assert.equal(log.structuredContent.circuit_breaker, undefined);
+
+  // Finished agents page freely: only active runs are tracked.
+  session.complete("x".repeat(9000));
+  await waitFor(async () => (await status({ agent_id: id })).structuredContent.status === "completed", 2000, "completed");
+  for (const result_offset of [0, 4096, 8192, 0, 0, 0]) {
+    const page = await status({ agent_id: id, result_offset });
+    assert.equal(page.structuredContent.circuit_breaker, undefined, `offset ${result_offset}`);
+    assert.equal(page.isError, undefined);
+  }
+  await commands.get("agents").handler("list", ctx);
+  assert.match(notifications.at(-1)!.text, /本会话阻断\/熔断 1 次，最近一次 \[mini-subagent:poll_break\]/);
+  await fire("session_shutdown", { reason: "quit" });
 });

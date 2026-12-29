@@ -1,0 +1,473 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const piRoot = path.join(process.env.APPDATA ?? "", "npm/node_modules/@earendil-works/pi-coding-agent");
+const { createJiti } = await import(pathToFileURL(path.join(piRoot, "node_modules/jiti/lib/jiti.mjs")).href);
+const alias = {
+  "@earendil-works/pi-coding-agent": path.join(piRoot, "dist/index.js"),
+  typebox: path.join(piRoot, "node_modules/typebox/build/index.mjs"),
+};
+const jiti = createJiti(import.meta.url, { alias });
+const sharedDir = path.resolve(import.meta.dirname, "..");
+const extensionsDir = path.resolve(sharedDir, "..");
+const load = (relativePath: string) => jiti.import(pathToFileURL(path.resolve(sharedDir, relativePath)).href) as Promise<any>;
+
+const repoScope = await load("core/repo-scope.ts");
+const utf8 = await load("core/utf8.ts");
+const { PollGuard } = await load("core/poll-guard.ts");
+const policy = await load("core/tool-policy.ts");
+const diagnostics = await load("core/diagnostics.ts");
+const { applyPromptSection } = await load("pi/prompt-section.ts");
+const { detectActiveCapabilities } = await load("pi/capabilities.ts");
+const { registerGovernance } = await load("pi/governance.ts");
+
+function tempDir(t: TestContext, prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function withEnv(t: TestContext, vars: Record<string, string | undefined>): void {
+  const previous = Object.fromEntries(Object.keys(vars).map((key) => [key, process.env[key]]));
+  for (const [key, value] of Object.entries(vars)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+}
+
+function sourceFiles(dir: string): string[] {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) return entry.name === "__tests__" ? [] : sourceFiles(full);
+    return entry.name.endsWith(".ts") ? [full] : [];
+  });
+}
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+}
+
+// ---------------------------------------------------------------- repo-scope
+
+test("repo-scope resolves native aliases, treats a path as inside itself, and never confuses sibling prefixes", (t) => {
+  const base = tempDir(t, "gov-scope-");
+  const parent = path.join(base, "repo");
+  const child = path.join(parent, "src");
+  const sibling = path.join(base, "repo-tools");
+  const dotCache = path.join(base, "..cache");
+  for (const dir of [child, sibling, dotCache, path.join(base, "a..b")]) fs.mkdirSync(dir, { recursive: true });
+
+  // Missing leaves resolve through their nearest existing ancestor.
+  assert.equal(repoScope.comparablePath(path.join(child, "not-yet", "file.ts")), path.join(child, "not-yet", "file.ts").toLowerCase());
+  if (process.platform === "win32") assert.equal(repoScope.comparablePath(child.toUpperCase()), repoScope.comparablePath(child));
+
+  assert.equal(repoScope.isInsideOrEqual(parent, child), true);
+  assert.equal(repoScope.isInsideOrEqual(parent, parent), true);
+  assert.equal(repoScope.isStrictlyInside(parent, parent), false);
+  assert.equal(repoScope.isStrictlyInside(parent, child), true);
+  assert.equal(repoScope.isInsideOrEqual(parent, sibling), false, "repo vs repo-tools share a prefix only");
+  assert.equal(repoScope.isInsideOrEqual(base, dotCache), true, "'..cache' is a plain directory name");
+  assert.equal(repoScope.isInsideOrEqual(child, parent), false);
+  assert.equal(repoScope.isInsideOrEqual(path.join(base, "a..b"), path.join(base, "a")), false);
+});
+
+test("write scopes are judged per physical worktree: siblings and nested dirs clash, linked worktrees do not", (t) => {
+  const base = tempDir(t, "gov-root-");
+  const repo = path.join(base, "repo");
+  fs.mkdirSync(repo);
+  git(repo, "init", "-q");
+  git(repo, "config", "user.name", "t");
+  git(repo, "config", "user.email", "t@example.invalid");
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-q", "-m", "base");
+  const linked = path.join(base, "linked");
+  git(repo, "worktree", "add", "-q", "--detach", linked, "HEAD");
+  assert.ok(fs.statSync(path.join(linked, ".git")).isFile(), "linked worktree keeps a .git file");
+
+  const mainSrc = path.join(repo, "src");
+  fs.mkdirSync(mainSrc);
+  assert.equal(repoScope.resolveWorktreeRoot(mainSrc), fs.realpathSync.native(repo));
+  assert.equal(repoScope.resolveWorktreeRoot(linked), fs.realpathSync.native(linked));
+  assert.equal(repoScope.resolveWorktreeRoot(base), undefined);
+
+  assert.equal(repoScope.workScopesOverlap(mainSrc, path.join(repo, "docs")), true, "same worktree");
+  assert.equal(repoScope.workScopesOverlap(mainSrc, path.join(mainSrc, "deep")), true, "nested directories");
+  assert.equal(repoScope.workScopesOverlap(mainSrc, linked), false, "independent linked worktrees run in parallel");
+  assert.equal(repoScope.workScopesOverlap(linked, repo), false);
+  assert.equal(repoScope.workScopesOverlap(mainSrc, path.join(repo, "src")), true, "aliases of one directory");
+  assert.equal(repoScope.workScopesOverlap(mainSrc, base), true, "a parent directory covers the worktree");
+});
+
+test("readActivePiBotEditScopes is an advisory, fault-tolerant snapshot of live edit bots without isolation", (t) => {
+  const root = tempDir(t, "gov-bots-");
+  const write = (team: string, bots: Record<string, unknown>, status = "active") => {
+    fs.mkdirSync(path.join(root, "teams", team), { recursive: true });
+    fs.writeFileSync(path.join(root, "teams", team, "team.json"), JSON.stringify({ status, bots }));
+  };
+  const bot = (overrides: Record<string, unknown>) => ({ mode: "edit", isolation: "none", status: "live", cwd: "/work/repo", ...overrides });
+  write("alpha", { writer: bot({}), stale: bot({ status: "stopped" }), isolated: bot({ isolation: "worktree" }), reader: bot({ mode: "readonly" }) });
+  write("beta", { mine: bot({ terminal_id: "me" }), pending: bot({ status: "cleanup_pending", cwd: "/work/other" }), relative: bot({ cwd: "relative/path" }) });
+  write("gamma", {}, "closed");
+  fs.mkdirSync(path.join(root, "teams", "broken"));
+  fs.writeFileSync(path.join(root, "teams", "broken", "team.json"), "{ not json");
+  fs.writeFileSync(path.join(root, "teams", "notes.txt"), "ignored");
+
+  assert.deepEqual(repoScope.readActivePiBotEditScopes({ botRoot: root, excludeTerminalId: "me" }), [
+    { team: "alpha", bot: "writer", cwd: "/work/repo", terminalId: undefined },
+    { team: "beta", bot: "pending", cwd: "/work/other", terminalId: undefined },
+  ]);
+  assert.equal(repoScope.readActivePiBotEditScopes({ botRoot: root, excludeTerminalId: "me" }).length, 2);
+  assert.equal(repoScope.readActivePiBotEditScopes({ botRoot: path.join(root, "missing") }).length, 0, "no snapshot directory");
+  withEnv(t, { PI_BOT_ROOT: root, HC_TERMINAL_ID: "me" });
+  assert.equal(repoScope.readActivePiBotEditScopes().length, 2, "env supplies the defaults");
+});
+
+// --------------------------------------------------------------------- utf8
+
+test("utf8 helpers page by bytes without splitting code points", () => {
+  const text = "ab中文😀tail";
+  const total = utf8.utf8ByteLength(text);
+  assert.equal(total, 2 + 6 + 4 + 4);
+  const page = utf8.sliceUtf8ByBytes(text, 0, 4);
+  assert.equal(page.text, "ab", "never exceeds the byte budget");
+  assert.equal(page.end, 2, "end backs off to the previous character boundary");
+  assert.equal(page.next_offset, 2);
+  const rest = utf8.sliceUtf8ByBytes(text, page.next_offset!, total);
+  assert.equal(rest.text, "中文😀tail");
+  assert.equal(rest.next_offset, null);
+  assert.deepEqual(utf8.sliceUtf8ByBytes(text, 0, 5), { text: "ab中", start: 0, end: 5, next_offset: 5, total_bytes: total });
+  assert.equal(utf8.sliceUtf8ByBytes(text, 2, 1).text, "", "a window inside a code point yields nothing, never a broken char");
+  assert.deepEqual(utf8.clipUtf8Head(text, 2), { text: "ab", truncated: true });
+  assert.deepEqual(utf8.clipUtf8Head(text, 100), { text, truncated: false });
+  assert.equal(utf8.clipUtf8Tail(text, 7), "tail");
+  assert.equal(utf8.clipUtf8Tail(text, 8), "😀tail");
+  assert.equal(utf8.clipUtf8Tail(text, 100), text);
+});
+
+// ---------------------------------------------------------------- poll-guard
+
+test("PollGuard escalates on identical polls, resets on change, and caps accumulated cross-turn sleep", () => {
+  const polls = new PollGuard();
+  assert.equal(polls.poll("shell_task", "t1", { status: "running", bytes: 10 }), "ok");
+  assert.equal(polls.poll("shell_task", "t1", { status: "running", bytes: 10 }), "warn");
+  assert.equal(polls.poll("shell_task", "t1", { bytes: 10, status: "running" }), "break", "key order is irrelevant");
+  assert.equal(polls.poll("shell_task", "t1", { status: "running", bytes: 10, extra: undefined }), "ok", "a new field is a change");
+  assert.equal(polls.poll("shell_task", "t1", { status: "running", bytes: 11 }), "ok", "output growth is progress");
+  assert.equal(polls.poll("shell_task", "t2", { status: "running", bytes: 11 }), "ok", "per target");
+  assert.equal(polls.poll("agent_status", "t1", { status: "running", bytes: 11 }), "ok", "per tool");
+
+  polls.poll("bot_send", "pair", "same");
+  polls.poll("bot_send", "pair", "same");
+  polls.poll("agent_status", "other", "x");
+  polls.resetExcept("bot_send", "pair");
+  assert.equal(polls.poll("bot_send", "pair", "same"), "break", "an identical send+wait still escalates");
+  assert.equal(polls.poll("agent_status", "other", "x"), "ok", "other observers see the send as progress");
+  polls.reset();
+  assert.equal(polls.poll("bot_send", "pair", "same"), "ok");
+
+  assert.equal(polls.sleep(14), "ok");
+  assert.equal(polls.sleep(15), "ok");
+  assert.equal(polls.sleep(1), "break", ">= 30s of pure short sleeps in one turn");
+  polls.reset();
+  assert.equal(polls.sleep(0), "ok", "a non-sleep command clears the accumulator");
+  assert.equal(polls.sleep(30), "break");
+  polls.reset();
+  assert.equal(polls.sleep(29.5), "ok");
+});
+
+// -------------------------------------------------------------- tool-policy
+
+test("readonly tool policy is default-deny with role-limited collaboration", () => {
+  const allow = (toolName: string, input: Record<string, unknown> = {}, extra: readonly string[] = []) =>
+    policy.evaluateReadonlyTool(toolName, input, extra);
+  for (const name of ["read", "grep", "find", "ls", "agent_status"]) assert.equal(allow(name), true, name);
+  for (const name of policy.KNOWN_MUTATING_TOOLS) assert.equal(allow(name), false, name);
+  for (const name of ["mcp__anything__read", "fffind", "ffgrep", "codemode", "write_file", ""]) assert.equal(allow(name), false, name);
+
+  assert.equal(allow("bot_manage", { action: "status" }), true);
+  assert.equal(allow("bot_manage", { action: "start", mode: "readonly" }), true);
+  assert.equal(allow("bot_manage", { action: "start", mode: "readonly", can_spawn: true }), false);
+  assert.equal(allow("bot_manage", { action: "start", mode: "edit" }), false);
+  assert.equal(allow("bot_manage", { action: "stop" }), false);
+  assert.equal(allow("bot_manage", { action: "close_team" }), false);
+  assert.equal(allow("bot_task", { action: "list" }), true);
+  assert.equal(allow("bot_task", { action: "create" }), true);
+  assert.equal(allow("bot_task", { action: "cancel" }), false);
+  assert.equal(allow("bot_inbox", { unread_only: true }), true);
+  assert.equal(allow("bot_send", { to: "coder" }), true);
+  assert.equal(allow("bot_send", { to: "all" }), false);
+  assert.equal(allow("bot_send", { to: "coder", wait_ms: 1000 }), false);
+  assert.equal(allow("ffgrep", {}, ["ffgrep"]), true, "explicit whitelist");
+  assert.equal(allow("edit", {}, ["edit"]), false, "mutating tools stay denied even if whitelisted");
+  assert.deepEqual([...policy.KNOWN_MUTATING_TOOLS].sort(), ["agent_close", "agent_send", "agent_spawn", "bash", "codemode", "edit", "powershell", "shell_task", "write"]);
+});
+
+// -------------------------------------------------------------- diagnostics
+
+test("diagnostics redact secrets and commands, keep the [extension:rule] prefix, and retain counts after rotation", () => {
+  assert.equal(diagnostics.isProbe("mini-subagent-ab12-probe-3"), true);
+  assert.equal(diagnostics.isProbe("call-1"), false);
+  assert.equal(diagnostics.isProbe(undefined), false);
+
+  assert.equal(diagnostics.redact("run failed\n   command: bash -c 'rm -rf /'  "), "run failed [redacted]");
+  assert.equal(diagnostics.redact("token=abc Bearer xyz sk-live123 --password hunter2 API_KEY=s3cr3t"), "token=[redacted] Bearer [redacted] [redacted] --password [redacted] API_KEY=[redacted]");
+  assert.equal(diagnostics.redact("x".repeat(400), 10), "xxxxxxxxxx…");
+  // Ordinary `word: value` pairs must survive; only ENV_STYLE names are treated as secrets.
+  assert.equal(diagnostics.redact('Use isolation: "worktree" (max 2), specify a separate cwd, or wait for completion.'),
+    'Use isolation: "worktree" (max 2), specify a separate cwd, or wait for completion.');
+  assert.equal(diagnostics.redact("bot_send polling stopped. wake_armed: true. End this turn."), "bot_send polling stopped. wake_armed: true. End this turn.");
+  assert.equal(diagnostics.redact("PI_BOT_ROOT=C:/bots HOME=/home/x"), "PI_BOT_ROOT=[redacted] HOME=[redacted]");
+  assert.equal(diagnostics.formatDiagnostic("shell-guard", "sync-sleep", "blocked sleep 60\ncommand: sleep 60"), "[shell-guard:sync-sleep] blocked sleep 60 [redacted]");
+
+  const buffer = new diagnostics.DiagnosticBuffer();
+  assert.equal(buffer.summary(), "本会话阻断/熔断 0 次");
+  buffer.record("shell-guard", "scan", "find /", "mini-subagent-x-probe-1");
+  assert.equal(buffer.history().length, 0, "probe calls are synthetic and never counted");
+  for (let i = 0; i < 35; i++) buffer.record("shell-guard", "scan", `blocked ${i}`);
+  buffer.record("mini-subagent", "poll_break", "[mini-subagent:poll_break] already formatted");
+  const history = buffer.history();
+  assert.equal(history.length, 30, "ring buffer");
+  assert.equal(history[0], "[shell-guard:scan] blocked 6");
+  assert.equal(history.at(-1), "[mini-subagent:poll_break] already formatted", "prefix is not doubled");
+  assert.match(buffer.summary(), /^本会话阻断\/熔断 36 次，最近一次 \[mini-subagent:poll_break\] already formatted$/);
+});
+
+// ---------------------------------------------------------- prompt-section
+
+test("applyPromptSection uses the cache-friendly sections slot and falls back to idempotent XML", () => {
+  const sectioned: any = { systemPromptOptions: { sections: { existing: "keep" } } };
+  assert.equal(applyPromptSection(sectioned, "pi_bot_coordinator", "policy v1"), undefined);
+  assert.deepEqual(sectioned.systemPromptOptions.sections, { existing: "keep", pi_bot_coordinator: "policy v1" });
+  applyPromptSection(sectioned, "pi_bot_coordinator", "policy v2");
+  assert.equal(sectioned.systemPromptOptions.sections.pi_bot_coordinator, "policy v2");
+
+  const forced: any = { systemPrompt: "base", systemPromptOptions: { forceSystemPrompt: true, sections: {} } };
+  let result = applyPromptSection(forced, "pi_bot_worker", "v1");
+  assert.equal(result.systemPrompt, "base\n\n<pi_bot_worker>\nv1\n</pi_bot_worker>");
+  result = applyPromptSection({ ...forced, systemPrompt: result.systemPrompt }, "pi_bot_worker", "v2");
+  assert.equal(result.systemPrompt, "base\n\n<pi_bot_worker>\nv2\n</pi_bot_worker>", "replaces instead of appending");
+  assert.equal(applyPromptSection({}, "k", "v").systemPrompt, "\n\n<k>\nv\n</k>");
+});
+
+test("detectActiveCapabilities reports hint-level capabilities from the active tool list", () => {
+  const pi = (names: string[]) => ({ getActiveTools: () => names }) as any;
+  assert.deepEqual(detectActiveCapabilities(pi([])), { hasFff: false, hasShellTask: false, hasMiniSubagent: false, hasPiBot: false });
+  assert.deepEqual(detectActiveCapabilities(pi(["fffind", "ffgrep", "shell_task", "agent_spawn", "agent_status", "bot_manage", "bot_inbox"])),
+    { hasFff: true, hasShellTask: true, hasMiniSubagent: true, hasPiBot: true });
+  assert.deepEqual(detectActiveCapabilities(pi(["fffind", "agent_spawn"])), { hasFff: false, hasShellTask: false, hasMiniSubagent: false, hasPiBot: false }, "pairs must be complete");
+  assert.equal(detectActiveCapabilities({} as any).hasShellTask, false);
+});
+
+// ------------------------------------------------- governance shared state
+
+function createPiMock() {
+  const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+  const pi = {
+    on(event: string, handler: (event: any, ctx: any) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+  } as any;
+  const fire = async (event: string, payload: Record<string, unknown> = {}, sessionId?: string) => {
+    const ctx = { sessionManager: { getSessionId: () => sessionId ?? "session-a" } };
+    let last: unknown;
+    for (const handler of handlers.get(event) ?? []) last = await handler({ type: event, ...payload }, ctx);
+    return last;
+  };
+  return { pi, fire };
+}
+
+test("governance state is per session, shared across double-evaluated modules, and reset only by real progress", async (t) => {
+  const { pi, fire } = createPiMock();
+  const access = registerGovernance(pi);
+  assert.equal(registerGovernance(pi), access, "idempotent per pi instance");
+
+  // A second module evaluation (ESM + jiti) must land on the same registry.
+  const freshJiti = createJiti(import.meta.url, { alias });
+  const reloaded = await freshJiti.import(pathToFileURL(path.join(sharedDir, "pi/governance.ts")).href) as any;
+  const ctxA = { sessionManager: { getSessionId: () => "session-a" } } as any;
+  const ctxB = { sessionManager: { getSessionId: () => "session-b" } } as any;
+  assert.equal(reloaded.registerGovernance(pi)(ctxA), access(ctxA));
+  assert.notEqual(access(ctxB), access(ctxA));
+
+  const { polls, diagnostics } = access(ctxA);
+  assert.equal(polls.poll("shell_task", "t", "same"), "ok");
+  assert.equal(polls.poll("shell_task", "t", "same"), "warn");
+  assert.equal(polls.sleep(20), "ok");
+
+  await fire("before_agent_start", { messageType: "extension" });
+  assert.equal(polls.poll("shell_task", "t", "same"), "break", "auto-wake turns keep the ledger");
+  assert.equal(polls.sleep(10), "break");
+  await fire("before_agent_start", { messageType: "user" });
+  assert.equal(polls.poll("shell_task", "t", "same"), "ok", "new user input");
+  assert.equal(polls.sleep(1), "ok");
+
+  await fire("tool_result", { toolName: "write", isError: true });
+  assert.equal(polls.poll("shell_task", "t", "same"), "warn", "failed writes are not progress");
+  await fire("tool_result", { toolName: "write", isError: false, toolCallId: "mini-subagent-1-probe-7" });
+  assert.equal(polls.poll("shell_task", "t", "same"), "break", "probe results are not progress");
+  await fire("tool_result", { toolName: "edit", isError: false });
+  assert.equal(polls.poll("shell_task", "t", "same"), "ok", "a successful edit is progress");
+
+  await fire("input", { source: "extension" });
+  assert.equal(polls.poll("shell_task", "t", "same"), "warn", "extension follow-ups do not reset");
+  await fire("input", { source: "interactive" });
+  assert.equal(polls.poll("shell_task", "t", "same"), "ok");
+
+  diagnostics.record("pi-bot", "readonly", "blocked", "call-1");
+  await fire("session_shutdown", {}, "session-b");
+  assert.equal(access(ctxA).diagnostics.history().length, 1, "other sessions keep their state");
+  const registry = (globalThis as any)[Symbol.for("my-pi-extensions.governance.v1")];
+  await fire("session_shutdown", {}, "session-a");
+  assert.equal(registry.sessions.has("session-a"), false, "shutdown drops the session state (access lazily recreates it)");
+  assert.equal(registry.sessions.size, 0);
+});
+
+// ------------------------------------------------------ static boundaries
+
+test("_shared/core depends only on Node builtins and itself; _shared/pi imports the SDK as types only", () => {
+  const coreDir = path.join(sharedDir, "core");
+  const piDir = path.join(sharedDir, "pi");
+  for (const file of [...sourceFiles(coreDir), ...sourceFiles(piDir)]) {
+    const source = fs.readFileSync(file, "utf8");
+    const specs = [...source.matchAll(/^\s*import\s+(type\s+)?[^;]*?from\s+["']([^"']+)["']/gm)].map((match) => ({ typeOnly: !!match[1], spec: match[2] }));
+    for (const { typeOnly, spec } of specs) {
+      if (spec.startsWith("node:")) continue;
+      if (file.startsWith(coreDir)) {
+        assert.ok(spec.startsWith("./"), `${file}: core may only import Node builtins and sibling modules, got ${spec}`);
+      } else if (spec === "@earendil-works/pi-coding-agent") {
+        assert.ok(typeOnly, `${file}: the SDK must stay a type-only import`);
+      } else {
+        assert.ok(spec.startsWith("../core/"), `${file}: unexpected runtime dependency ${spec}`);
+      }
+      assert.notEqual(spec, "typebox", `${file}: _shared must not import typebox`);
+    }
+  }
+  assert.deepEqual(fs.readdirSync(sharedDir).sort(), ["__tests__", "core", "pi", "worktree.ts"]);
+  assert.equal(fs.existsSync(path.join(coreDir, "index.ts")), false, "no barrel in core");
+  assert.equal(fs.existsSync(path.join(piDir, "index.ts")), false, "no barrel in pi");
+});
+
+test("extensions never import a sibling extension, and shell-guard's rules stay plugin-agnostic", () => {
+  const names = ["shell-guard", "mini-subagent", "pi-bot"];
+  for (const name of names) {
+    for (const file of sourceFiles(path.join(extensionsDir, name))) {
+      const source = fs.readFileSync(file, "utf8");
+      for (const match of source.matchAll(/from\s+["'](\.\.?\/[^"']+)["']/g)) {
+        const target = path.resolve(path.dirname(file), match[1]);
+        for (const sibling of names) {
+          if (sibling !== name) assert.ok(!target.startsWith(path.join(extensionsDir, sibling) + path.sep), `${file} imports sibling ${sibling}`);
+        }
+      }
+    }
+  }
+  for (const file of ["scope-guard.ts", "guard-only.ts"]) {
+    const source = fs.readFileSync(path.join(extensionsDir, "shell-guard", file), "utf8");
+    assert.doesNotMatch(source, /mini-subagent|agent_status|agent_spawn|bot_manage|bot_send|pi-bot/, `${file} must not name another extension's tools`);
+  }
+  for (const file of sourceFiles(path.join(sharedDir, "pi"))) {
+    assert.doesNotMatch(fs.readFileSync(file, "utf8"), /mini-subagent|pi-bot|shell-guard/, `${file} must stay extension-agnostic`);
+  }
+});
+
+test("pi-bot dashboard.ts stays a pure Node process: its transitive imports never reach the SDK at runtime, typebox, or _shared/pi", () => {
+  const graph = new Map<string, Array<{ spec: string; typeOnly: boolean; dynamic: boolean }>>();
+  const visit = (file: string) => {
+    if (graph.has(file)) return;
+    assert.ok(fs.existsSync(file), `missing import target: ${file}`);
+    const source = fs.readFileSync(file, "utf8");
+    const edges: Array<{ spec: string; typeOnly: boolean; dynamic: boolean }> = [];
+    for (const match of source.matchAll(/^\s*import\s+(type\s+)?[^;]*?\bfrom\s+["']([^"']+)["']/gm)) {
+      edges.push({ spec: match[2], typeOnly: !!match[1], dynamic: false });
+    }
+    for (const match of source.matchAll(/^\s*import\s+["']([^"']+)["']/gm)) edges.push({ spec: match[1], typeOnly: false, dynamic: false });
+    for (const match of source.matchAll(/\bimport\(\s*["']([^"']+)["']\s*\)/g)) edges.push({ spec: match[1], typeOnly: false, dynamic: true });
+    graph.set(file, edges);
+    for (const edge of edges) {
+      if (!edge.spec.startsWith(".")) continue;
+      const target = path.resolve(path.dirname(file), edge.spec);
+      visit(fs.existsSync(target) ? target : `${target}.ts`);
+    }
+  };
+  visit(path.join(extensionsDir, "pi-bot/dashboard.ts"));
+  const reached = [...graph.keys()].map(file => path.relative(extensionsDir, file).replaceAll("\\", "/"));
+  for (const expected of ["pi-bot/dashboard.ts", "pi-bot/store.ts", "pi-bot/hc-client.ts", "pi-bot/herdr-app-client.ts", "pi-bot/manager.ts", "_shared/worktree.ts"]) {
+    assert.ok(reached.includes(expected), `dashboard graph must include ${expected}; got ${reached.join(", ")}`);
+  }
+  for (const [file, edges] of graph) {
+    for (const edge of edges) {
+      const label = `${path.relative(extensionsDir, file)} -> ${edge.spec}`;
+      if (edge.spec === "@earendil-works/pi-coding-agent") assert.ok(edge.typeOnly && !edge.dynamic, `runtime SDK import: ${label}`);
+      assert.notEqual(edge.spec, "typebox", `typebox import: ${label}`);
+      const target = edge.spec.startsWith(".") ? path.resolve(path.dirname(file), edge.spec) : edge.spec;
+      assert.ok(!target.startsWith(path.join(sharedDir, "pi") + path.sep), `_shared/pi reached from the pure-Node dashboard: ${label}`);
+    }
+  }
+});
+
+// --------------------------------------------------------- subset loading
+
+test("each extension registers standalone, and all three share one governance ledger per session", async (t) => {
+  const agentDir = tempDir(t, "gov-agent-");
+  withEnv(t, { PI_CODING_AGENT_DIR: agentDir, PI_BOT_ROOT: path.join(agentDir, "bots"), HC_TERMINAL_ID: undefined, PI_MINI_SUBAGENT_WT_DIR: path.join(agentDir, "wt") });
+
+  const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+  const tools = new Map<string, any>();
+  const pi = {
+    on(event: string, handler: (event: any, ctx: any) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerTool(definition: any) { tools.set(definition.name, definition); },
+    registerCommand() {},
+    sendMessage() {},
+    getActiveTools: () => [...tools.keys()],
+    getAllTools: () => [],
+  } as any;
+  const fire = async (event: string, payload: Record<string, unknown> = {}) => {
+    const ctx = { cwd: agentDir, hasUI: false, sessionManager: { getSessionId: () => "shared-session" }, ui: { notify() {}, setStatus() {} } };
+    const results: unknown[] = [];
+    for (const handler of handlers.get(event) ?? []) results.push(await handler({ type: event, ...payload }, ctx));
+    return results;
+  };
+
+  const shellGuard = await jiti.import(pathToFileURL(path.join(extensionsDir, "shell-guard/index.ts")).href) as any;
+  const { mergeConfig } = await jiti.import(pathToFileURL(path.join(extensionsDir, "shell-guard/config.ts")).href) as any;
+  shellGuard.registerShellGuard(pi, mergeConfig(undefined));
+  const { registerBackgroundShell } = await jiti.import(pathToFileURL(path.join(extensionsDir, "shell-guard/background.ts")).href) as any;
+  registerBackgroundShell(pi);
+  (await jiti.import(pathToFileURL(path.join(extensionsDir, "mini-subagent/index.ts")).href) as any).default(pi);
+  (await jiti.import(pathToFileURL(path.join(extensionsDir, "pi-bot/index.ts")).href) as any).default(pi, { enableWatchers: false });
+  assert.deepEqual([...tools.keys()].sort(), ["agent_close", "agent_send", "agent_spawn", "agent_status", "bash", "bot_inbox", "bot_manage", "bot_send", "bot_task", "shell_task"]);
+  await fire("session_start", { reason: "startup" });
+
+  const blocked = (await fire("tool_call", { toolName: "bash", toolCallId: "call-1", input: { command: "sleep 45" } })).find(result => (result as any)?.block) as any;
+  assert.equal(blocked.block, true);
+  assert.match(blocked.reason, /\[shell-guard:sync-sleep\]/);
+  assert.match(blocked.reason, /shell_task/, "redirects to the active background tool");
+
+  const registry = (globalThis as any)[Symbol.for("my-pi-extensions.governance.v1")];
+  const state = registry.sessions.get("shared-session");
+  assert.equal(state.diagnostics.history().filter((entry: string) => entry.startsWith("[shell-guard:")).length, 1);
+  assert.equal(state.diagnostics.summary(), "本会话阻断/熔断 1 次，最近一次 " + state.diagnostics.history().at(-1));
+  assert.equal(registry.sessions.size, 1, "three extensions, one session ledger");
+
+  await fire("session_shutdown", { reason: "quit" });
+  assert.equal(registry.sessions.has("shared-session"), false);
+});
