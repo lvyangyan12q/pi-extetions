@@ -1,8 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DiagnosticBuffer, isProbe } from "../core/diagnostics.ts";
 import { PollGuard } from "../core/poll-guard.ts";
+import { RetryGuard } from "../core/retry-guard.ts";
 
-type State = { polls: PollGuard; diagnostics: DiagnosticBuffer };
+type State = { polls: PollGuard; retries: RetryGuard; diagnostics: DiagnosticBuffer };
 type Accessor = (ctx?: ExtensionContext) => State;
 interface Registry {
   sessions: Map<string, State>;
@@ -16,7 +17,7 @@ const registry: Registry = (globalThis as typeof globalThis & { [key]?: Registry
 };
 
 function newState(): State {
-  return { polls: new PollGuard(), diagnostics: new DiagnosticBuffer() };
+  return { polls: new PollGuard(), retries: new RetryGuard(), diagnostics: new DiagnosticBuffer() };
 }
 
 export function registerGovernance(pi: ExtensionAPI): Accessor {
@@ -40,14 +41,24 @@ export function registerGovernance(pi: ExtensionAPI): Accessor {
     if (id === currentId) currentId = undefined;
     fallback = undefined;
   });
+  // Real progress (new user input, a successful code change) clears every ledger so ordinary TDD never trips a breaker.
   pi.on("before_agent_start", (event, ctx) => {
-    if (event.messageType === "user") get(ctx).polls.reset();
+    if (event.messageType === "user") {
+      get(ctx).polls.reset();
+      get(ctx).retries.reset();
+    }
   });
   pi.on("input", (event, ctx) => {
-    if (event.source !== "extension") get(ctx).polls.reset();
+    if (event.source !== "extension") {
+      get(ctx).polls.reset();
+      get(ctx).retries.reset();
+    }
   });
   pi.on("tool_result", (event, ctx) => {
-    if (!event.isError && !isProbe(event.toolCallId) && (event.toolName === "write" || event.toolName === "edit")) get(ctx).polls.reset();
+    if (!event.isError && !isProbe(event.toolCallId) && (event.toolName === "write" || event.toolName === "edit")) {
+      get(ctx).polls.reset();
+      get(ctx).retries.reset();
+    }
   });
   return get;
 }

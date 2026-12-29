@@ -8,6 +8,7 @@ import {
   MiniSubagentManager,
   type ManagerOptions,
   type CloseParams,
+  type FollowUpSummary,
   type ParentSnapshot,
   type SendParams,
   type SpawnParams,
@@ -50,7 +51,7 @@ const statusSchema = Type.Object({
 
 const sendSchema = Type.Object({
   agent_id: Type.String(),
-  message: Type.Optional(Type.String({ description: "Follow-up text. Required for completed agents; optional for running agents when max_turns is given and for max_turns-paused agents" })),
+  message: Type.Optional(Type.String({ description: "Follow-up text. Required for completed agents; optional for running agents when max_turns or notify_on_exit is given and for max_turns-paused agents" })),
   max_turns: Type.Optional(Type.Integer({
     minimum: 1,
     maximum: 100,
@@ -156,6 +157,35 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
   let widgetTimer: NodeJS.Timeout | undefined;
   let widgetCache: { at: number; agents: Record<string, unknown>[] } | undefined;
 
+  // Receipts finished while the parent is still streaming are held until agent_end and then dropped if the
+  // parent already read that run by id (consumedRunTokens) or closed the agent. A receipt arriving while the
+  // parent is idle wakes it immediately. Pi delivers a followUp queued from an agent_end handler as a continuation.
+  const pendingReceipts = new Map<string, FollowUpSummary>();
+  let parentStreaming = false;
+  const releaseReceipt = (summary: FollowUpSummary) => {
+    if (manager?.receiptConsumed(summary.agent_id, summary.run_token)) return;
+    try {
+      pi.sendMessage(
+        {
+          customType: "mini-subagent",
+          content: `[mini-subagent] ${JSON.stringify(summary)}. Use agent_status with agent_id to read details.`,
+          display: true,
+          details: summary,
+        },
+        { deliverAs: "followUp", triggerTurn: true },
+      );
+    } catch {
+      // Notification failures must not crash the parent session.
+    }
+  };
+  pi.on("agent_start", () => { parentStreaming = true; });
+  pi.on("agent_end", () => {
+    parentStreaming = false;
+    const receipts = [...pendingReceipts.values()];
+    pendingReceipts.clear();
+    for (const receipt of receipts) releaseReceipt(receipt);
+  });
+
   const setStatus = (count: number) => {
     if (uiCtx?.hasUI) {
       uiCtx.ui.setStatus(STATUS_KEY, count > 0 ? `⏳ ${count} agents` : undefined);
@@ -202,19 +232,8 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
         ...options,
         onEditConflict: (message, callId) => governance(uiCtx).diagnostics.record(STATUS_KEY, "edit_conflict", message, callId),
         sendFollowUp: (summary) => {
-          try {
-            pi.sendMessage(
-              {
-                customType: "mini-subagent",
-                content: `[mini-subagent] ${JSON.stringify(summary)}. Use agent_status with agent_id to read details.`,
-                display: true,
-                details: summary,
-              },
-              { deliverAs: "followUp", triggerTurn: true },
-            );
-          } catch {
-            // Notification failures must not crash the parent session.
-          }
+          if (parentStreaming) pendingReceipts.set(summary.agent_id, summary);
+          else releaseReceipt(summary);
         },
         onActiveCountChange: (count) => setStatus(count),
       });
@@ -232,6 +251,8 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
     manager = undefined;
     uiCtx = ctx;
     clearWidgetRefresh();
+    pendingReceipts.clear();
+    parentStreaming = false;
     if (ctx.hasUI) {
       if (typeof ctx.ui.setWidget === "function") ctx.ui.setWidget(STATUS_KEY, undefined);
       ctx.ui.setStatus(STATUS_KEY, undefined);
@@ -248,6 +269,8 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
     manager = undefined;
     uiCtx = ctx;
     clearWidgetRefresh();
+    pendingReceipts.clear();
+    parentStreaming = false;
     if (ctx.hasUI) {
       if (typeof ctx.ui.setWidget === "function") ctx.ui.setWidget(STATUS_KEY, undefined);
       ctx.ui.setStatus(STATUS_KEY, undefined);
@@ -314,7 +337,7 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
     name: "agent_send",
     label: "Agent send",
     description:
-      "Send a follow-up to a subagent. Running: enqueue a message (max 4) and/or raise max_turns live without interrupting it (message may be omitted). Completed: start a new run on the same session (message required, optional max_turns for the new budget). Paused by max_turns (status failed, resumable: true): continue in place, reusing context and worktree (message optional, defaults to a short continuation). Other states reject; spawn a new agent instead.",
+      "Send a follow-up to a subagent. Running: enqueue a message (max 4) and/or raise max_turns live without interrupting it (message may be omitted), and set notify_on_exit: false to mute the current run's wake-up (true re-arms it). Completed: start a new run on the same session (message required, optional max_turns for the new budget). Paused by max_turns (status failed, resumable: true): continue in place, reusing context and worktree (message optional, defaults to a short continuation). Other states reject; spawn a new agent instead.",
     parameters: sendSchema,
     async execute(callId, params, _signal, _onUpdate, ctx) {
       uiCtx = ctx;

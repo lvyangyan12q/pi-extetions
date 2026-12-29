@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import { test } from "node:test";
 import { displayWidth } from "../../_shared/core/display.ts";
-import { loadExtensionModule, waitFor } from "./test-utils.ts";
+import { delay, loadExtensionModule, waitFor } from "./test-utils.ts";
 
 test("index registers 4 tools and /agents, handles status bar cleanup, and rejects invalid spawn synchronously", async () => {
   const mod = await loadExtensionModule("../index.ts");
@@ -453,4 +453,128 @@ test("progress widget and /agents view overlay follow live agents and clear on s
   assert.equal(widgets.has("mini-subagent"), false);
   await commands.get("agents").handler("view", ctx);
   assert.equal(notifications.at(-1)?.text, "No subagents");
+});
+
+test("receipts finished during a parent turn are held until agent_end and dropped once consumed, closed or muted", { timeout: 15000 }, async () => {
+  const mod = await loadExtensionModule("../index.ts");
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const tools = new Map<string, any>();
+  const sent: Array<{ message: any; options: any }> = [];
+  const pi: any = {
+    on(event: string, handler: any) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerTool(tool: any) { tools.set(tool.name, tool); },
+    registerCommand() {},
+    getSettings() { return { shellPath: "D:/software/Git/bin/bash.exe" }; },
+    getActiveTools() { return []; },
+    getCommands() { return []; },
+    sendMessage(message: any, options: any) { sent.push({ message, options }); },
+  };
+  const sessions: any[] = [];
+  const fakeSession = () => {
+    const listeners: Array<(event: any) => void> = [];
+    const pending: Array<() => void> = [];
+    const session: any = {
+      state: { messages: [] as any[] },
+      prompts: [] as string[],
+      usage: { tokens: 120, contextWindow: 1000, percent: 12 },
+      extensionRunner: { emit: async () => {} },
+      modelRuntime: { dispose: async () => {} },
+      subscribe(listener: (event: any) => void) { listeners.push(listener); return () => listeners.splice(listeners.indexOf(listener), 1); },
+      emit(event: any) { for (const listener of [...listeners]) listener(event); },
+      prompt(text: string) { session.prompts.push(text); return new Promise<void>((resolve) => pending.push(resolve)); },
+      abort: async () => {},
+      dispose() {},
+      getContextUsage() { return session.usage; },
+      complete(text = "done") {
+        session.state.messages.push({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" });
+        pending.shift()?.();
+      },
+    };
+    sessions.push(session);
+    return session;
+  };
+  mod.default(pi, {
+    createRuntime: async () => {
+      const session = fakeSession();
+      return { session, modelRuntime: session.modelRuntime, loader: {}, settingsManager: {}, model: { provider: "p", id: "m" }, thinking: "high", guards: {} };
+    },
+  });
+  const ctx: any = {
+    cwd: os.tmpdir(), hasUI: false, model: { provider: "p", id: "m" }, thinkingLevel: "high",
+    sessionManager: { getSessionId: () => "receipt-session" },
+    ui: { setStatus() {}, notify() {} },
+  };
+  const fire = async (event: string, payload: Record<string, unknown> = {}) => {
+    for (const handler of handlers.get(event) ?? []) await handler({ type: event, ...payload }, ctx);
+  };
+  const spawn = async (role: string, index: number) => {
+    const spawned = await tools.get("agent_spawn").execute(`call-${role}`, { role, prompt: "p", mode: "readonly", notify_on_exit: true }, undefined, undefined, ctx);
+    await waitFor(() => sessions[index]?.prompts.length === 1, 2000, `${role} prompt`);
+    return spawned.structuredContent.agent_id as string;
+  };
+  const finish = async (index: number) => {
+    sessions[index].complete(`${index} done`);
+    await waitFor(() => sessions[index].state.messages.length === 1, 2000, `${index} done`);
+    await delay(20);
+  };
+  await fire("session_start", { reason: "startup" });
+
+  // Idle parent: the receipt goes out at once as a triggering follow-up carrying the run token.
+  const idle = await spawn("idle", 0);
+  await finish(0);
+  await waitFor(() => sent.length === 1, 2000, "idle receipt sent");
+  assert.equal(sent[0].options.deliverAs, "followUp");
+  assert.equal(sent[0].options.triggerTurn, true);
+  assert.deepEqual({ ...sent[0].message.details, agent_id: idle }, { agent_id: idle, role: "idle", status: "completed", run_token: 1 });
+
+  // Streaming parent: held until agent_end, then dropped because the parent read the result by id.
+  await fire("agent_start");
+  const held = await spawn("held", 1);
+  await finish(1);
+  assert.equal(sent.length, 1, "held while the parent streams");
+  await tools.get("agent_status").execute("call-read", { agent_id: held }, undefined, undefined, ctx);
+  await fire("agent_end");
+  assert.equal(sent.length, 1, "dropped: the parent already consumed that run");
+
+  // Streaming parent, unread: released on agent_end.
+  await fire("agent_start");
+  const released = await spawn("released", 2);
+  await finish(2);
+  assert.equal(sent.length, 1);
+  await fire("agent_end");
+  await waitFor(() => sent.length === 2, 2000, "released on agent_end");
+  assert.equal(sent[1].message.details.agent_id, released);
+
+  // Closed while held: the receipt is dropped even though the parent never read it.
+  await fire("agent_start");
+  const closed = await spawn("closed", 3);
+  await finish(3);
+  await tools.get("agent_close").execute("call-close", { agent_id: closed }, undefined, undefined, ctx);
+  await fire("agent_end");
+  await delay(20);
+  assert.equal(sent.length, 2, "closed agents never wake the parent");
+
+  // Muted live through agent_send while streaming: no receipt at all, and the view reflects it.
+  await fire("agent_start");
+  const muted = await spawn("muted", 4);
+  const mutedView = await tools.get("agent_send").execute("call-mute", { agent_id: muted, notify_on_exit: false }, undefined, undefined, ctx);
+  assert.equal(mutedView.structuredContent.notify_on_exit, false);
+  assert.match(tools.get("agent_send").description, /notify_on_exit: false to mute the current run/);
+  await finish(4);
+  await fire("agent_end");
+  await delay(20);
+  assert.equal(sent.length, 2, "muted runs never notify");
+
+  // Session boundaries forget held receipts.
+  await fire("agent_start");
+  await spawn("orphan", 5);
+  await fire("session_shutdown", { reason: "quit" });
+  sessions[5].complete("late");
+  await delay(20);
+  assert.equal(sent.length, 2);
 });

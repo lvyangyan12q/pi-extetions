@@ -167,19 +167,19 @@ stateDiagram-v2
    ```
    - **上下文水位可观测**：返回 `context_usage: { tokens, context_window, percent, compactions }`（来自子会话 `session.getContextUsage()` 与 `compaction_end` 统计），便于父会话和 `/agents` 观察子 Agent 上下文消耗与自动压缩次数。
    - **长结果纯内存分页**：子 Agent 完整最终文本缓存在内存上限内（如 ≤ 256 KB UTF-8）；`agent_status` 每次按 UTF-8 字符边界安全切分返回 **≤ 4 KB**，附带 `{ truncated, total_bytes, offset, next_offset }`，父会话可按需用 `result_offset` 续读，`/agents show <id>` 人工可直接看完整文本；**首版不做自动落盘文件与费用估算**，保持零额外磁盘垃圾。
-   - **通知与等待去重**：每轮运行持独立 `runToken`；若 `agent_status(id, wait_ms)` 在本轮结束时已领走结果，则抑制同一 `runToken` 的 `followUp` 重复通知；反之则发送精简单条 `followUp`（仅含 `agent_id`、`role`、`status` 与提示用 `agent_status` 查看详情），父会话进入 `shutdown` 后停止一切投递。
+   - **通知与等待去重（按次消费）**：每轮运行持独立 `runToken`，回执携带 `run_token`；父 Agent **按 `agent_id` 读到终态**（`completed`/`failed`/`closed`，无论是否传 `wait_ms`）即视为已消费该轮回执，`agent_close`（含 `all`、淘汰、`shutdown`）同样把当前轮标记为已消费并把记录静音；同一 `runToken` 的 `followUp` 只投递一次，已消费的不再投递。回执到达时若父 Agent 正在流式输出，先暂存到 `agent_end` 再按消费状态决定投递或丢弃（Pi 会把 `agent_end` 处理器里排入的 followUp 作为延续回合执行）；父会话 `shutdown`/切换后停止一切投递。精简回执仅含 `agent_id`、`role`、`status`、`run_token` 与提示用 `agent_status` 查看详情。
    - **轮询熔断**：`agent_status`（无论是否带 `wait_ms`）对同一运行中 `agent_id` 连续无进展（状态/输出字节/轮次均未变）第 2 次返回 `poll_warn`、第 3 次返回 `poll_break` 并跳过等待（`isError: true`）；已完成子 Agent 的 `result_offset` 分页不计入，`include_log` 首次开启或翻页视为新读取。因 `notify_on_exit` 默认开启，熔断消息直接建议结束回合等待自动唤醒。规则与重置条件见 [governance-design.md](governance-design.md) 第 2 节。
 
 3. **`agent_send`**
    ```ts
    {
      agent_id: string,
-     message?: string,        // 与 max_turns 至少提供一个非空值
+     message?: string,        // 三者至少提供一个；completed 态必须提供
      max_turns?: number,      // 整数 1..100
-     notify_on_exit?: boolean
+     notify_on_exit?: boolean // running 态：实时静音/重新布防当前轮；其他态：新一轮的布防标志
    }
    ```
-   - `running`：只传 `max_turns` = 实时调高上限（不中断、不入队，返回含新 `max_turns` 的 `spawnView`）；同时传 `message` 则照常入有界队列（max 4）；`completed`：必须传 `message`，直接在同一会话上启动新一轮 `prompt()`，可选 `max_turns` 更新下一轮预算。
+   - `running`：只传 `notify_on_exit: false` = **实时静音**当前轮（不中断、不入队、立即生效，返回 `spawnView` 可见 `notify_on_exit: false`；`true` 重新布防）；只传 `max_turns` = 实时调高上限（不中断、不入队）；同时传 `message` 则照常入有界队列（max 4，该条消息沿用本次 `notify_on_exit`）；`completed`：必须传 `message`（仅 `notify_on_exit` 被拒），直接在同一会话上启动新一轮 `prompt()`，可选 `max_turns` 更新下一轮预算。
    - `failed && resumable`（撞 `max_turns` 暂停）：先做 `slotConflict` 检查，可选更新 `max_turns`，`message` 可省略（默认 `"Continue and complete the remaining work."`），清除 `resumable` 后 `startRun` 复用原 `record.child` 会话与 worktree，`turns` 清零重算一轮新预算。其余状态明确拒绝。
 
 4. **`agent_close`**
@@ -189,7 +189,7 @@ stateDiagram-v2
      remove_worktree?: boolean  // 默认 false；设为 true 时仅允许单 ID，禁止配合 "all"
    }
    ```
-   - 取消运行不发完成通知；仅在收尾完成后释放槽位；历史淘汰（保留最近 12 条已收尾记录）仅淘汰 `closed`/已收尾条目，绝不淘汰 `starting`/`running`/`closing`。
+   - 取消运行不发完成通知，且关闭即消费当前轮回执并静音记录（即使回执已在途中也不会唤醒父 Agent）；仅在收尾完成后释放槽位；历史淘汰（保留最近 12 条已收尾记录）仅淘汰 `closed`/已收尾条目，绝不淘汰 `starting`/`running`/`closing`。
 
 ### 5.2 人工命令 `/agents`
 
@@ -238,9 +238,9 @@ F:\ai-project\my-pi-extentions\extensions\mini-subagent\
 ├── runtime.ts               # 隔离 loader/settings/ModelRuntime、createAgentSession、bindExtensions、原生 bash 覆盖
 ├── worktree.ts              # 短路径建树、baseHead 固定、fsmonitor 关闭、子目录映射、安全清理与 diff_stat
 └── __tests__\
-    ├── index.test.ts        # 4 工具与 /agents 注册、状态栏清理、参数同步校验、进度 Widget 生命周期与 /agents view 降级
+    ├── index.test.ts        # 4 工具与 /agents 注册、状态栏清理、参数同步校验、进度 Widget 生命周期与 /agents view 降级、回执暂存到 agent_end 并按消费/关闭/静音过滤
     ├── viewer.test.ts       # 参数摘要/转写脱敏、活动跟踪与订阅、转写冻结、Widget 显隐/CJK、覆盖层切页/滚动/节流/关闭确认/释放
-    ├── manager.test.ts      # 状态机、先占槽、starting/closing、max_turns 实时调限与撞限保留会话原地续跑、超时、等待与通知去重、排队追发、并发淘汰
+    ├── manager.test.ts      # 状态机、先占槽、starting/closing、max_turns 实时调限与撞限保留会话原地续跑、超时、等待与通知去重、运行中静音/重新布防与终态按次消费、排队追发、并发淘汰
     ├── runtime.test.ts      # 真实 Pi SDK 离线集成：工具白名单、禁套娃、原生 bash 覆写验证、shell-guard/cc-safety-net 拦截、Windows 前台 Bash 取消与流式取消、父 session 切换清理、真实 AgentSession 撞 max_turns abort 后原地续跑（本地 OpenAI 兼容桩）
     ├── worktree.test.ts     # 临时 git 仓：--detach baseHead、子目录映射、子模块拒绝、ignored/dirty/新提交保留、remove_worktree 校验、fsmonitor 关闭、短路径策略
     └── test-utils.ts        # 离线测试桩与夹具

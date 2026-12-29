@@ -191,7 +191,7 @@ test("spawn returns starting immediately, transitions to running asynchronously,
   assert.equal(done.context_usage.percent, 12);
   assert.equal(done.context_usage.compactions, 1);
   assert.match(done.log, /tool>read/);
-  assert.deepEqual(h.notifications[0], { agent_id: spawned.agent_id, role: "reviewer", status: "completed" });
+  assert.deepEqual(h.notifications[0], { agent_id: spawned.agent_id, role: "reviewer", status: "completed", run_token: 1 });
   assert.equal(h.activeCounts.slice(-1)[0], 0);
 });
 
@@ -490,7 +490,7 @@ test("wait consumes result per run token, notifications are deduplicated, and fa
   await waitFor(() => h.sessions[0].prompts.length === 2, 2000, "second run prompt");
   h.sessions[0].complete("second result");
   await waitFor(() => h.notifications.length === 1, 2000, "second run notification");
-  assert.deepEqual(h.notifications[0], { agent_id: waiting.agent_id, role: "waiter", status: "completed" });
+  assert.deepEqual(h.notifications[0], { agent_id: waiting.agent_id, role: "waiter", status: "completed", run_token: 2 });
 
   const abortable = h.manager.spawn({ role: "wait-abort", prompt: "run", notify_on_exit: false }, h.parent);
   await waitFor(() => h.sessions[1]?.prompts.length === 1, 2000, "abortable prompt");
@@ -899,7 +899,7 @@ test("agent_send raises max_turns live on a running agent without interrupting i
   await assert.rejects(h.manager.send({ agent_id: second.agent_id, max_turns: 1 }), /must exceed the 1 turns already run \(got 1\)/);
   await assert.rejects(h.manager.send({ agent_id: second.agent_id, message: "x", max_turns: 0 }), /integer between 1 and 100/);
   await assert.rejects(h.manager.send({ agent_id: second.agent_id, message: "x", max_turns: 1.5 }), /integer between 1 and 100/);
-  await assert.rejects(h.manager.send({ agent_id: second.agent_id, message: "   " }), /message or max_turns is required/);
+  await assert.rejects(h.manager.send({ agent_id: second.agent_id, message: "   " }), /message, max_turns or notify_on_exit is required/);
   assert.equal((await h.manager.status({ agent_id: second.agent_id })).max_turns, 3, "rejected updates leave the budget untouched");
   // Equal to the turns already run is allowed with a message: the current run finishes, the next one is capped.
   const capped = await h.manager.send({ agent_id: second.agent_id, message: "wrap up", max_turns: 1 });
@@ -970,7 +970,7 @@ test("max_turns pause keeps the session resumable, releases its slot, and agent_
   assert.equal(withText.status, "running");
   await waitFor(() => other.session.prompts.length === 2, 2000, "explicit resume prompt");
   assert.equal(other.session.prompts[1].text, "focus on tests");
-  await assert.rejects(h.manager.send({ agent_id: other.spawned.agent_id }), /message or max_turns is required/, "still validated while running");
+  await assert.rejects(h.manager.send({ agent_id: other.spawned.agent_id }), /message, max_turns or notify_on_exit is required/, "still validated while running");
 });
 
 test("a max_turns-paused session is disposed by agent_close, history eviction and shutdown", { timeout: 15000 }, async (t) => {
@@ -1034,3 +1034,83 @@ test("ordinary failures still dispose the child immediately and never become res
   assert.equal(h.sessions[1].disposed, true);
   await assert.rejects(h.manager.send({ agent_id: raced.agent_id, max_turns: 5 }), /while agent.*failed/);
 });
+
+test("agent_send mutes and re-arms a running agent live; reading or closing a finished run consumes its receipt", { timeout: 15000 }, async (t) => {
+  const h = createHarness();
+  t.after(() => h.manager.shutdown());
+  const running = async (index: number, agentId: string, label: string) => {
+    await waitFor(() => h.sessions[index]?.prompts.length === 1, 2000, `${label} prompt`);
+    await waitFor(async () => (await h.manager.status({ agent_id: agentId })).status === "running", 2000, `${label} running`);
+  };
+
+  // Live mute: no message needed, nothing queued, no interrupt, visible in the view.
+  const muted = h.manager.spawn({ role: "muted", prompt: "run", notify_on_exit: true }, h.parent);
+  await running(0, muted.agent_id, "muted");
+  const mutedView = await h.manager.send({ agent_id: muted.agent_id, notify_on_exit: false });
+  assert.equal(mutedView.notify_on_exit, false);
+  assert.equal(h.sessions[0].prompts.length, 1, "no new prompt");
+  assert.equal(h.sessions[0].aborts, 0, "no interrupt");
+  h.sessions[0].complete("muted result");
+  await waitFor(async () => (await h.manager.status({ agent_id: muted.agent_id })).status === "completed", 2000, "muted done");
+  await delay(20);
+  assert.equal(h.notifications.length, 0, "a muted run never notifies");
+
+  // Live re-arm works the same way.
+  const rearmed = h.manager.spawn({ role: "rearmed", prompt: "run", notify_on_exit: false }, h.parent);
+  await running(1, rearmed.agent_id, "rearmed");
+  assert.equal((await h.manager.send({ agent_id: rearmed.agent_id, notify_on_exit: true })).notify_on_exit, true);
+  h.sessions[1].complete("rearmed result");
+  await waitFor(() => h.notifications.length === 1, 2000, "re-armed run notifies");
+  assert.equal(h.notifications[0].agent_id, rearmed.agent_id);
+
+  // Validation: at least one of message / max_turns / notify_on_exit; terminal states reject a bare toggle.
+  await assert.rejects(h.manager.send({ agent_id: rearmed.agent_id }), /message, max_turns or notify_on_exit is required/);
+  await assert.rejects(h.manager.send({ agent_id: rearmed.agent_id, notify_on_exit: false }), /message must be a non-empty string/);
+
+  // Reading a finished run by id without wait_ms consumes it too, so a receipt in flight is dropped by the parent.
+  const rearmedToken = h.notifications[0].run_token;
+  assert.equal(h.manager.receiptConsumed(rearmed.agent_id, rearmedToken), false, "not read yet");
+  await h.manager.status({ agent_id: rearmed.agent_id });
+  assert.equal(h.manager.receiptConsumed(rearmed.agent_id, rearmedToken), true, "manual read consumes the receipt");
+  assert.equal(h.manager.receiptConsumed(rearmed.agent_id, rearmedToken + 1), false, "only that run");
+  assert.equal(h.manager.receiptConsumed("agent-missing", rearmedToken), true, "unknown agents count as consumed");
+
+  // A paused (resumable) run is read the same way; resuming still works and starts a fresh token.
+  const { spawned: paused, session: pausedSession } = await pauseAtMaxTurns(h, 2, "paused", true);
+  await waitFor(() => h.notifications.length === 2, 2000, "paused notifies");
+  assert.equal(h.notifications[1].status, "failed");
+  await h.manager.status({ agent_id: paused.agent_id });
+  assert.equal(h.manager.receiptConsumed(paused.agent_id, 1), true, "reading a paused run consumes its receipt");
+  await assert.rejects(h.manager.send({ agent_id: paused.agent_id, notify_on_exit: true }), /message or max_turns is required to resume/);
+  await h.manager.send({ agent_id: paused.agent_id, max_turns: 3 });
+  await waitFor(() => pausedSession.prompts.length === 2, 2000, "resumed prompt");
+  assert.equal(pausedSession.prompts[1].text, RESUME_MESSAGE);
+  assert.equal(h.manager.receiptConsumed(paused.agent_id, 2), false, "the resumed run has a fresh token");
+  pausedSession.emit({ type: "turn_start" });
+  pausedSession.emit({ type: "turn_end" });
+  pausedSession.complete("resumed result");
+  await waitFor(() => h.notifications.length === 3, 2000, "resumed run notifies");
+
+  // Closing consumes the latest run's receipt and mutes the record, even if the receipt is already in flight.
+  const closed = h.manager.spawn({ role: "closed", prompt: "run", notify_on_exit: true }, h.parent);
+  await waitFor(() => h.sessions[3]?.prompts.length === 1, 2000, "closed prompt");
+  h.sessions[3].complete("closed result");
+  await waitFor(() => h.notifications.length === 4, 2000, "closed notifies");
+  const closedToken = h.notifications[3].run_token;
+  assert.equal(h.manager.receiptConsumed(closed.agent_id, closedToken), false);
+  await h.manager.close({ agent_id: closed.agent_id });
+  assert.equal(h.manager.receiptConsumed(closed.agent_id, closedToken), true, "closing marks the receipt consumed");
+  assert.equal((await h.manager.status({ agent_id: closed.agent_id })).notify_on_exit, false);
+
+  // Closing a running agent: a late result or failure from the disposed session never wakes the parent.
+  const takenOver = h.manager.spawn({ role: "taken-over", prompt: "run", notify_on_exit: true }, h.parent);
+  await waitFor(() => h.sessions[4]?.prompts.length === 1, 2000, "taken-over prompt");
+  await waitFor(async () => (await h.manager.status({ agent_id: takenOver.agent_id })).status === "running", 2000, "taken-over running");
+  await h.manager.close({ agent_id: takenOver.agent_id }, "full");
+  assert.equal((await h.manager.status({ agent_id: takenOver.agent_id })).status, "closed");
+  h.sessions[4].complete("late result");
+  await delay(20);
+  assert.equal(h.notifications.length, 4, "a closed agent never wakes the parent late");
+  assert.equal((await h.manager.status({ agent_id: takenOver.agent_id })).notify_on_exit, false);
+});
+

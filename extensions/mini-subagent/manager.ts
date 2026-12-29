@@ -58,9 +58,10 @@ export interface SpawnParams {
 
 export interface SendParams {
   agent_id: string;
-  /** Optional when max_turns is given: running agents only need the new budget, max_turns-paused agents get a default continuation. */
+  /** Optional when max_turns or notify_on_exit is given: running agents only need the new budget or a mute toggle, max_turns-paused agents get a default continuation. */
   message?: string;
   max_turns?: number;
+  /** Running agent: flips the current run's wake-up flag live. Other states: flag for the new run. */
   notify_on_exit?: boolean;
 }
 
@@ -177,6 +178,8 @@ export interface FollowUpSummary {
   agent_id: string;
   role: string;
   status: AgentStatus;
+  /** Run that produced this receipt, so the parent can drop a receipt it already consumed. */
+  run_token: number;
 }
 
 export type CloseWaitMode = "grace" | "full";
@@ -897,8 +900,15 @@ export class MiniSubagentManager {
       if (this.closed || record.evicted || record.closeRequested) return;
       if (record.consumedRunTokens.has(token) || record.notifiedRunTokens.has(token)) return;
       record.notifiedRunTokens.add(token);
-      this.deps.sendFollowUp?.({ agent_id: record.id, role: record.role, status });
+      this.deps.sendFollowUp?.({ agent_id: record.id, role: record.role, status, run_token: token });
     });
+  }
+
+  /** True when the parent already took (or explicitly gave up on) the result of this run. */
+  receiptConsumed(agentId: string, runToken: number): boolean {
+    const record = this.records.get(agentId);
+    if (!record || record.evicted || record.closeRequested) return true;
+    return record.consumedRunTokens.has(runToken);
   }
 
   private readContextUsage(record: AgentRecord) {
@@ -952,8 +962,8 @@ export class MiniSubagentManager {
     const record = this.getRecord(params.agent_id);
     const waitMs = params.wait_ms ?? 0;
     if (waitMs > 0) await this.waitForRecord(record, waitMs, signal, untilProgress);
-    const terminal = isTerminal(record.status);
-    if (waitMs > 0 && terminal) record.consumedRunTokens.add(record.lastRunToken);
+    // Reading a finished run by id counts as consuming it: a receipt still in flight must not wake the parent again.
+    if (isTerminal(record.status)) record.consumedRunTokens.add(record.lastRunToken);
     if (record.status !== "starting") await this.refreshWorktreeInfoOnce(record);
     return this.fullStatusView(record, params);
   }
@@ -1023,10 +1033,17 @@ export class MiniSubagentManager {
     if (maxTurns !== undefined && (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > MINI_SUBAGENT_LIMITS.maxTurns)) {
       throw new Error(`max_turns must be an integer between 1 and ${MINI_SUBAGENT_LIMITS.maxTurns}`);
     }
-    if (!message && maxTurns === undefined) throw new Error("message or max_turns is required");
+    const muteToggle = typeof params.notify_on_exit === "boolean" ? params.notify_on_exit : undefined;
+    if (!message && maxTurns === undefined && muteToggle === undefined) {
+      throw new Error("message, max_turns or notify_on_exit is required");
+    }
     const record = this.getRecord(params.agent_id);
-    const notifyOnExit = params.notify_on_exit ?? true;
     if (record.status === "running") {
+      // Live mute/unmute of the current run; takes effect immediately without interrupting it.
+      if (muteToggle !== undefined) {
+        record.notifyOnExit = muteToggle;
+        this.changed(record);
+      }
       // Live budget change: the next turn_start reads record.maxTurns, so no interrupt or re-dispatch is needed.
       if (maxTurns !== undefined) {
         if (maxTurns < record.turns || (!message && maxTurns <= record.turns)) {
@@ -1039,19 +1056,20 @@ export class MiniSubagentManager {
         if (record.queue.length >= MINI_SUBAGENT_LIMITS.maxQueuedMessages) {
           throw new Error(`Queued message limit reached (max ${MINI_SUBAGENT_LIMITS.maxQueuedMessages})`);
         }
-        record.queue.push({ message, notifyOnExit });
+        record.queue.push({ message, notifyOnExit: muteToggle ?? true });
       }
       return this.spawnView(record);
     }
     const resumable = record.status === "completed" || (record.status === "failed" && record.resumable === true);
     if (resumable) {
-      if (!message && record.status !== "failed") throw new Error("message must be a non-empty string");
+      if (record.status === "completed" && !message) throw new Error("message must be a non-empty string");
+      if (!message && maxTurns === undefined) throw new Error("message or max_turns is required to resume a max_turns-paused agent");
       const conflict = this.slotConflict(record.mode, record.isolation, record.requestedCwd, record.id, callId);
       if (conflict) throw new Error(conflict);
       if (!record.child) throw new Error(`Agent ${record.id} cannot accept a new run without a live session`);
       if (maxTurns !== undefined) record.maxTurns = maxTurns;
       // Reuses record.child (context and worktree); startRun resets the turn budget for the new run.
-      this.startRun(record, message ?? RESUME_MESSAGE, notifyOnExit);
+      this.startRun(record, message ?? RESUME_MESSAGE, muteToggle ?? true);
       return this.spawnView(record);
     }
     throw new Error(`Cannot send a message while agent ${record.id} is ${record.status}`);
@@ -1078,6 +1096,9 @@ export class MiniSubagentManager {
 
   private async requestClose(record: AgentRecord, removeWorktree: boolean, waitMode: CloseWaitMode): Promise<void> {
     if (removeWorktree) record.removeWorktreeRequested = true;
+    // A closed or taken-over agent must never wake the parent afterwards, not even with a receipt already in flight.
+    record.notifyOnExit = false;
+    record.consumedRunTokens.add(record.lastRunToken);
     if (record.status === "closed") {
       if (removeWorktree && record.worktree && !record.worktree.removed) {
         await this.cleanupWorktree(record, true);

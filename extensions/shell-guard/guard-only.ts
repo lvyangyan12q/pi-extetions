@@ -1,10 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isProbe } from "../_shared/core/diagnostics.ts";
+import { formatDiagnostic, isProbe } from "../_shared/core/diagnostics.ts";
+import { extractErrorSignature, normalizeCommandKey, type RetryCheck } from "../_shared/core/retry-guard.ts";
 import { detectActiveCapabilities } from "../_shared/pi/capabilities.ts";
 import { registerGovernance } from "../_shared/pi/governance.ts";
 import { applyPromptSection } from "../_shared/pi/prompt-section.ts";
 import { loadConfig, type ScopeGuardMode, type ShellGuardConfig } from "./config.ts";
-import { buildSyncSleepBlock, inspectShellCommand, resolveDefaultTimeout, type ShellKind } from "./scope-guard.ts";
+import { buildSyncSleepBlock, inspectShellCommand, resolveDefaultTimeout, type ScopeGuardDecision, type ShellKind } from "./scope-guard.ts";
 
 const POLICY_SECTION_KEY = "shell_guard_policy";
 
@@ -44,6 +45,47 @@ function getShellKind(toolName: string): ShellKind | null {
   return null;
 }
 
+/** Allowed shell calls awaiting their result, so the failure breaker can time and attribute the outcome. */
+const MAX_IN_FLIGHT = 64;
+interface InFlightCall {
+  commandKey: string;
+  startedAt: number;
+}
+
+function buildRetryBreakBlock(check: Extract<RetryCheck, { blocked: true }>): ScopeGuardDecision {
+  return {
+    action: "block",
+    rule: "retry-break",
+    matchedTarget: check.errorSignature,
+    reason: formatDiagnostic("shell-guard", "retry-break",
+      `同一命令已连续失败 ${check.count} 次（阈值 ${check.threshold}），错误签名: ${check.errorSignature}。` +
+      "停止盲目重试：先分析根因并修改代码或方案，或向用户汇报外部环境/配置阻塞。"),
+  };
+}
+
+/** Collect the textual outcome of a shell tool result (content parts and common detail fields). */
+function resultText(content: unknown, details: unknown): string {
+  const parts: string[] = [];
+  if (typeof content === "string") parts.push(content);
+  else if (Array.isArray(content)) {
+    for (const part of content) {
+      if (part && typeof part === "object" && (part as { type?: unknown }).type === "text") {
+        parts.push(String((part as { text?: unknown }).text ?? ""));
+      }
+    }
+  }
+  if (details && typeof details === "object") {
+    const record = details as Record<string, unknown>;
+    for (const key of ["error", "stderr", "message", "output", "reason"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim()) parts.push(value);
+    }
+  }
+  return parts.filter(Boolean).join("\n");
+}
+
+const TIMED_OUT_PATTERN = /\btimed?\s?out\b|\btimeout\b|\btime limit\b/i;
+
 export function registerShellGuard(
   pi: ExtensionAPI,
   optionsOrConfig?: RegisterShellGuardOptions | ShellGuardConfig,
@@ -55,6 +97,7 @@ export function registerShellGuard(
   const configOverride = options.configOverride;
   let modeOverride: ScopeGuardMode | undefined;
   let config = configOverride ?? loadConfig();
+  const inFlight = new Map<string, InFlightCall>();
 
   function hints() {
     const { hasFff, hasShellTask } = detectActiveCapabilities(pi);
@@ -70,7 +113,7 @@ export function registerShellGuard(
     config = configOverride ?? loadConfig();
     if (modeOverride) config = { ...config, scopeGuard: { ...config.scopeGuard, mode: modeOverride } };
   });
-  pi.on("session_shutdown", () => { modeOverride = undefined; });
+  pi.on("session_shutdown", () => { modeOverride = undefined; inFlight.clear(); });
 
   pi.on("before_agent_start", (event) => {
     if (!config.policy.enabled) return;
@@ -80,7 +123,7 @@ export function registerShellGuard(
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    const { polls, diagnostics } = governance(ctx);
+    const { polls, retries, diagnostics } = governance(ctx);
     const probe = isProbe(event.toolCallId);
     const shell = getShellKind(event.toolName);
     const input = event.input as ShellToolInput | undefined;
@@ -88,21 +131,27 @@ export function registerShellGuard(
       if (!probe) polls.sleep(0);
       return;
     }
+    const commandKey = normalizeCommandKey(shell, input.command);
 
     let decision = inspectShellCommand(shell, input.command, config, ctx?.cwd);
-    if (!probe && decision.action === "allow" && polls.sleep(decision.pureSleepSeconds ?? 0) === "break") {
-      decision = buildSyncSleepBlock("连续纯等待累计至少 30 秒");
+    if (!probe && config.scopeGuard.mode !== "off") {
+      const retry = retries.check(commandKey);
+      if (retry.blocked) decision = buildRetryBreakBlock(retry);
+      else if (decision.action === "allow" && polls.sleep(decision.pureSleepSeconds ?? 0) === "break") {
+        decision = buildSyncSleepBlock("连续纯等待累计至少 30 秒");
+      }
     }
     if (decision.action === "block") {
-      const isSyncSleep = decision.rule === "sync-sleep";
       const { background, search } = hints();
-      const hint = isSyncSleep ? (background ? "等待后台命令请用 shell_task 短暂检查进度。" : "") : search;
+      const hint = decision.rule === "sync-sleep"
+        ? (background ? "等待后台命令请用 shell_task 短暂检查进度。" : "")
+        : decision.rule === "retry-break" ? "" : search;
       const reason = hint ? `${decision.reason}\n${hint}` : decision.reason;
+      const title = decision.rule === "sync-sleep"
+        ? "Shell Guard: 检测到同步长等待/轮询"
+        : decision.rule === "retry-break" ? "Shell Guard: 检测到同类命令连续失败" : "Shell Guard: 检测到无边界递归扫描";
       const approved = config.scopeGuard.mode === "confirm" && ctx?.hasUI &&
-        await ctx.ui.confirm(
-          isSyncSleep ? "Shell Guard: 检测到同步长等待/轮询" : "Shell Guard: 检测到无边界递归扫描",
-          `${reason}\n\n命令: ${input.command}\n\n确认放行该命令吗？`,
-        );
+        await ctx.ui.confirm(title, `${reason}\n\n命令: ${input.command}\n\n确认放行该命令吗？`);
       if (!approved) {
         diagnostics.record("shell-guard", decision.rule, reason, event.toolCallId);
         return { block: true, reason };
@@ -119,6 +168,29 @@ export function registerShellGuard(
       input.timeout = managed ? config.timeouts.buildSeconds : resolveDefaultTimeout(shell, input.command, config).timeoutSeconds;
     } else if ((input.timeout as number) > config.timeouts.maxSeconds) {
       input.timeout = config.timeouts.maxSeconds;
+    }
+    if (!probe) {
+      if (inFlight.size >= MAX_IN_FLIGHT) {
+        const oldest = inFlight.keys().next().value;
+        if (oldest !== undefined) inFlight.delete(oldest);
+      }
+      inFlight.set(event.toolCallId, { commandKey, startedAt: Date.now() });
+    }
+  });
+
+  pi.on("tool_result", (event, ctx) => {
+    if (!getShellKind(event.toolName) || isProbe(event.toolCallId)) return;
+    const call = inFlight.get(event.toolCallId);
+    if (!call) return;
+    inFlight.delete(event.toolCallId);
+    const text = resultText(event.content, event.details);
+    if (event.isError) {
+      governance(ctx).retries.recordFailure(call.commandKey, extractErrorSignature(text), {
+        durationMs: Date.now() - call.startedAt,
+        timedOut: TIMED_OUT_PATTERN.test(text),
+      });
+    } else {
+      governance(ctx).retries.recordSuccess(call.commandKey);
     }
   });
 

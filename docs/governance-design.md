@@ -12,6 +12,7 @@ extensions/_shared/
 │  ├─ repo-scope.ts      # 路径规范化、物理工作树根、写作用域重叠、pi-bot 编辑作用域无锁探测
 │  ├─ utf8.ts            # 按字节分页/裁剪，不切坏多字节字符
 │  ├─ poll-guard.ts      # 轮询熔断器（纯逻辑，无 I/O）
+│  ├─ retry-guard.ts     # 同类命令连续失败熔断器：命令键归一化、错误签名归一化（纯逻辑，无 I/O）
 │  ├─ tool-policy.ts     # 只读默认拒绝白名单
 │  ├─ diagnostics.ts     # 统一诊断格式、脱敏、会话级环形缓冲
 │  └─ display.ts         # 终端可见宽度、CJK/emoji 安全裁剪、控制序列剥离（Widget/看板共用）
@@ -33,7 +34,7 @@ extensions/_shared/
 - 以上约束由 [`governance.test.ts`](../extensions/_shared/__tests__/governance.test.ts) 的静态检查固化：违反即测试失败。
 - **子集加载**：三个扩展可任意组合加载；`governance.test.ts` 同时验证三扩展同进程注册时共享同一份会话账本。
 
-**共享状态注册表**（`pi/governance.ts`）：`registerGovernance(pi)` 返回按 `sessionId` 取状态的访问器，注册表挂在 `globalThis[Symbol.for("my-pi-extensions.governance.v1")]`，因此 ESM 与 jiti 双重求值同一文件也只会有一个实例。状态在 `session_shutdown` 时删除；访问会懒创建状态，所以 shutdown 后不要再访问。每个会话持有一份 `PollGuard` 与一份 `DiagnosticBuffer`。
+**共享状态注册表**（`pi/governance.ts`）：`registerGovernance(pi)` 返回按 `sessionId` 取状态的访问器，注册表挂在 `globalThis[Symbol.for("my-pi-extensions.governance.v1")]`，因此 ESM 与 jiti 双重求值同一文件也只会有一个实例。状态在 `session_shutdown` 时删除；访问会懒创建状态，所以 shutdown 后不要再访问。每个会话持有一份 `PollGuard`、一份 `RetryGuard` 与一份 `DiagnosticBuffer`。
 
 ## 2. 轮询熔断与自动唤醒
 
@@ -62,6 +63,27 @@ extensions/_shared/
 | `bot_manage status` / `bot_inbox` / `bot_send wait_ms` | 协调者 watcher 或 worker 定时器在跑即为已布防 | `[pi-bot:poll-break]`，`wake_armed` |
 
 **`wait()` 消费语义**：`shell_task wait` 挂起期间任务退出，终止状态由 `wait` 结果当场带回，**不再**额外投递 `triggerTurn` 的 followUp（否则会多触发一轮）；无 `wait` 挂起时恰好投递一次；`kill` 不投递。
+
+## 2.1 同类命令连续失败熔断（RetryGuard）
+
+模型对同一条失败命令“原样重跑”会烧掉整回合预算。治理把“失败是否在变化”变成可判定的事实，与领域、语言、工具链无关：
+
+- **命令键** `normalizeCommandKey(shell, command)`：`<shell>:<去首尾空白、折叠连续空白的命令>`，PowerShell 与 Bash 分开记账。
+- **错误签名** `extractErrorSignature(text)`：取结果文本中第一条像错误的行（error/exception/fatal/failed/timed out/ENOENT/EACCES/cannot/unknown/missing/not found/panic/abort…，忽略大小写），否则取第一行；把时间戳、时钟、时长、PID、十六进制地址、`file:line[:col]`、`line N`、**目录前缀**（保留文件名，临时目录差异不再制造“新错误”）替换为占位符，再经 `redact()` 脱敏并截到 160 字符。同一根因跨次运行得到同一签名。
+- **`RetryGuard`**（`recordFailure / check / recordSuccess / reset`，最多跟踪 64 条命令，按最久未失败淘汰）：
+
+| 事件 | 判定 |
+|---|---|
+| 同键 + 同签名连续失败 | 普通失败第 3 次后熔断；**慢失败**（单次 > 30 s 或结果含 timed out/timeout）第 2 次后熔断 |
+| 同键但签名变化（换了错误）| 计数重置为 1，视为有进展 |
+| 同键成功（`isError: false`）| 清除该键 |
+| 用户输入、成功 `write`/`edit`（非探针） | 整本账重置——TDD 红→绿永远不会误触 |
+| 扩展 follow-up（自动唤醒回合） | **不重置**，账本跨回合延续 |
+| `mini-subagent-*-probe` 合成调用 | 不检查、不计数 |
+
+**接线**（`shell-guard/guard-only.ts`，与 `sync-sleep` 同层）：`tool_call` 对 Shell 命令先查 `check(commandKey)`，命中即返回 `[shell-guard:retry-break] 同一命令已连续失败 N 次（阈值 T），错误签名: …。停止盲目重试：先分析根因并修改代码或方案，或向用户汇报外部环境/配置阻塞。`；`confirm` 模式弹 `Shell Guard: 检测到同类命令连续失败`，用户放行则照常执行并继续记账；`mode: "off"` 不拦截但仍记账，切回时账本是热的。放行的调用登记到有界 in-flight 表（64 条），`tool_result` 按原命令键回填失败/成功与耗时；`session_shutdown` 清表。被拦截的调用没有执行，所以签名不会变化——只有真实进展（改代码、改命令、用户介入）才能解除。
+
+诊断走统一 `diagnostics.record("shell-guard", "retry-break", …)`，`/shell-guard` 底部计数可见。
 
 ## 3. 物理工作树写作用域与无锁探测
 
@@ -104,9 +126,10 @@ extensions/_shared/
 **已知限制**
 
 1. 跨进程编辑作用域探测为无锁建议性快照（见第 3 节），不提供绝对互斥。
-2. `PollGuard` 与 `DiagnosticBuffer` 为进程内存态：Pi 重启即清零；按 `sessionId` 隔离，同一会话 fork 出的会话视为新会话。
-3. 熔断指纹基于扩展自己构造的状态形状；状态里新增字段会被视为进展（设计上宁可少熔断也不误伤）。
-4. `pi-bot waitForReply` 在不支持 `fs.watch` 的文件系统上退化为 250ms 轮询（定时器已 `unref`，不会拖住宿主进程）。
-5. 身份未确认时的放行集合只有 4 个核心只读工具，`fffind`/`ffgrep` 也会被拦，直到下一次 `session_start` 重新确认身份。
-6. `pi-bot` 已挂载到本机 `~/.pi/agent/settings.json`；跨扩展治理（写作用域探测、轮询熔断、诊断汇总）在真实多 Bot 会话下的表现仍待日常观察，当前以离线测试为准。
-7. `redact()` 只识别 ENV 风格（全大写）的变量名与显式关键字，普通 `key: value` 文本不遮蔽；这意味着形如 `password hunter2`（无 `=`/`:`）的明文不会被处理，日志与提示词不应包含此类明文。
+2. `PollGuard`、`RetryGuard` 与 `DiagnosticBuffer` 为进程内存态：Pi 重启即清零；按 `sessionId` 隔离，同一会话 fork 出的会话视为新会话。
+3. 错误签名是启发式的：只看第一条像错误的行，目录前缀与文件名之外的上下文（如具体数值）保留在签名里；两条根因不同但首行相同的失败会被视为同类（此时应改命令或改代码，而不是原样重跑）。`redact()` 会把 `ENOENT: no such file` 这类“全大写 token + 冒号”整体遮蔽为 `[redacted]`，签名仍稳定，只是可读性下降。
+4. 熔断指纹基于扩展自己构造的状态形状；状态里新增字段会被视为进展（设计上宁可少熔断也不误伤）。
+5. `pi-bot waitForReply` 在不支持 `fs.watch` 的文件系统上退化为 250ms 轮询（定时器已 `unref`，不会拖住宿主进程）。
+6. 身份未确认时的放行集合只有 4 个核心只读工具，`fffind`/`ffgrep` 也会被拦，直到下一次 `session_start` 重新确认身份。
+7. `pi-bot` 已挂载到本机 `~/.pi/agent/settings.json`；跨扩展治理（写作用域探测、轮询熔断、诊断汇总）在真实多 Bot 会话下的表现仍待日常观察，当前以离线测试为准。
+8. `redact()` 只识别 ENV 风格（全大写）的变量名与显式关键字，普通 `key: value` 文本不遮蔽；这意味着形如 `password hunter2`（无 `=`/`:`）的明文不会被处理，日志与提示词不应包含此类明文。

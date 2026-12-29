@@ -10,7 +10,7 @@
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合）+ `extensions/mini-subagent`（4 工具 + `/agents` + 进度 Widget/`/agents view` + `git worktree` 隔离）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板）；三者共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **245/245 通过**（18 个文件）；默认 8.3 短路径 `TEMP` 下同样全绿，无需规避 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合；含 `sync-sleep` 与 `retry-break` 熔断）+ `extensions/mini-subagent`（4 工具 + `/agents` + 进度 Widget/`/agents view` + `git worktree` 隔离 + 运行中静音/回执按次消费）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板）；三者共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **249/249 通过**（18 个文件）；默认 8.3 短路径 `TEMP` 下同样全绿，无需规避 |
 | 启用插件 | `pi-web-access`、`pi-btw`、`cc-safety-net`、`@ff-labs/pi-fff`；`pi-bot` 已于 2026-12-29 挂载进本机 `settings.json` | 11 个扩展离线冷加载 0 报错；`pi-context-view`、`pi-deltabox`、`@plannotator/pi-extension` 已停用，`pi-subagents`/`orca-*` 已清理 |
 | 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 6 个 Magpie 1M 模型，2026-12-29 调优为 `reserveTokens=720000`（触发线 280k）、`keepRecentTokens=12000`（缓解中文 `chars/4` 低估导致的 3–5 分钟高频压缩） | `SettingsManager` 解析 0 报错；`dcom2` 实测此前 180k 线触发 30 次压缩，调宽后净可用空间翻倍 |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
@@ -28,6 +28,15 @@
 ---
 
 ## 二、更新记录日志
+
+### 2026-12-29 · P0 同类失败熔断（`shell-guard: retry-break`）+ P1 `mini-subagent` 回执静音与按次消费
+
+1. **P0 共享原语**：新建 `_shared/core/retry-guard.ts`（纯 Node，零 SDK/`typebox`）：`normalizeCommandKey(shell, command)`（`<shell>:<命令>`，空白归一化）；`extractErrorSignature(text)`（首条错误行，否则首行；时间戳/时钟/时长/PID/地址/`file:line:col`/`line N`/**目录前缀**归一为占位符，经 `redact()` 截 160 字符）；`RetryGuard`（同键同签名累计，换错重置为 1；慢失败 = 单次 > 30 s 或 `timedOut` → 阈值 2，否则 3；`recordSuccess`/`reset`；最多 64 键按最久未失败淘汰）。
+2. **治理接入**（`_shared/pi/governance.ts`）：每会话挂 `retries: RetryGuard`，与 `polls` 同生命周期；用户 `before_agent_start`、非扩展 `input`、成功非探针 `write`/`edit` 三处重置点同时清空重试账本（TDD 红→绿永不误触）；自动唤醒回合不重置。
+3. **`shell-guard/guard-only.ts`**（保持插件无关）：`tool_call` 在 `scopeGuard.mode !== "off"` 且非探针时先查 `retries.check`，命中返回 `[shell-guard:retry-break] 同一命令已连续失败 N 次（阈值 T），错误签名: …。停止盲目重试：先分析根因并修改代码或方案，或向用户汇报外部环境/配置阻塞。`；`confirm` 模式弹 `Shell Guard: 检测到同类命令连续失败`（放行则照常执行并继续记账）；放行调用登记有界 in-flight 表（64），`tool_result` 回填 `isError`/耗时/`timed out` → `recordFailure`/`recordSuccess`；`session_shutdown` 清表；诊断 `diagnostics.record("shell-guard", "retry-break", …)`。
+4. **P1 `mini-subagent`**（`manager.ts`/`index.ts`）：`agent_send` 三选一校验（`message`/`max_turns`/`notify_on_exit`）；`running` 态仅传 `notify_on_exit: false` = 实时静音当前轮（不入队、不中断、`spawnView` 可见），`true` 重新布防；`completed`/`resumable` 态仍拒绝裸 `notify_on_exit`。回执按次消费：按 `agent_id` 读到终态（不再要求 `wait_ms`）即 `consumedRunTokens.add(lastRunToken)`；`requestClose` 同时 `notifyOnExit = false` + 消费当前轮（关闭/淘汰/`shutdown` 后不再唤醒父 Agent）；`FollowUpSummary` 新增 `run_token`；`index.ts` 在父 Agent 流式期间（`agent_start`…`agent_end`）暂存回执，`agent_end` 时按 `receiptConsumed()` 投递或丢弃，空闲时立即投递；`agent_send` 描述补充运行中静音。
+5. **测试**（`_shared` 14→15、`shell-guard` 59→60、`mini-subagent` 43→45，合计 **249/249**，18 个文件）：`RetryGuard` 单测（三振/慢失败两振/签名归一化/换错与成功重置/上限淘汰/三处重置点）；`[shell-guard:retry-break]` 端到端（三振、超时两振、`write`/`edit` 成功重置不误伤 TDD、失败写入与探针不重置、confirm 放行/拒绝、`mode: off` 只记账、探针不计、`/shell-guard` 诊断计数与脱敏、会话清理、in-flight 上限）；`manager`/`index` 回归（运行中静音/重新布防、无 `wait_ms` 读取终态即消费、暂停态续跑换新 token、关闭即消费并静音、流式期间暂存/消费丢弃/关闭丢弃/静音不投递/会话边界清空）。反向验证 9 项（去掉熔断判定、超时识别、三处重置、无条件消费、实时静音、关闭静音、暂存、消费过滤，各自均有测试变红），源码字节级还原。
+6. **文档**：`governance-design.md` 新增 §2.1 与已知限制第 3 条、`shell-guard-design.md` 新增熔断条目与依赖/布局、`mini-subagent-design.md` 更新去重语义与 `agent_send`/`agent_close` 契约、`README` 能力条目与测试表（15/33/5/21，合计 249）。
 
 ### 2026-12-29 · `mini-subagent`：实时进度 Widget + `/agents view` 交互式查看器
 

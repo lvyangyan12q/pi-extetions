@@ -633,6 +633,106 @@ describe("extension entry hooks (index.ts)", () => {
     }
   });
 
+  it("breaks identical repeated shell failures with [shell-guard:retry-break], honoring confirm/off modes, probes and real progress", async () => {
+    const h = createHarness();
+    const ctx = { hasUI: false };
+    const run = async (toolCallId: string, command: string, outcome: { isError: boolean; text: string; details?: unknown }) => {
+      const blocked = await h.emitToolCall("bash", { command }, ctx, toolCallId);
+      if (blocked) return blocked;
+      await h.emit("tool_result", {
+        toolName: "bash", toolCallId, isError: outcome.isError, content: [{ type: "text", text: outcome.text }], details: outcome.details,
+      }, ctx);
+      return undefined;
+    };
+    let stamp = 0;
+    const fail = (toolCallId: string, command = "npm test") => run(toolCallId, command, {
+      isError: true,
+      text: `[2026-12-29 10:00:0${stamp++}] npm ERR! code ELIFECYCLE\nError: tests failed (pid=${1000 + stamp})\n    at <dir>/src/a.ts:12:3${stamp}`.replace("<dir>", "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\pi-shell-abc"),
+    });
+
+    assert.equal(await fail("c1"), undefined);
+    assert.equal(await fail("c2"), undefined);
+    assert.equal(await fail("c3"), undefined, "three identical failures are recorded before the breaker trips");
+    const third = await fail("c4");
+    assert.equal(third.block, true);
+    assert.match(third.reason, /^\[shell-guard:retry-break\] 同一命令已连续失败 3 次（阈值 3），错误签名: Error: tests failed \(<pid>\)。停止盲目重试/);
+    assert.equal((await fail("c5")).block, true, "a blocked retry never runs, so the streak stays broken until something changes");
+
+    // Timeouts are slow failures: two strikes are enough.
+    const timeout = (id: string) => run(id, "mvn test", { isError: true, text: "Command timed out after 60 seconds", details: { error: "timeout:60" } });
+    assert.equal(await timeout("t1"), undefined);
+    assert.equal(await timeout("t2"), undefined);
+    const slow = await h.emitToolCall("bash", { command: "mvn test" }, ctx, "t3");
+    assert.match(slow.reason, /已连续失败 2 次（阈值 2），错误签名: Command timed out after <dur>/);
+
+    // Real progress clears both streaks: a successful write (TDD red -> green), a successful edit, or new user input.
+    await h.emit("tool_result", { toolName: "write", isError: true });
+    assert.equal((await h.emitToolCall("bash", { command: "mvn test" }, ctx, "t4")).block, true, "failed writes are not progress");
+    await h.emit("tool_result", { toolName: "write", isError: false, toolCallId: "mini-subagent-7-probe-3" });
+    assert.equal((await h.emitToolCall("bash", { command: "mvn test" }, ctx, "t5")).block, true, "probe results are not the user's progress");
+    await h.emit("tool_result", { toolName: "edit", isError: false });
+    assert.equal(await h.emitToolCall("bash", { command: "mvn test" }, ctx, "t6"), undefined);
+    await h.emit("tool_result", { toolName: "bash", toolCallId: "t6", isError: false, content: [{ type: "text", text: "ok" }] }, ctx);
+    assert.equal(await h.emitToolCall("bash", { command: "npm test" }, ctx, "c11"), undefined);
+    await h.emit("tool_result", { toolName: "bash", toolCallId: "c11", isError: false, content: [{ type: "text", text: "ok" }] }, ctx);
+
+    // Probes never trip the breaker and their failures never count.
+    assert.equal(await h.emitToolCall("bash", { command: "cargo build" }, {}, "mini-subagent-x-probe-1"), undefined);
+    assert.equal(await h.emitToolCall("bash", { command: "cargo build" }, {}, "mini-subagent-x-probe-2"), undefined);
+    await h.emit("tool_result", { toolName: "bash", toolCallId: "mini-subagent-x-probe-2", isError: true, content: [{ type: "text", text: "Error: build failed" }] });
+    assert.equal(await h.emitToolCall("bash", { command: "cargo build" }, ctx, "p1"), undefined, "probe failures are not recorded");
+
+    // Every block so far on this harness was a real, non-probe retry-break and is counted by /shell-guard status.
+    let notice = "";
+    await h.commands.get("shell-guard")!.handler("status", { hasUI: true, ui: { notify(text: string) { notice = text; } } });
+    assert.match(notice, /阻断\/熔断 5 次.*\[shell-guard:retry-break\]/);
+    assert.doesNotMatch(notice, /pi-shell-abc/);
+
+    // Confirm mode asks with the dedicated title; approving lets the retry run, declining keeps the block and logs it.
+    const titles: string[] = [];
+    let approve = true;
+    const confirmCtx = { hasUI: true, ui: { notify(text: string) { notice = text; }, confirm: async (title: string) => { titles.push(title); return approve; } } };
+    const confirm = createHarness(mergeConfig({ scopeGuard: { mode: "confirm" } }));
+    const confirmRun = async (id: string) => {
+      const blocked = await confirm.emitToolCall("bash", { command: "cargo build" }, confirmCtx, id);
+      if (blocked) return blocked;
+      await confirm.emit("tool_result", { toolName: "bash", toolCallId: id, isError: true, content: [{ type: "text", text: "Error: build failed" }] }, confirmCtx);
+      return undefined;
+    };
+    assert.equal(await confirmRun("k1"), undefined);
+    assert.equal(await confirmRun("k2"), undefined);
+    assert.equal(await confirmRun("k3"), undefined);
+    assert.deepEqual(titles, [], "no dialog before the threshold");
+    assert.equal(await confirmRun("k4"), undefined, "the user approved this retry");
+    await confirm.emit("tool_result", { toolName: "bash", toolCallId: "k4", isError: true, content: [{ type: "text", text: "Error: build failed" }] }, confirmCtx);
+    approve = false;
+    const declined = await confirmRun("k5");
+    assert.match(declined.reason, /^\[shell-guard:retry-break\]/);
+    assert.deepEqual(titles, ["Shell Guard: 检测到同类命令连续失败", "Shell Guard: 检测到同类命令连续失败"]);
+    await confirm.commands.get("shell-guard")!.handler("status", confirmCtx);
+    assert.match(notice, /阻断\/熔断 1 次.*\[shell-guard:retry-break\]/, "an approved retry is not a block");
+
+    // mode off never blocks but keeps recording, so the ledger is warm when the guard comes back.
+    const off = createHarness(mergeConfig({ scopeGuard: { mode: "off" } }));
+    for (const id of ["o1", "o2", "o3", "o4"]) {
+      assert.equal(await off.emitToolCall("bash", { command: "cargo build" }, {}, id), undefined);
+      await off.emit("tool_result", { toolName: "bash", toolCallId: id, isError: true, content: [{ type: "text", text: "Error: build failed" }] });
+    }
+    await off.commands.get("shell-guard")!.handler("mode block", { hasUI: true, ui: { notify() {} } });
+    assert.equal((await off.emitToolCall("bash", { command: "cargo build" }, {}, "o5")).block, true, "still recorded while off");
+
+    // Session shutdown drops in-flight bookkeeping; late results are ignored without throwing.
+    assert.equal(await h.emitToolCall("bash", { command: "gradle build" }, ctx, "s1"), undefined);
+    await h.emit("session_shutdown");
+    await h.emit("tool_result", { toolName: "bash", toolCallId: "s1", isError: true, content: [{ type: "text", text: "Error: build failed" }] }, ctx);
+    assert.equal(await h.emitToolCall("bash", { command: "gradle build" }, ctx, "s2"), undefined);
+
+    // The in-flight map is bounded; the oldest entries are evicted.
+    for (let index = 0; index < 70; index++) assert.equal(await h.emitToolCall("bash", { command: "pnpm install" }, ctx, `b${index}`), undefined);
+    await h.emit("tool_result", { toolName: "bash", toolCallId: "b0", isError: true, content: [{ type: "text", text: "Error: install failed" }] }, ctx);
+    assert.equal(await h.emitToolCall("bash", { command: "pnpm install" }, ctx, "after"), undefined);
+  });
+
   it("keeps session mode until explicit reload and reports only actual, non-probe blocks", async () => {
     const h = createHarness(mergeConfig({ scopeGuard: { mode: "confirm" } }));
     let notice = "";

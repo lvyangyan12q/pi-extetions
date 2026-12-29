@@ -20,6 +20,7 @@ const load = (relativePath: string) => jiti.import(pathToFileURL(path.resolve(sh
 const repoScope = await load("core/repo-scope.ts");
 const utf8 = await load("core/utf8.ts");
 const { PollGuard } = await load("core/poll-guard.ts");
+const { RetryGuard, normalizeCommandKey, extractErrorSignature, RETRY_LIMITS } = await load("core/retry-guard.ts");
 const policy = await load("core/tool-policy.ts");
 const diagnostics = await load("core/diagnostics.ts");
 const { applyPromptSection } = await load("pi/prompt-section.ts");
@@ -187,6 +188,66 @@ test("PollGuard escalates on identical polls, resets on change, and caps accumul
   assert.equal(polls.sleep(29.5), "ok");
 });
 
+// ------------------------------------------------------------- retry-guard
+
+test("RetryGuard trips on identical consecutive failures, sooner for slow or timed-out ones, and clears on change or success", () => {
+  assert.equal(normalizeCommandKey("bash", "  npm   test \n --silent\t"), "bash:npm test --silent");
+  assert.equal(normalizeCommandKey("powershell", "mvn test"), "powershell:mvn test", "the shell is part of the key");
+  assert.equal(normalizeCommandKey("bash", "   "), "bash:", "an empty command still yields a stable key");
+
+  assert.equal(extractErrorSignature(""), "");
+  assert.equal(extractErrorSignature(undefined), "");
+  assert.equal(extractErrorSignature("npm WARN deprecated\nnpm ERR! Failed at build\nnpm ERR! exit status 1"), "npm ERR! Failed at build", "the first error-looking line wins");
+  assert.equal(extractErrorSignature("plain output line\nsecond line"), "plain output line", "falls back to the first line");
+  const noisy = extractErrorSignature("2026-12-29T10:00:00.123Z [2026-12-29 10:00:00] Error: request failed after 1500ms (pid=4711) at 0x7ffd3a2c src/a.ts:12:34 line 7, col 3");
+  const rerun = extractErrorSignature("2026-12-30T11:22:33.456Z [2026-12-30 11:22:33] Error: request failed after 999ms (pid=9999) at 0x7aaa1111 src/a.ts:980:1 line 700, col 30");
+  assert.equal(noisy, rerun, "timestamps, durations, pids, addresses and line/column refs are noise");
+  assert.match(noisy, /^<ts> \[<ts>\] Error: request failed after <dur> \(<pid>\) at <addr> <dir>\/\w+\.ts:<lc> <lc>, <lc>$/);
+  assert.equal(extractErrorSignature("Error: spawn ENOENT: no such file or directory, open 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\pi-shell-abc\\x.json'"), extractErrorSignature("Error: spawn ENOENT: no such file or directory, open '/tmp/pi-shell-zzz/x.json'"), "temp dir prefixes collapse, file names stay");
+  assert.equal(extractErrorSignature("failed to fetch http://127.0.0.1:3425/v1"), "failed to fetch http://127.0.0.1:<lc>/v1", "URL paths are not directories");
+  assert.equal(extractErrorSignature("Error: token=abc123 while calling api"), "Error: token=[redacted] while calling api");
+  assert.ok(extractErrorSignature("Error: " + "x".repeat(500)).length <= RETRY_LIMITS.signatureChars + 1, "signatures are capped");
+
+  const retries = new RetryGuard();
+  const fail = (key: string, text: string, options: { durationMs?: number; timedOut?: boolean } = {}) => retries.recordFailure(key, extractErrorSignature(text), options);
+  assert.deepEqual(retries.check("bash:npm test"), { blocked: false });
+  assert.deepEqual(fail("bash:npm test", "Error: tests failed at 12:34"), { count: 1, threshold: 3, slow: false });
+  assert.deepEqual(fail("bash:npm test", "Error: tests failed at 13:45"), { count: 2, threshold: 3, slow: false });
+  assert.deepEqual(retries.check("bash:npm test"), { blocked: false });
+  assert.deepEqual(fail("bash:npm test", "Error: tests failed at 23:59"), { count: 3, threshold: 3, slow: false });
+  assert.deepEqual(retries.check("bash:npm test"), { blocked: true, count: 3, threshold: 3, errorSignature: "Error: tests failed at <time>" });
+
+  fail("bash:npm test", "Error: Cannot find module 'x'");
+  assert.deepEqual(retries.check("bash:npm test"), { blocked: false }, "a different error restarts the streak");
+  fail("bash:npm test", "Error: tests failed at 12:34");
+  assert.deepEqual(retries.check("bash:npm test"), { blocked: false }, "switching back is still a change");
+  fail("bash:npm test", "Error: tests failed at 12:34");
+  assert.deepEqual(retries.check("bash:npm test"), { blocked: false });
+  retries.recordSuccess("bash:npm test");
+  fail("bash:npm test", "Error: tests failed at 12:34");
+  assert.deepEqual(retries.check("bash:npm test"), { blocked: false }, "a success cleared the streak");
+
+  fail("bash:mvn test", "Command timed out after 60 seconds", { timedOut: true, durationMs: 60_000 });
+  fail("bash:mvn test", "Command timed out after 60 seconds", { timedOut: true, durationMs: 60_000 });
+  assert.deepEqual(retries.check("bash:mvn test"), { blocked: true, count: 2, threshold: 2, errorSignature: "Command timed out after <dur>" }, "timeouts are slow failures");
+  fail("bash:slow build", "Error: build failed", { durationMs: RETRY_LIMITS.slowFailureMs + 1 });
+  fail("bash:slow build", "Error: build failed", { durationMs: RETRY_LIMITS.slowFailureMs + 1 });
+  assert.deepEqual(retries.check("bash:slow build"), { blocked: true, count: 2, threshold: 2, errorSignature: "Error: build failed" }, "a single failure over 30s is a slow failure");
+  fail("bash:exact build", "Error: build failed", { durationMs: RETRY_LIMITS.slowFailureMs });
+  fail("bash:exact build", "Error: build failed", { durationMs: RETRY_LIMITS.slowFailureMs });
+  assert.deepEqual(retries.check("bash:exact build"), { blocked: false }, "exactly 30s stays a normal failure");
+  assert.deepEqual(retries.check("powershell:mvn test"), { blocked: false }, "per shell and command");
+
+  for (let index = 0; index < RETRY_LIMITS.maxTrackedCommands + 5; index++) fail(`bash:cmd-${index}`, "Error: x");
+  assert.deepEqual(retries.check("bash:cmd-0"), { blocked: false }, "the oldest records are evicted at the cap");
+  fail(`bash:cmd-${RETRY_LIMITS.maxTrackedCommands + 4}`, "Error: x");
+  fail(`bash:cmd-${RETRY_LIMITS.maxTrackedCommands + 4}`, "Error: x");
+  assert.equal(retries.check(`bash:cmd-${RETRY_LIMITS.maxTrackedCommands + 4}`).blocked, true, "the newest records are kept");
+
+  retries.reset();
+  assert.equal(retries.check("bash:mvn test").blocked, false);
+});
+
 // -------------------------------------------------------------- tool-policy
 
 test("readonly tool policy is default-deny with role-limited collaboration", () => {
@@ -304,29 +365,42 @@ test("governance state is per session, shared across double-evaluated modules, a
   assert.equal(reloaded.registerGovernance(pi)(ctxA), access(ctxA));
   assert.notEqual(access(ctxB), access(ctxA));
 
-  const { polls, diagnostics } = access(ctxA);
+  const { polls, retries, diagnostics } = access(ctxA);
+  const failTwice = () => { retries.recordFailure("bash:npm test", "Error: tests failed"); retries.recordFailure("bash:npm test", "Error: tests failed"); };
+  const failThrice = () => { failTwice(); retries.recordFailure("bash:npm test", "Error: tests failed"); };
   assert.equal(polls.poll("shell_task", "t", "same"), "ok");
   assert.equal(polls.poll("shell_task", "t", "same"), "warn");
   assert.equal(polls.sleep(20), "ok");
+  failThrice();
+  assert.equal(retries.check("bash:npm test").blocked, true);
 
   await fire("before_agent_start", { messageType: "extension" });
   assert.equal(polls.poll("shell_task", "t", "same"), "break", "auto-wake turns keep the ledger");
   assert.equal(polls.sleep(10), "break");
+  assert.equal(retries.check("bash:npm test").blocked, true, "...and the retry ledger");
   await fire("before_agent_start", { messageType: "user" });
   assert.equal(polls.poll("shell_task", "t", "same"), "ok", "new user input");
   assert.equal(polls.sleep(1), "ok");
+  assert.equal(retries.check("bash:npm test").blocked, false, "...clears the retry ledger too");
 
+  failThrice();
   await fire("tool_result", { toolName: "write", isError: true });
   assert.equal(polls.poll("shell_task", "t", "same"), "warn", "failed writes are not progress");
+  assert.equal(retries.check("bash:npm test").blocked, true, "...for retries either");
   await fire("tool_result", { toolName: "write", isError: false, toolCallId: "mini-subagent-1-probe-7" });
   assert.equal(polls.poll("shell_task", "t", "same"), "break", "probe results are not progress");
+  assert.equal(retries.check("bash:npm test").blocked, true);
   await fire("tool_result", { toolName: "edit", isError: false });
   assert.equal(polls.poll("shell_task", "t", "same"), "ok", "a successful edit is progress");
+  assert.equal(retries.check("bash:npm test").blocked, false, "a green edit after red tests never trips the breaker");
 
+  failThrice();
   await fire("input", { source: "extension" });
   assert.equal(polls.poll("shell_task", "t", "same"), "warn", "extension follow-ups do not reset");
+  assert.equal(retries.check("bash:npm test").blocked, true);
   await fire("input", { source: "interactive" });
   assert.equal(polls.poll("shell_task", "t", "same"), "ok");
+  assert.equal(retries.check("bash:npm test").blocked, false);
 
   diagnostics.record("pi-bot", "readonly", "blocked", "call-1");
   await fire("session_shutdown", {}, "session-b");
