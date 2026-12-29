@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import os from "node:os";
 import { test } from "node:test";
+import { displayWidth } from "../../_shared/core/display.ts";
 import { loadExtensionModule, waitFor } from "./test-utils.ts";
 
 test("index registers 4 tools and /agents, handles status bar cleanup, and rejects invalid spawn synchronously", async () => {
@@ -298,4 +299,158 @@ test("agent_status breaker covers no-wait checks on a running subagent and leave
   await commands.get("agents").handler("list", ctx);
   assert.match(notifications.at(-1)!.text, /本会话阻断\/熔断 1 次，最近一次 \[mini-subagent:poll_break\]/);
   await fire("session_shutdown", { reason: "quit" });
+});
+
+test("progress widget and /agents view overlay follow live agents and clear on session end", { timeout: 10000 }, async () => {
+  const mod = await loadExtensionModule("../index.ts");
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  const notifications: Array<{ text: string; level: string }> = [];
+  const widgets = new Map<string, any>();
+  const overlays: Array<{ options?: unknown; lines?: string[]; narrow?: string[]; result?: unknown }> = [];
+  const pi: any = {
+    on(event: string, handler: any) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerTool(tool: any) { tools.set(tool.name, tool); },
+    registerCommand(name: string, definition: any) { commands.set(name, definition); },
+    getSettings() { return { shellPath: "D:/software/Git/bin/bash.exe" }; },
+    getActiveTools() { return []; },
+    getCommands() { return []; },
+    sendMessage() {},
+  };
+  const listeners: Array<(event: any) => void> = [];
+  const pending: Array<() => void> = [];
+  const session: any = {
+    state: { messages: [] as any[] },
+    prompts: [] as string[],
+    disposed: false,
+    usage: { tokens: 120, contextWindow: 1000, percent: 12 },
+    extensionRunner: { emit: async () => {} },
+    modelRuntime: { dispose: async () => {} },
+    subscribe(listener: (event: any) => void) {
+      listeners.push(listener);
+      return () => listeners.splice(listeners.indexOf(listener), 1);
+    },
+    emit(event: any) { for (const listener of [...listeners]) listener(event); },
+    prompt(text: string) {
+      session.prompts.push(text);
+      return new Promise<void>((resolve) => pending.push(resolve));
+    },
+    abort: async () => {},
+    dispose() { session.disposed = true; },
+    getContextUsage() { return session.usage; },
+    complete(text = "done") {
+      session.state.messages.push({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" });
+      pending.shift()?.();
+    },
+  };
+  mod.default(pi, {
+    createRuntime: async () => ({
+      session,
+      modelRuntime: session.modelRuntime,
+      loader: {},
+      settingsManager: {},
+      model: { provider: "p", id: "m" },
+      thinking: "high",
+      guards: {},
+    }),
+  });
+  const ctx: any = {
+    cwd: os.tmpdir(),
+    hasUI: true,
+    model: { provider: "p", id: "m" },
+    thinkingLevel: "high",
+    sessionManager: { getSessionId: () => "widget-session" },
+    ui: {
+      setStatus() {},
+      notify: (text: string, level: string) => notifications.push({ text, level }),
+      setWidget(key: string, factory: unknown) {
+        if (factory === undefined) widgets.delete(key);
+        else widgets.set(key, factory);
+      },
+      // Overlay host: build the component, render at 100 and 40 columns, leave with Esc, dispose.
+      async custom(factory: any, options: unknown) {
+        overlays.push({ options });
+        const component = factory({ requestRender() {} }, { fg: (_color: string, text: string) => text }, {}, (result: unknown) => overlays.push({ result }));
+        overlays.push({ lines: component.render(100), narrow: component.render(40) });
+        component.handleInput("\x1b");
+        component.dispose();
+      },
+    },
+  };
+  const fire = async (event: string, payload: Record<string, unknown> = {}) => {
+    for (const handler of handlers.get(event) ?? []) await handler({ type: event, ...payload }, ctx);
+  };
+  await fire("session_start", { reason: "startup" });
+  assert.equal(typeof widgets.get("mini-subagent"), "function", "the widget factory is installed at session start");
+  let renders = 0;
+  const widget = () => widgets.get("mini-subagent")({ requestRender: () => { renders++; } }, { fg: (_color: string, text: string) => text });
+  assert.deepEqual(widget().render(40), [], "no agents, no widget lines");
+
+  await commands.get("agents").handler("view", ctx);
+  assert.equal(notifications.at(-1)?.text, "No subagents");
+
+  const spawned = await tools.get("agent_spawn").execute("call-sp", { role: "reviewer", prompt: "p", mode: "readonly", notify_on_exit: false }, undefined, undefined, ctx);
+  const id = spawned.structuredContent.agent_id;
+  await waitFor(() => session.prompts.length === 1, 2000, "prompt called");
+  session.state.messages.push({ role: "user", content: "task p" }, { role: "assistant", content: [{ type: "text", text: "working 中文" }] });
+  session.emit({ type: "tool_execution_start", toolCallId: "c", toolName: "ffgrep", args: { pattern: "TODO", api_key: "zzz" } });
+  let lines = widget().render(80);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], new RegExp(`^● ${id} \\[running 0/60t \\d+s\\] reviewer · tool>ffgrep pattern=TODO$`), "tool args are summarized, never the raw API key");
+  assert.equal(lines[1], "/agents view [id]");
+  assert.equal(widget().render(60)[0], `● ${id} [running 0/60t 0s] reviewer · tool>ffgrep …`);
+
+  // Manager events reach the TUI through one throttled requestRender; no polling.
+  const rendersBefore = renders;
+  session.emit({ type: "message_update", message: {}, assistantMessageEvent: { type: "text_delta", delta: "x" } });
+  session.emit({ type: "message_update", message: {}, assistantMessageEvent: { type: "text_delta", delta: "y" } });
+  await waitFor(() => renders > rendersBefore, 1000, "widget refresh requested");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(renders, rendersBefore + 1, "burst events coalesce into a single requestRender inside the throttle window");
+  assert.match(widget().render(80)[0], / · writing$/);
+
+  // /agents view <id> opens the overlay focused on that agent and shows the live transcript.
+  overlays.length = 0;
+  await commands.get("agents").handler(`view ${id}`, ctx);
+  assert.deepEqual(overlays[0].options, { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%" } });
+  lines = overlays[1].lines!;
+  assert.equal(lines[0], `▶ 1 ${id}`);
+  assert.match(lines[1], new RegExp(`^${id} · reviewer · readonly · running · 0/60t · \\d+(\\.\\d+)?s · ctx 120/12% · writing$`));
+  assert.ok(lines.includes("  working 中文"));
+  assert.ok(overlays[1].narrow!.every((line) => displayWidth(line) <= 40));
+  assert.equal(overlays[1].narrow![0], `▶ 1 ${id}`, "the tab bar survives narrow widths");
+  assert.deepEqual(overlays.at(-1)?.result, { agent_id: id }, "Esc leaves the overlay with the focused agent");
+
+  // watch is an alias; without an id it focuses the first tab.
+  overlays.length = 0;
+  await commands.get("agents").handler("watch", ctx);
+  assert.match(overlays[1].lines![0], /^▶ 1 agent-/);
+  assert.match(overlays[1].lines![1], new RegExp(`^${id} · `));
+
+  // Hosts without overlay support degrade to the text view.
+  const withoutOverlay = { ...ctx, ui: { ...ctx.ui, custom: undefined } };
+  await commands.get("agents").handler(`view ${id}`, withoutOverlay);
+  assert.match(notifications.at(-1)!.text, new RegExp(`"agent_id": "${id}"`));
+  assert.match(notifications.at(-1)!.text, /"status": "running"/);
+  assert.equal(overlays.length, 3, "no overlay was opened for the fallback");
+
+  // Finished agents leave the widget; session end removes it together with the status entry.
+  session.complete("done");
+  await waitFor(async () => (await tools.get("agent_status").execute("call-st", { agent_id: id }, undefined, undefined, ctx)).structuredContent.status === "completed", 2000, "completed");
+  assert.deepEqual(widget().render(40), []);
+  overlays.length = 0;
+  await commands.get("agents").handler("view", ctx);
+  assert.equal(overlays[1].lines![0], `▶ 1 ${id}·done`);
+  assert.ok(overlays[1].lines![1].includes("completed"), "a finished agent stays viewable");
+  assert.ok(overlays[1].lines!.includes("  done"), "the frozen transcript is still readable after the session ended");
+  await fire("session_shutdown", { reason: "quit" });
+  assert.equal(widgets.has("mini-subagent"), false);
+  await commands.get("agents").handler("view", ctx);
+  assert.equal(notifications.at(-1)?.text, "No subagents");
 });

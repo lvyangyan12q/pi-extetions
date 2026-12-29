@@ -13,8 +13,11 @@ import {
   type SpawnParams,
 } from "./manager.ts";
 import type { GuardCommand, ModelRef } from "./runtime.ts";
+import { createAgentsViewerComponent, renderAgentWidget, type ViewerResult } from "./viewer.ts";
 
 const STATUS_KEY = "mini-subagent";
+const WIDGET_REFRESH_MS = 80;
+const AGENTS_USAGE = "Usage: /agents [list|view [id]|watch [id]|show <id>|send <id> <text>|close <id> [--remove-worktree]|close all|close-all]";
 
 const NOTIFY_ON_EXIT_DESCRIPTION =
   "Default true. On completion, failure, or timeout the child notifies the parent and auto-wakes a new turn. With no other parallel work, end your turn directly instead of bash sleep or loop polling (sync sleep blocks async notification delivery).";
@@ -149,11 +152,48 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
   const governance = registerGovernance(pi);
   let manager: MiniSubagentManager | undefined;
   let uiCtx: ExtensionContext | undefined;
+  let widgetTui: { requestRender?: () => void } | undefined;
+  let widgetTimer: NodeJS.Timeout | undefined;
+  let widgetCache: { at: number; agents: Record<string, unknown>[] } | undefined;
 
   const setStatus = (count: number) => {
     if (uiCtx?.hasUI) {
       uiCtx.ui.setStatus(STATUS_KEY, count > 0 ? `⏳ ${count} agents` : undefined);
     }
+  };
+  // Manager events only nudge the TUI; the widget re-reads the snapshot when it renders. No idle timer.
+  const scheduleWidgetRefresh = () => {
+    widgetCache = undefined; // drop the memo at once so the next frame sees fresh state
+    if (widgetTimer) return;
+    widgetTimer = setTimeout(() => {
+      widgetTimer = undefined;
+      widgetTui?.requestRender?.();
+    }, WIDGET_REFRESH_MS);
+    widgetTimer.unref?.();
+  };
+  const clearWidgetRefresh = () => {
+    if (widgetTimer) clearTimeout(widgetTimer);
+    widgetTimer = undefined;
+    widgetTui = undefined;
+    widgetCache = undefined;
+  };
+  // The TUI may render widgets on every frame; read the manager snapshot at most once per throttle window.
+  const widgetAgents = () => {
+    const now = Date.now();
+    if (!widgetCache || now - widgetCache.at >= WIDGET_REFRESH_MS) {
+      widgetCache = { at: now, agents: manager?.snapshot().agents ?? [] };
+    }
+    return widgetCache.agents;
+  };
+  const installWidget = (ctx: ExtensionContext | undefined) => {
+    if (!ctx?.hasUI || typeof ctx.ui.setWidget !== "function") return;
+    ctx.ui.setWidget(STATUS_KEY, (tui: { requestRender?: () => void }, theme: { fg(color: string, text: string): string }) => {
+      widgetTui = tui;
+      return {
+        render: (width: number) => renderAgentWidget(widgetAgents(), width, (kind, text) => theme.fg(kind, text)) ?? [],
+        invalidate() {},
+      };
+    });
   };
 
   const ensureManager = () => {
@@ -178,6 +218,8 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
         },
         onActiveCountChange: (count) => setStatus(count),
       });
+      manager.subscribe(scheduleWidgetRefresh);
+      installWidget(uiCtx);
     }
     return manager;
   };
@@ -189,18 +231,27 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
     const previous = manager;
     manager = undefined;
     uiCtx = ctx;
-    if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
+    clearWidgetRefresh();
+    if (ctx.hasUI) {
+      if (typeof ctx.ui.setWidget === "function") ctx.ui.setWidget(STATUS_KEY, undefined);
+      ctx.ui.setStatus(STATUS_KEY, undefined);
+    }
     if (previous) {
       previous.detachCallbacks();
       await previous.shutdown().catch(() => undefined);
     }
+    installWidget(ctx);
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
     const current = manager;
     manager = undefined;
     uiCtx = ctx;
-    if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
+    clearWidgetRefresh();
+    if (ctx.hasUI) {
+      if (typeof ctx.ui.setWidget === "function") ctx.ui.setWidget(STATUS_KEY, undefined);
+      ctx.ui.setStatus(STATUS_KEY, undefined);
+    }
     if (current) {
       current.detachCallbacks();
       await current.shutdown().catch(() => undefined);
@@ -289,13 +340,22 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
   });
 
   pi.registerCommand("agents", {
-    description: "Manage mini-subagents: /agents [list|show <id>|send <id> <text>|close <id> [--remove-worktree]|close all|close-all]",
+    description: "Manage mini-subagents: /agents [list|view [id]|watch [id]|show <id>|send <id> <text>|close <id> [--remove-worktree]|close all|close-all]",
     async handler(args, ctx) {
       if (!ctx.hasUI) return;
       uiCtx = ctx;
       const instance = ensureManager();
       const parsed = parseAgentsCommand(String(args ?? ""));
       const { sub, id, message, all, removeWorktree } = parsed;
+      const showDetail = async (target: string) => {
+        const detail = await instance.details(target);
+        const { result, log, diff_stat, ...summary } = detail as Record<string, unknown>;
+        const blocks = [JSON.stringify(summary, null, 2)];
+        if (result) blocks.push(`RESULT\n${String(result)}`);
+        if (log) blocks.push(`LOG\n${String(log)}`);
+        if (diff_stat) blocks.push(`DIFF\n${String(diff_stat)}`);
+        ctx.ui.notify(blocks.join("\n\n"), "info");
+      };
       try {
         if (sub === "list") {
           const result = await instance.status({});
@@ -306,13 +366,30 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
         }
         if (sub === "show") {
           if (!id) throw new Error("Usage: /agents show <id>");
-          const detail = await instance.details(id);
-          const { result, log, diff_stat, ...summary } = detail as Record<string, unknown>;
-          const blocks = [JSON.stringify(summary, null, 2)];
-          if (result) blocks.push(`RESULT\n${String(result)}`);
-          if (log) blocks.push(`LOG\n${String(log)}`);
-          if (diff_stat) blocks.push(`DIFF\n${String(diff_stat)}`);
-          ctx.ui.notify(blocks.join("\n\n"), "info");
+          await showDetail(id);
+          return;
+        }
+        if (sub === "view" || sub === "watch") {
+          const agents = ((await instance.status({})) as { agents?: Record<string, unknown>[] }).agents ?? [];
+          if (agents.length === 0) {
+            ctx.ui.notify("No subagents", "info");
+            return;
+          }
+          const focus = id && agents.some((agent) => agent.agent_id === id) ? id : undefined;
+          if (typeof ctx.ui.custom !== "function") {
+            // No overlay support (RPC/JSON hosts): degrade to the text view of the focused or newest agent.
+            await showDetail(String((focus ?? agents[0].agent_id) as string));
+            return;
+          }
+          await ctx.ui.custom<ViewerResult>(
+            (tui, theme, _keybindings, done) => createAgentsViewerComponent(instance, {
+              focusId: focus,
+              tui: tui as unknown as { requestRender?: () => void; terminal?: { rows?: number } },
+              colorize: (kind, text) => theme.fg(kind, text),
+              done,
+            }),
+            { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%" } },
+          );
           return;
         }
         if (sub === "send") {
@@ -337,7 +414,7 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
           ctx.ui.notify(agentLine(result as Record<string, unknown>), "info");
           return;
         }
-        ctx.ui.notify("Usage: /agents [list|show <id>|send <id> <text>|close <id> [--remove-worktree]|close all]", "warning");
+        ctx.ui.notify(AGENTS_USAGE, "warning");
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
       }

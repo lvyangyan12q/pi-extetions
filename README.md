@@ -28,7 +28,7 @@ docs/
 | 扩展 | 状态 | 设计文档 | 说明 |
 |---|---|---|---|
 | [shell-guard](extensions/shell-guard/) | Phase 1 + Phase 2 已实现 | [shell-guard-design.md](docs/shell-guard-design.md) | 全盘扫描保护、分层超时、Bash 后台任务、状态查询、取消与 stdin 交互 |
-| [mini-subagent](extensions/mini-subagent/) | 已实现 | [mini-subagent-design.md](docs/mini-subagent-design.md) | 进程内轻量异步子 Agent（4 工具 + `/agents` + `git worktree` 隔离，替代 `pi-subagents`） |
+| [mini-subagent](extensions/mini-subagent/) | 已实现 | [mini-subagent-design.md](docs/mini-subagent-design.md) | 进程内轻量异步子 Agent（4 工具 + `/agents` + 进度 Widget/`/agents view` 实时查看器 + `git worktree` 隔离，替代 `pi-subagents`） |
 | [pi-bot](extensions/pi-bot/) | Phase 1 + Phase 2 已实现 | [pi-bot-design.md](docs/pi-bot-design.md) | 基于 `herdr-core` (`hc`) + `herdr-app` 独立 Space 的多 Bot 联动扩展（4 工具 + `/bot`、分片信箱与任务 DAG、6 Bot 护栏、Profile/MEMORY、`git worktree` 隔离与回收、`dashboard.ts` 终端看板） |
 | `context-trim` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 早期大工具输出轻量微压缩（基于 Pi `context` 钩子按批替换早期超阈值 `toolResult`，保护前缀缓存、不改磁盘日志） |
 | `file-outline` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 单文件结构大纲定位（只读单工具、零 npm 依赖、单次输出 <= 3 KB） |
@@ -82,6 +82,7 @@ docs/
 进程内轻量异步子 Agent（基于 Pi 原生 `createAgentSession()`，适合短生命周期并行检索、局部评审或单次写隔离任务）：
 
 - **4 个工具 + `/agents` 命令**：`agent_spawn`、`agent_send`、`agent_status`、`agent_close`，工具 Schema 总计 < 2 KB，0 个热路径钩子。
+- **实时进度 Widget + `/agents view [id]`**：编辑器上方常驻最多 4 行 `● <id> [<status> <turns>/<max_turns>t <elapsed>s] <role> · <activity>`（仅活跃/可续跑时显示，全部结束自动消失）；`/agents view`（别名 `watch`）打开全屏只读查看器——Tab/←→/1–9 切换子 Agent、↑↓/PgUp/PgDn 滚动读实时对话（工具参数已脱敏、会话结束后仍可看冻结记录）、`k` 关闭、Esc 返回。纯事件驱动（管理器事件 + 80 ms 节流），无轮询定时器；无覆盖层能力的宿主自动降级为 `/agents show`。
 - **`max_turns` 可控可续**：`agent_send({ max_turns })` 在子 Agent 运行中实时调高上限（零中断、不重派）；撞 `max_turns` 的子 Agent 保留会话（`failed` + `resumable: true`，并发槽立即释放），`agent_send` 原地续跑复用上下文与 worktree；`agent_close`/历史淘汰/`shutdown` 仍会干净销毁。
 - **安全与权限边界**：
   - `readonly` 模式强制加载 `cc-safety-net`，无写与 Shell 工具；
@@ -157,7 +158,7 @@ npm test
 node --test extensions/pi-bot/__tests__/manager.test.ts
 ```
 
-当前共 **17 个测试文件、239 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
+当前共 **18 个测试文件、245 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
 
 | 扩展 | 测试文件 | 用例数 | 覆盖重点 |
 |---|---|---:|---|
@@ -167,7 +168,8 @@ node --test extensions/pi-bot/__tests__/manager.test.ts
 | `shell-guard` | [shell-tasks.test.ts](extensions/shell-guard/__tests__/shell-tasks.test.ts) | 14 | 后台任务执行、stdin/EOF、超时与日志上限、进程树回收、熔断时自动布防唤醒 |
 | `shell-guard` | [background-hooks.test.ts](extensions/shell-guard/__tests__/background-hooks.test.ts) | 6 | 后台工具延迟初始化、`/bg` 命令、`notify_on_exit` 恰好唤醒一次与 `wait` 消费不重复投递 |
 | `shell-guard` | [background.test.ts](extensions/shell-guard/__tests__/background.test.ts) | 1 | Pi 集成加载 `bash`/`shell_task` 与重载清理 |
-| `mini-subagent` | [index.test.ts](extensions/mini-subagent/__tests__/index.test.ts) | 3 | 4 工具 + `/agents` 注册、状态栏清理与同步入参校验、工具描述去重（自动唤醒指引仅在系统提示分区）、`agent_status` 无 `wait_ms` 连查熔断（第 2 次 warn、第 3 次 break 且 `isError`）与已完成分页不受影响 |
+| `mini-subagent` | [index.test.ts](extensions/mini-subagent/__tests__/index.test.ts) | 4 | 4 工具 + `/agents` 注册、状态栏清理与同步入参校验、工具描述去重（自动唤醒指引仅在系统提示分区）、`agent_status` 无 `wait_ms` 连查熔断（第 2 次 warn、第 3 次 break 且 `isError`）与已完成分页不受影响、进度 Widget 节流刷新与会话结束清理、`/agents view` 覆盖层/别名/无覆盖层降级 |
+| `mini-subagent` | [viewer.test.ts](extensions/mini-subagent/__tests__/viewer.test.ts) | 5 | 工具参数摘要与转写脱敏/单行/上限、`currentActivity` 事件跟踪与订阅通知、会话销毁前冻结 `archivedTranscript`、Widget 显隐/CJK 裁剪、覆盖层切页/滚动/自动跟随/节流重绘/关闭确认/释放、转写行宽度安全 |
 | `mini-subagent` | [manager.test.ts](extensions/mini-subagent/__tests__/manager.test.ts) | 20 | 并发槽、排队复用、超时/取消、`wait` 去重、分页与历史淘汰、物理工作树写作用域与跨 pi-bot 编辑冲突、`max_turns` 实时调限、撞限保留会话原地续跑及关闭/淘汰/`shutdown` 时的销毁、普通失败不可续跑 |
 | `mini-subagent` | [runtime.test.ts](extensions/mini-subagent/__tests__/runtime.test.ts) | 10 | 护栏来源校验、白名单设置、隔离运行时、子会话 FFF 与离线冷加载、真实 `AgentSession` 撞 `max_turns` abort 后原地续跑与运行中调限（本地 OpenAI 兼容桩，无外部 API） |
 | `mini-subagent` | [worktree.test.ts](extensions/mini-subagent/__tests__/worktree.test.ts) | 4 | detached worktree 创建、子目录映射、干净自动回收与脏树保留 |

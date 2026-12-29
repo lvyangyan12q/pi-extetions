@@ -13,7 +13,8 @@ extensions/_shared/
 │  ├─ utf8.ts            # 按字节分页/裁剪，不切坏多字节字符
 │  ├─ poll-guard.ts      # 轮询熔断器（纯逻辑，无 I/O）
 │  ├─ tool-policy.ts     # 只读默认拒绝白名单
-│  └─ diagnostics.ts     # 统一诊断格式、脱敏、会话级环形缓冲
+│  ├─ diagnostics.ts     # 统一诊断格式、脱敏、会话级环形缓冲
+│  └─ display.ts         # 终端可见宽度、CJK/emoji 安全裁剪、控制序列剥离（Widget/看板共用）
 └─ pi/                   # Pi SDK 薄适配层，仅入口文件可引用
    ├─ governance.ts      # 注册表 + 生命周期钩子（按 sessionId 隔离状态）
    ├─ prompt-section.ts  # 系统提示词分区写入
@@ -27,6 +28,7 @@ extensions/_shared/
 | 其他 | 无 `index.ts` 桶文件 | 无 `index.ts` 桶文件 |
 
 - `_shared/core/repo-scope.ts` 被 `_shared/worktree.ts` 复用，三扩展不再各自维护 `comparablePath`/`utf8ByteLength` 等副本。
+- `_shared/core/display.ts`（`displayWidth` / `clipDisplayWidth` / `stripControlSequences`）是唯一的终端宽度原语：`pi-bot/dashboard.ts` 删除了本地副本改为引用，`mini-subagent` 的进度 Widget 与 `/agents view` 覆盖层所有行先剥离控制序列、再按可见宽度裁剪，着色只包整行。
 - 扩展之间**互不 import**；`shell-guard/scope-guard.ts` 与 `guard-only.ts` 不得出现其他扩展的工具名（`grep` 可校验）。
 - 以上约束由 [`governance.test.ts`](../extensions/_shared/__tests__/governance.test.ts) 的静态检查固化：违反即测试失败。
 - **子集加载**：三个扩展可任意组合加载；`governance.test.ts` 同时验证三扩展同进程注册时共享同一份会话账本。

@@ -194,10 +194,35 @@ stateDiagram-v2
 ### 5.2 人工命令 `/agents`
 
 - `/agents` / `/agents list`：展示所有子 Agent 状态、模式、隔离路径、轮次、上下文水位（tokens/%/压缩次数）与耗时。
+- `/agents view [id]`（别名 `watch`）：打开全屏实时查看器（见 5.3）；无子 Agent 时提示 `No subagents`，宿主无 `ctx.ui.custom` 时降级为 `/agents show <id>`。
 - `/agents show <id>`：展示完整结果摘要、步骤轨迹及 worktree `diff_stat`。
 - `/agents send <id> <text>`：人工追加指令。
 - `/agents close <id> [--remove-worktree]` / `/agents close-all`：手动中止与清理。
 - 状态栏：有 `starting`/`running`/`closing` 时显示 `⏳ N agents`，归零清空。
+
+### 5.3 实时进度 Widget 与 `/agents view` 查看器
+
+目标：在不新增模型工具、不新增外部依赖、不起轮询定时器的前提下，让人一眼看到每个子 Agent 正在做什么，并一键进入完整对话。仅用 Pi `ExtensionUIContext` 的 `setWidget`（编辑器上方常驻）与 `custom({ overlay: true })`（纯 `Component` 协议：`render(width)` / `handleInput` / `invalidate`）。
+
+**数据面（`manager.ts`，全部为同步、无 I/O）**
+
+| 成员 | 作用 |
+|---|---|
+| `record.currentActivity` | 一行活动状态：`thinking`（`turn_start` / `thinking_delta`）、`writing`（`text_delta`）、`idle`（`turn_end` / `tool_execution_end`）、`tool><name> <脱敏参数摘要>`（`tool_execution_start`）；结束时清空 |
+| `summarizeToolArgs()` | 工具参数摘要 ≤ 60 字符：优先 `path/file_path/pattern/command/query/prompt/role/agent_id/text`；Shell 命令只保留程序名（`$ git …`），其余一律经 `redact()` |
+| `buildTranscript()` / `record.archivedTranscript` | 从 `child.session.state.messages` 抽取可读条目（`user` / `assistant` / `tool_call` / `tool_result`，每条单行、脱敏、≤ 600 字符，只保留最近 40 条）；`cleanupChild` 销毁会话前冻结，`/agents view` 在会话消失后仍可读 |
+| `subscribe(listener)` / `snapshot()` / `inspectTranscript(id)` | UI 订阅与只读快照：`snapshot()` 活跃优先、新建优先；`inspectTranscript` 返回视图 + 实时/冻结条目 + `log` + `diff_stat` |
+| `changed(record)` | 所有“可见状态变化”统一入口：唤醒 `wait` 等待者 + 通知订阅者（`spawn`、`turn_*`、`message_update`、`tool_execution_*`、完成/关闭/调限） |
+
+`detachCallbacks()`（`session_start` / `session_shutdown`）与 `shutdown()` 都会清空订阅者；UI 监听器抛错不影响管理器。
+
+**展示面（`viewer.ts`）**
+
+- **Widget**：`renderAgentWidget(agents, width)` 只列 `starting/running/closing` 与 `resumable` 的记录，最多 4 行 + 1 行提示 `/agents view [id]`（超出显示 `+N more`）；全部结束返回 `undefined` → `setWidget("mini-subagent", undefined)` 由 Pi 清空。行格式 `● <id> [<status> <turns>/<max_turns>t <elapsed>s] <role> · <activity>`（`◌` 表示可续跑）。
+- **覆盖层**：`createAgentsViewerComponent(manager, { focusId, tui, colorize, done })`：顶部数字 Tab 栏（选中项永远可见，窄宽度自动前缀 `…`）、元信息行（id/角色/模式/状态/轮次/耗时/上下文 tokens/%/worktree/活动/`resumable`）、可选 `error:` 行、滚动正文（`↑↓`/`jk` 行滚、`PgUp/PgDn` 翻页、`g` 顶、`G` 底；贴底时自动跟随，手动上滚后停止跟随）、底部快捷键提示；`k` 进入行内 `Close <id>? (y/n)`，`y` 调 `manager.close({ agent_id })`，`Esc`/`q` 关闭并回调 `done({ agent_id })`。
+- **重绘与节流**：Widget 侧由管理器事件触发 `scheduleWidgetRefresh()`（80 ms 内多次事件合并为一次 `requestRender`，定时器 `unref`，`session_start/shutdown` 清理）；覆盖层侧首个事件立即重绘、窗口内事件合并为一次尾随重绘；Widget 自身在 `render` 时才读快照，不缓存旧状态。
+- **宽度与脱敏**：所有行先经 `stripControlSequences` + 单行化，再 `clipDisplayWidth` 裁到当前宽度（CJK/emoji 安全），着色只包整行；工具参数、对话文本、`error` 均经 `redact()`，Shell 命令只露程序名。宽度原语统一来自 `_shared/core/display.ts`（与 `pi-bot/dashboard.ts` 同源）。
+- **释放**：`dispose()` 退订管理器、清节流定时器、清缓存；`session_start`/`session_shutdown` 同时清 Widget 与状态栏。
 
 ---
 
@@ -207,12 +232,14 @@ stateDiagram-v2
 
 ```text
 F:\ai-project\my-pi-extentions\extensions\mini-subagent\
-├── index.ts                 # 4 工具、/agents、状态栏、父会话清理钩子、扩展发现
-├── manager.ts               # 状态机、并发槽、有界排队、max_turns/超时、通知去重、历史淘汰
+├── index.ts                 # 4 工具、/agents（list/view/watch/show/send/close）、状态栏、进度 Widget、父会话清理钩子、扩展发现
+├── manager.ts               # 状态机、并发槽、有界排队、max_turns/超时、通知去重、历史淘汰、currentActivity/archivedTranscript/subscribe/inspectTranscript
+├── viewer.ts                # 进度 Widget 渲染 + /agents view 覆盖层 Component（纯渲染/输入，节流重绘）
 ├── runtime.ts               # 隔离 loader/settings/ModelRuntime、createAgentSession、bindExtensions、原生 bash 覆盖
 ├── worktree.ts              # 短路径建树、baseHead 固定、fsmonitor 关闭、子目录映射、安全清理与 diff_stat
 └── __tests__\
-    ├── index.test.ts        # 4 工具与 /agents 注册、状态栏清理、参数同步校验
+    ├── index.test.ts        # 4 工具与 /agents 注册、状态栏清理、参数同步校验、进度 Widget 生命周期与 /agents view 降级
+    ├── viewer.test.ts       # 参数摘要/转写脱敏、活动跟踪与订阅、转写冻结、Widget 显隐/CJK、覆盖层切页/滚动/节流/关闭确认/释放
     ├── manager.test.ts      # 状态机、先占槽、starting/closing、max_turns 实时调限与撞限保留会话原地续跑、超时、等待与通知去重、排队追发、并发淘汰
     ├── runtime.test.ts      # 真实 Pi SDK 离线集成：工具白名单、禁套娃、原生 bash 覆写验证、shell-guard/cc-safety-net 拦截、Windows 前台 Bash 取消与流式取消、父 session 切换清理、真实 AgentSession 撞 max_turns abort 后原地续跑（本地 OpenAI 兼容桩）
     ├── worktree.test.ts     # 临时 git 仓：--detach baseHead、子目录映射、子模块拒绝、ignored/dirty/新提交保留、remove_worktree 校验、fsmonitor 关闭、短路径策略

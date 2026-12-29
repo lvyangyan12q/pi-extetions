@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { formatDiagnostic } from "../_shared/core/diagnostics.ts";
+import { formatDiagnostic, redact } from "../_shared/core/diagnostics.ts";
 import { isInsideOrEqual, readActivePiBotEditScopes, workScopesOverlap } from "../_shared/core/repo-scope.ts";
 import { clipUtf8Head, clipUtf8Tail, sliceUtf8ByBytes } from "../_shared/core/utf8.ts";
 import {
@@ -66,6 +66,90 @@ export interface SendParams {
 
 /** Prompt used when agent_send resumes a max_turns-paused agent without a message. */
 export const RESUME_MESSAGE = "Continue and complete the remaining work.";
+
+/** Readable, redacted, single-line conversation entry shown by `/agents view`. */
+export interface TranscriptEntry {
+  kind: "user" | "assistant" | "tool_call" | "tool_result";
+  text: string;
+  name?: string;
+  isError?: boolean;
+}
+
+export const TRANSCRIPT_LIMITS = {
+  maxEntries: 40,
+  maxEntryChars: 600,
+  argChars: 60,
+  resultChars: 160,
+  activityChars: 80,
+} as const;
+
+const ARG_SUMMARY_KEYS = ["path", "file_path", "pattern", "command", "cmd", "query", "prompt", "role", "agent_id", "text"] as const;
+
+function firstText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => (part && typeof part === "object" && (part as { type?: unknown }).type === "text" ? String((part as { text?: unknown }).text ?? "") : ""))
+    .filter(Boolean)
+    .join(" ");
+}
+
+/**
+ * One-line tool argument summary for activity/transcript display. Shell commands collapse to the program
+ * name only; everything else is redacted so tokens and `key=value` secrets never reach the UI.
+ */
+export function summarizeToolArgs(args: unknown, limit = TRANSCRIPT_LIMITS.argChars): string {
+  let summary = "";
+  if (args && typeof args === "object" && !Array.isArray(args)) {
+    const record = args as Record<string, unknown>;
+    const key = ARG_SUMMARY_KEYS.find((candidate) => typeof record[candidate] === "string" && (record[candidate] as string).trim());
+    if (key === "command" || key === "cmd") {
+      const program = String(record[key]).trim().split(/\s+/)[0].slice(0, 24);
+      summary = /^[\w./:@+-]+$/.test(program) ? `$ ${program} …` : "$ …";
+    } else if (key) {
+      summary = `${key}=${String(record[key])}`;
+    } else {
+      const [firstKey] = Object.keys(record);
+      if (firstKey !== undefined && ["string", "number", "boolean"].includes(typeof record[firstKey])) summary = `${firstKey}=${String(record[firstKey])}`;
+    }
+  }
+  if (!summary) {
+    try { summary = JSON.stringify(args) ?? ""; } catch { summary = String(args); }
+  }
+  return redact(summary, limit);
+}
+
+/** Extract readable transcript entries from a child session's messages, keeping only the last `limit`. */
+export function buildTranscript(messages: readonly unknown[], limit = TRANSCRIPT_LIMITS.maxEntries): TranscriptEntry[] {
+  const entries: TranscriptEntry[] = [];
+  for (const raw of messages) {
+    const message = raw as { role?: string; content?: unknown; toolName?: unknown; isError?: unknown } | null;
+    if (!message) continue;
+    if (message.role === "user") {
+      const text = redact(firstText(message.content), TRANSCRIPT_LIMITS.maxEntryChars);
+      if (text) entries.push({ kind: "user", text });
+    } else if (message.role === "assistant") {
+      for (const block of Array.isArray(message.content) ? message.content : []) {
+        const content = block as { type?: string; text?: unknown; name?: unknown; arguments?: unknown } | null;
+        if (!content) continue;
+        if (content.type === "text") {
+          const text = redact(String(content.text ?? ""), TRANSCRIPT_LIMITS.maxEntryChars);
+          if (text) entries.push({ kind: "assistant", text });
+        } else if (content.type === "toolCall") {
+          entries.push({ kind: "tool_call", name: String(content.name ?? "tool"), text: summarizeToolArgs(content.arguments) });
+        }
+      }
+    } else if (message.role === "toolResult") {
+      entries.push({
+        kind: "tool_result",
+        name: String(message.toolName ?? "tool"),
+        isError: message.isError === true,
+        text: redact(firstText(message.content), TRANSCRIPT_LIMITS.resultChars),
+      });
+    }
+  }
+  return entries.slice(-limit);
+}
 
 export interface CloseParams {
   agent_id: string;
@@ -158,6 +242,10 @@ interface AgentRecord {
   status: AgentStatus;
   /** True only after a max_turns abort kept the child session alive for an in-place agent_send resume. */
   resumable?: boolean;
+  /** Live one-line activity for UI: `thinking` | `writing` | `idle` | `tool><name> <redacted args>`. */
+  currentActivity?: string;
+  /** Frozen transcript captured in cleanupChild so `/agents view` still works after the session is gone. */
+  archivedTranscript?: TranscriptEntry[];
   error?: string;
   turns: number;
   compactions: number;
@@ -238,6 +326,7 @@ export class MiniSubagentManager {
   private readonly evictionPromises = new Set<Promise<void>>();
   private closed = false;
   private lastActiveCount = -1;
+  private readonly listeners = new Set<() => void>();
 
   constructor(options: ManagerOptions = {}) {
     this.deps = {
@@ -256,6 +345,49 @@ export class MiniSubagentManager {
     this.deps.sendFollowUp = undefined;
     this.deps.onActiveCountChange = undefined;
     this.deps.onEditConflict = undefined;
+    this.listeners.clear();
+  }
+
+  /** UI subscription: fired (synchronously, unthrottled) whenever any record's visible state changes. */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notifyListeners(): void {
+    for (const listener of [...this.listeners]) {
+      try { listener(); } catch { /* UI listeners must never break the manager */ }
+    }
+  }
+
+  /** Wake status waiters and UI listeners: the record's visible state changed. */
+  private changed(record: AgentRecord) {
+    wakeWaiters(record);
+    this.notifyListeners();
+  }
+
+  /** Synchronous UI snapshot: every record's view plus live activity, active first then newest first. */
+  snapshot(): { agents: Array<Record<string, unknown> & { activity: string }> } {
+    const agents = [...this.records.values()]
+      .sort((left, right) => Number(isActive(right.status)) - Number(isActive(left.status)) || right.createdAt - left.createdAt)
+      .map((record) => ({ ...this.view(record), activity: record.currentActivity ?? "idle" }));
+    return { agents };
+  }
+
+  /** Readable conversation of one agent: live from the child session, or the frozen copy after cleanup. */
+  inspectTranscript(agentId: string) {
+    const record = this.getRecord(agentId);
+    const entries = record.child ? buildTranscript(sessionMessages(record.child.session)) : (record.archivedTranscript ?? []);
+    const info = record.worktree?.info as { diff_stat?: unknown } | undefined;
+    return {
+      ...this.view(record),
+      activity: record.currentActivity ?? "idle",
+      entries,
+      log: record.log,
+      diff_stat: info?.diff_stat,
+    };
   }
 
   private get now() {
@@ -385,6 +517,7 @@ export class MiniSubagentManager {
     };
     this.records.set(id, record);
     this.emitActiveCount();
+    this.notifyListeners();
     record.startPromise = Promise.resolve()
       .then(() => this.initializeRecord(record, params, parent))
       .catch((error) => this.onStartupFailure(record, error));
@@ -452,7 +585,7 @@ export class MiniSubagentManager {
     record.endedAt = this.now();
     record.currentRun = undefined;
     record.queue = [];
-    wakeWaiters(record);
+    this.changed(record);
     this.emitActiveCount();
     this.scheduleNotify(record, 0, "failed");
     this.evictHistory();
@@ -466,6 +599,9 @@ export class MiniSubagentManager {
       return record.childCleanupPromise;
     }
     record.child = undefined;
+    // Freeze the readable transcript before the session is disposed so /agents view can still show it.
+    try { record.archivedTranscript = buildTranscript(sessionMessages(child.session)); } catch { record.archivedTranscript = undefined; }
+    record.currentActivity = undefined;
     try { record.unsubscribe?.(); } catch { /* best effort */ }
     record.unsubscribe = undefined;
     let cleanup: Promise<string[]>;
@@ -502,6 +638,8 @@ export class MiniSubagentManager {
   private onSessionEvent(record: AgentRecord, event: { type?: string; [key: string]: unknown }) {
     if (!event || typeof event.type !== "string") return;
     if (event.type === "turn_start") {
+      record.currentActivity = "thinking";
+      this.notifyListeners();
       const run = record.currentRun;
       if (!run || run.finished || record.status !== "running") return;
       if (run.turns >= record.maxTurns && !run.maxTurnsExceeded) {
@@ -522,7 +660,19 @@ export class MiniSubagentManager {
       if (!run || run.finished || record.status !== "running") return;
       run.turns++;
       record.turns = run.turns;
-      wakeWaiters(record);
+      record.currentActivity = "idle";
+      this.changed(record);
+      return;
+    }
+    if (event.type === "message_update") {
+      const delta = (event.assistantMessageEvent as { type?: string } | undefined)?.type;
+      if (delta === "text_delta") record.currentActivity = "writing";
+      else if (delta === "thinking_delta") record.currentActivity = "thinking";
+      this.notifyListeners();
+      return;
+    }
+    if (event.type === "tool_execution_update") {
+      this.notifyListeners();
       return;
     }
     if (event.type === "compaction_end") {
@@ -540,11 +690,15 @@ export class MiniSubagentManager {
       return;
     }
     if (event.type === "tool_execution_start") {
+      record.currentActivity = redact(`tool>${String(event.toolName ?? "unknown")} ${summarizeToolArgs(event.args)}`, TRANSCRIPT_LIMITS.activityChars);
       this.appendLog(record, `tool>${String(event.toolName ?? "unknown")}`);
+      this.notifyListeners();
       return;
     }
     if (event.type === "tool_execution_end") {
+      record.currentActivity = "idle";
       this.appendLog(record, `tool<${String(event.toolName ?? "unknown")}${event.isError ? " !" : ""}`);
+      this.notifyListeners();
     }
   }
 
@@ -552,7 +706,7 @@ export class MiniSubagentManager {
     record.log = record.log ? `${record.log}\n${line}` : line;
     record.log = clipUtf8Tail(record.log, MINI_SUBAGENT_LIMITS.maxLogBytes);
     record.logEvents++;
-    wakeWaiters(record);
+    this.changed(record);
   }
 
   private async abortSession(record: AgentRecord) {
@@ -595,6 +749,7 @@ export class MiniSubagentManager {
     record.status = "running";
     record.pendingTerminal = undefined;
     record.resumable = false;
+    record.currentActivity = "thinking";
     record.error = undefined;
     record.endedAt = undefined;
     record.turns = 0;
@@ -604,7 +759,7 @@ export class MiniSubagentManager {
     const timer = setTimeout(() => this.onTimeout(record, run), record.timeoutSeconds * 1000);
     timer.unref?.();
     run.timeoutHandle = timer;
-    wakeWaiters(record);
+    this.changed(record);
     this.emitActiveCount();
     if (!session) {
       run.finished = true;
@@ -664,7 +819,7 @@ export class MiniSubagentManager {
         record.error = `${maxTurnsError}; session preserved — call agent_send to continue (optionally with a higher max_turns) or agent_close to discard`;
         record.endedAt = this.now();
         record.queue = [];
-        wakeWaiters(record);
+        this.changed(record);
         this.scheduleNotify(record, token, "failed");
         this.emitActiveCount();
         this.evictHistory();
@@ -680,7 +835,7 @@ export class MiniSubagentManager {
     record.status = finalStatus;
     record.error = finalError;
     record.endedAt = this.now();
-    wakeWaiters(record);
+    this.changed(record);
     this.scheduleNotify(record, token, finalStatus);
     this.emitActiveCount();
     if (record.queue.length > 0 && !record.closeRequested && !this.closed) {
@@ -699,7 +854,7 @@ export class MiniSubagentManager {
     record.endedAt = this.now();
     record.currentRun = undefined;
     record.queue = [];
-    wakeWaiters(record);
+    this.changed(record);
     this.scheduleNotify(record, run.token, status);
     this.emitActiveCount();
     this.evictHistory();
@@ -878,6 +1033,7 @@ export class MiniSubagentManager {
           throw new Error(`max_turns must exceed the ${record.turns} turns already run (got ${maxTurns})`);
         }
         record.maxTurns = maxTurns;
+        this.notifyListeners();
       }
       if (message) {
         if (record.queue.length >= MINI_SUBAGENT_LIMITS.maxQueuedMessages) {
@@ -996,7 +1152,7 @@ export class MiniSubagentManager {
       record.endedAt = this.now();
       record.currentRun = undefined;
       record.queue = [];
-      wakeWaiters(record);
+      this.changed(record);
       this.emitActiveCount();
       this.evictHistory();
     }
@@ -1036,6 +1192,7 @@ export class MiniSubagentManager {
       await Promise.allSettled([...this.evictionPromises]);
     }
     this.emitActiveCount();
+    this.listeners.clear();
   }
 
   private spawnView(record: AgentRecord): Record<string, unknown> {

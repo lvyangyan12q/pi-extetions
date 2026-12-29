@@ -10,9 +10,9 @@
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合）+ `extensions/mini-subagent`（4 工具 + `/agents` + `git worktree` 隔离）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板）；三者共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **239/239 通过**（17 个文件）；默认 8.3 短路径 `TEMP` 下同样全绿，无需规避 |
-| 启用插件 | `modern-web-guidance`、`pi-web-access`、`@juicesharp/rpiv-todo`、`pi-sleep-agent`、`cc-safety-net` | 全部正常加载；`pi-subagents`（含 `pi-subagents/`、`missions/`）、`pi-deltabox`、`@plannotator/pi-extension` 及旧 `orca-*`/`jev.ts` 残留已清理移除 |
-| 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 11 个 1M 级模型：9 个 `1,000,000` 窗口设 `reserveTokens=820000`；2 个 `1,048,576` 窗口（`cc-switch-zhipu-glm/glm-5.3`、`glm-5.3-flash`）设 `reserveTokens=868576`；`keepRecentTokens=20000`。3 个 `codex`（272k/500k）模型保持默认 `16384/20000`。 | `SettingsManager` 解析 0 报错；11 个 1M 模型触发线均为 `> 180,000` tokens；残留 `contextMode` 段已删除 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合）+ `extensions/mini-subagent`（4 工具 + `/agents` + 进度 Widget/`/agents view` + `git worktree` 隔离）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板）；三者共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **245/245 通过**（18 个文件）；默认 8.3 短路径 `TEMP` 下同样全绿，无需规避 |
+| 启用插件 | `pi-web-access`、`pi-btw`、`cc-safety-net`、`@ff-labs/pi-fff`；`pi-bot` 已于 2026-12-29 挂载进本机 `settings.json` | 11 个扩展离线冷加载 0 报错；`pi-context-view`、`pi-deltabox`、`@plannotator/pi-extension` 已停用，`pi-subagents`/`orca-*` 已清理 |
+| 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 6 个 Magpie 1M 模型，2026-12-29 调优为 `reserveTokens=720000`（触发线 280k）、`keepRecentTokens=12000`（缓解中文 `chars/4` 低估导致的 3–5 分钟高频压缩） | `SettingsManager` 解析 0 报错；`dcom2` 实测此前 180k 线触发 30 次压缩，调宽后净可用空间翻倍 |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
 | MCP 配置（`mcp.json`） | `playwright`、`chrome-devtools`、`postgres` 均为 `enabled: false`；`stitch` 已由用户手动关闭；`dcom` 无项目级 `.pi/mcp.json` | 临时 Pi RPC 进程（`--offline --no-session`）确认零常驻 MCP 子进程 |
 | `dcom` Git 加速 | 本地配置开启 `core.fsmonitor=true`、`core.untrackedCache=true` | `fsmonitor-daemon` 监听中；`git status --short` 降至 **246 ms**（原 5.8–6.7 s）；临时探针已清理 |
@@ -28,6 +28,15 @@
 ---
 
 ## 二、更新记录日志
+
+### 2026-12-29 · `mini-subagent`：实时进度 Widget + `/agents view` 交互式查看器
+
+1. **共享宽度原语归一**：新建 `_shared/core/display.ts`（`displayWidth` / `clipDisplayWidth` / `stripControlSequences`，纯 Node），`pi-bot/dashboard.ts` 删除本地副本改为引用并 re-export（12/12 不变）。
+2. **管理器数据面**（`manager.ts`）：`AgentRecord.currentActivity`（`thinking` / `writing` / `idle` / `tool><name> <脱敏摘要>`，由 `turn_start` / `message_update` / `tool_execution_start|end` / `turn_end` 维护）；`summarizeToolArgs()`（Shell 命令只保留程序名，其余经 `redact()`，≤ 60 字符）；`buildTranscript()` + `record.archivedTranscript`（`cleanupChild` 销毁会话前冻结最近 40 条单行脱敏对话）；`subscribe()` / `snapshot()` / `inspectTranscript(id)`；所有 `wakeWaiters` 调用点改为 `changed(record)`（唤醒等待者 + 通知 UI 订阅者），`detachCallbacks()` / `shutdown()` 清空订阅。
+3. **展示面**（新文件 `viewer.ts`）：Widget `renderAgentWidget`（最多 4 行活跃/可续跑 + 提示行，全结束返回 `undefined`）；覆盖层 `createAgentsViewerComponent`（数字 Tab 栏窄宽度自动 `…`、元信息行、自动跟随滚动、`k` 行内关闭确认、Esc/q 返回、前导+尾随节流重绘、`dispose()` 退订并清定时器）。
+4. **入口**（`index.ts`）：`ensureManager()` 订阅管理器并安装 `setWidget("mini-subagent")`，管理器事件经 80 ms 节流触发 `requestRender`（`unref`，`session_start`/`session_shutdown` 清 Widget + 状态栏）；`/agents view [id]`（别名 `watch`）经 `ctx.ui.custom({ overlay: true })` 打开，无子 Agent 提示 `No subagents`，无 `custom` 宿主降级为 `/agents show`。工具 Schema 与工具数量不变（仍 4 个）。
+5. **测试**（`mini-subagent` 37→43，合计 **245/245**，18 个文件，默认与原生 `TEMP` 均全绿）：新增 `viewer.test.ts`（5）；`index.test.ts` +1（Widget 安装/节流刷新/会话结束清理、`/agents view` 覆盖层/`watch` 别名/降级/完成后仍可看冻结转写）。反向验证：去掉 `tool_execution_start` 通知、去掉销毁前冻结、Widget 忽略 `resumable` 均使新测试失败。
+6. **文档**：`mini-subagent-design.md` 新增 5.3（数据面/展示面/节流/宽度与脱敏/释放）与布局树、`governance-design.md` 补 `display.ts`、`README`（能力条目、测试表 index 4 / viewer 5 / 合计 245）。
 
 ### 2026-12-29 · `mini-subagent`：`max_turns` 实时调限 + 撞限保留会话原地续跑
 
