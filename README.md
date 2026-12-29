@@ -53,6 +53,7 @@ docs/
 ## `shell-guard` 能力
 
 - **无边界扫描保护**：默认阻断或确认高风险全盘/根目录扫描，以及仓库根目录无深度限制的 `find`/递归 `grep`（含 worktree 与同条命令 `cd` 后扫描），允许模块内或受限深度的搜索、`git grep` 与 `rg`。提示词随当前启用的查询工具切换，优先引导使用 `fffind`/`ffgrep`。
+- **同步长等待/轮询拦截**：阻断同步 `sleep`/`Start-Sleep`/`timeout /t` 长等待及循环轮询（单次或累计 ≥30 秒、纯等待累计 ≥15 秒、循环内单次 ≥5 秒或无限循环），放行短退避/预热与引号/heredoc 文本；提示改用 `shell_task` 或结束本轮等待异步唤醒。
 - **分层超时**：普通命令默认 60 秒，搜索命令 30 秒，构建/测试命令 600 秒，最大上限 900 秒；用户配置的 `maxSeconds` 作为硬上限。
 - **后台 Bash**：
   - 显式传入 `background: true` 或 `yield_time_ms` 后使用托管执行；普通同步 `bash` 仍委托 Pi 原生执行器。
@@ -149,11 +150,11 @@ npm test
 node --test extensions/pi-bot/__tests__/manager.test.ts
 ```
 
-当前共 **16 个测试文件、208 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
+当前共 **16 个测试文件、211 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
 
 | 扩展 | 测试文件 | 用例数 | 覆盖重点 |
 |---|---|---:|---|
-| `shell-guard` | [shell-guard.test.ts](extensions/shell-guard/__tests__/shell-guard.test.ts) | 25 | 无边界扫盘识别、仓库根限制、分层超时上限、入口钩子与查询工具提示 |
+| `shell-guard` | [shell-guard.test.ts](extensions/shell-guard/__tests__/shell-guard.test.ts) | 28 | 无边界扫盘识别、仓库根限制、同步长等待/轮询拦截、分层超时上限、入口钩子与查询工具提示 |
 | `shell-guard` | [audit-regressions.test.ts](extensions/shell-guard/__tests__/audit-regressions.test.ts) | 6 | guard-only 纯护栏入口、深度/路径/超时回归 |
 | `shell-guard` | [shell-tasks.test.ts](extensions/shell-guard/__tests__/shell-tasks.test.ts) | 13 | 后台任务执行、stdin/EOF、超时与日志上限、进程树回收 |
 | `shell-guard` | [background-hooks.test.ts](extensions/shell-guard/__tests__/background-hooks.test.ts) | 6 | 后台工具延迟初始化、`/bg` 命令、`notify_on_exit` 唤醒 |

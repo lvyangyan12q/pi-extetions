@@ -613,6 +613,8 @@ export function unwrapCommandTokens(tokens: Token[], shell: ShellKind): Token[] 
       continue;
     }
     if (lower === "timeout") {
+      // Windows `timeout /t N` is a wait command, not the GNU timeout wrapper.
+      if (queue[i + 1] && /^\/t(?::|$)/i.test(queue[i + 1].text)) break;
       i++;
       while (i < queue.length && queue[i].text.startsWith("-")) {
         const flag = queue[i].text;
@@ -1066,6 +1068,200 @@ function isDirectoryChange(shell: ShellKind, cmd: string): boolean {
   return cmd === "cd" || (shell === "powershell" && (cmd === "set-location" || cmd === "sl" || cmd === "chdir"));
 }
 
+const SYNC_WAIT_CONTROL_PREFIXES = new Set(["do", "then", "else", "!"]);
+const SYNC_WAIT_NOOP_COMMANDS = new Set(["echo", "printf", "true", ":", "date", "write-output"]);
+const BASH_LOOP_WORDS = new Set(["while", "until", "for"]);
+const POWERSHELL_LOOP_WORDS = new Set(["while", "for", "foreach"]);
+
+function parseWaitDuration(raw: string | undefined, allowUnits: boolean): number | null {
+  if (raw === undefined) return null;
+  const text = raw.trim().toLowerCase();
+  if (!text) return null;
+  if (allowUnits && (text === "infinity" || text === "inf")) return Number.POSITIVE_INFINITY;
+  const match = allowUnits
+    ? /^(\d+(?:\.\d+)?|\.\d+)([smhd])?$/.exec(text)
+    : /^(\d+(?:\.\d+)?|\.\d+)$/.exec(text);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return null;
+  const unit = match[2] ?? "s";
+  const multiplier = unit === "m" ? 60 : unit === "h" ? 3600 : unit === "d" ? 86400 : 1;
+  return value * multiplier;
+}
+
+function parsePosixSleep(args: Token[]): number | null {
+  let total = 0;
+  let found = false;
+  for (const arg of args) {
+    const text = arg.text;
+    if (text === "--" || text.startsWith("-")) continue;
+    const seconds = parseWaitDuration(text, true);
+    if (seconds === null) continue;
+    total += seconds;
+    found = true;
+  }
+  return found ? total : null;
+}
+
+function parsePowerShellSleep(args: Token[]): number | null {
+  let total = 0;
+  let found = false;
+  for (let i = 0; i < args.length; i++) {
+    const raw = args[i].text;
+    const lower = raw.toLowerCase();
+    const colon = lower.startsWith("-") ? lower.indexOf(":") : -1;
+    const key = colon > 0 ? lower.slice(0, colon) : lower;
+    const attached = colon > 0 ? raw.slice(colon + 1) : undefined;
+    const isSeconds = key === "-seconds" || key === "-s";
+    const isMilliseconds = key === "-milliseconds" || key === "-ms";
+    if (isSeconds || isMilliseconds) {
+      const value = attached !== undefined ? attached : args[++i]?.text;
+      const numeric = parseWaitDuration(value, false);
+      if (numeric !== null) {
+        total += isMilliseconds ? numeric / 1000 : numeric;
+        found = true;
+      }
+      continue;
+    }
+    if (lower.startsWith("-")) continue;
+    const numeric = parseWaitDuration(raw, false);
+    if (numeric !== null) {
+      total += numeric;
+      found = true;
+    }
+  }
+  return found ? total : null;
+}
+
+function parseWindowsTimeoutWait(args: Token[]): number | null {
+  let total = 0;
+  let found = false;
+  for (let i = 0; i < args.length; i++) {
+    const lower = args[i].text.toLowerCase();
+    if (lower === "/t" || lower === "/t:") {
+      const value = lower === "/t:" && args[i].text.length > 3 ? args[i].text.slice(3) : args[i + 1]?.text;
+      const numeric = parseWaitDuration(value, false);
+      if (numeric !== null) {
+        total += numeric;
+        found = true;
+        if (lower !== "/t:") i++;
+      }
+    } else if (lower.startsWith("/t:")) {
+      const numeric = parseWaitDuration(args[i].text.slice(3), false);
+      if (numeric !== null) {
+        total += numeric;
+        found = true;
+      }
+    }
+  }
+  return found ? total : null;
+}
+
+function normalizeWaitSegment(shell: ShellKind, rawSegment: Token[]): Token[] {
+  let segment = unwrapCommandTokens(rawSegment, shell);
+  let start = 0;
+  while (start < segment.length && SYNC_WAIT_CONTROL_PREFIXES.has(segment[start].text.toLowerCase())) {
+    start++;
+  }
+  if (start > 0) segment = segment.slice(start);
+  return segment;
+}
+
+function waitSecondsForSegment(shell: ShellKind, segment: Token[]): number | null {
+  if (segment.length === 0) return null;
+  const cmd = baseCommandName(segment[0].text);
+  const args = segment.slice(1);
+  if (shell === "powershell" && (cmd === "start-sleep" || cmd === "sleep")) return parsePowerShellSleep(args);
+  if (shell === "bash" && cmd === "sleep") return parsePosixSleep(args);
+  if (cmd === "timeout") return parseWindowsTimeoutWait(args);
+  return null;
+}
+
+function isNoOpWaitSegment(segment: Token[]): boolean {
+  if (segment.length === 0) return true;
+  return SYNC_WAIT_NOOP_COMMANDS.has(baseCommandName(segment[0].text));
+}
+
+function formatWaitSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds)) return "无限";
+  return `${Number(seconds.toFixed(3))} 秒`;
+}
+
+function buildSyncSleepBlock(detail: string): ScopeGuardDecision {
+  return {
+    action: "block",
+    rule: "sync-sleep",
+    matchedTarget: detail,
+    reason:
+      `[shell-guard:sync-sleep] 已拦截同步长等待或循环轮询（检测到: ${detail}）。\n` +
+      "同步 sleep 会阻塞当前回合与异步唤醒通知；等待后台命令请用 shell_task，等待异步子 Agent/子任务请直接结束本轮回复，完成时会自动唤醒下一轮。",
+  };
+}
+
+function checkSyncSleep(shell: ShellKind, segments: Token[][]): ScopeGuardDecision | undefined {
+  const loopWords = shell === "powershell" ? POWERSHELL_LOOP_WORDS : BASH_LOOP_WORDS;
+  const flatTokens: Token[] = [];
+  const loopOccurrences: Array<{ word: string; flatIndex: number }> = [];
+  let totalSeconds = 0;
+  let maxSegmentSeconds = 0;
+  let hasWait = false;
+  let pureWait = true;
+
+  for (const rawSegment of segments) {
+    const start = flatTokens.length;
+    for (const token of rawSegment) flatTokens.push(token);
+    for (let j = 0; j < rawSegment.length; j++) {
+      const token = rawSegment[j];
+      if (token.quoted) continue;
+      const word = token.text.toLowerCase();
+      if (!loopWords.has(word)) continue;
+      const previous = j > 0 ? rawSegment[j - 1] : undefined;
+      const atCommandPosition = j === 0 || Boolean(
+        previous && !previous.quoted && ["then", "do", "else", "elif", "!"].includes(previous.text.toLowerCase())
+      );
+      if (atCommandPosition) loopOccurrences.push({ word, flatIndex: start + j });
+    }
+
+    const segment = normalizeWaitSegment(shell, rawSegment);
+    if (segment.length === 0) continue;
+    const seconds = waitSecondsForSegment(shell, segment);
+    if (seconds !== null) {
+      totalSeconds += seconds;
+      maxSegmentSeconds = Math.max(maxSegmentSeconds, seconds);
+      hasWait = true;
+    } else if (!isNoOpWaitSegment(segment)) {
+      pureWait = false;
+    }
+  }
+
+  if (!hasWait) return undefined;
+
+  const infiniteLoop = loopOccurrences.find((occurrence) => {
+    const next = flatTokens[occurrence.flatIndex + 1];
+    if (!next) return false;
+    const nextWord = next.text.toLowerCase();
+    if (occurrence.word === "while") return ["true", ":", "1", "$true"].includes(nextWord);
+    if (occurrence.word === "until") return ["false", "0", "$false"].includes(nextWord);
+    return false;
+  });
+
+  if (loopOccurrences.length > 0 && (infiniteLoop || maxSegmentSeconds >= 5)) {
+    const loopLabel = infiniteLoop
+      ? `${infiniteLoop.word} 无限循环`
+      : `${loopOccurrences[0].word} 循环`;
+    return buildSyncSleepBlock(`${loopLabel}内 sleep ${formatWaitSeconds(maxSegmentSeconds)}`);
+  }
+  if (totalSeconds >= 30) {
+    return buildSyncSleepBlock(
+      `同步等待累计 ${formatWaitSeconds(totalSeconds)}（单次最大 ${formatWaitSeconds(maxSegmentSeconds)}）`,
+    );
+  }
+  if (pureWait && totalSeconds >= 15) {
+    return buildSyncSleepBlock(`纯等待累计 ${formatWaitSeconds(totalSeconds)}`);
+  }
+  return undefined;
+}
+
 /** Inspect a bash or powershell command for unbounded root and repository scans. */
 export function inspectShellCommand(
   shell: ShellKind,
@@ -1078,6 +1274,8 @@ export function inspectShellCommand(
   }
 
   const segments = splitShellSegments(command, shell);
+  const syncSleep = checkSyncSleep(shell, segments);
+  if (syncSleep?.action === "block") return syncSleep;
   let virtualCwd: string | null = initialCwd ? normalizePathToken(initialCwd) : null;
 
   for (const rawSeg of segments) {

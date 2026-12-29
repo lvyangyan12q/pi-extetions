@@ -246,6 +246,94 @@ describe("scope-guard: unbounded scan detection", () => {
   });
 });
 
+describe("scope-guard: synchronous sleep and polling detection", () => {
+  it("blocks long sync sleeps, pure waiting, polling loops, PowerShell waits, and Windows timeout", () => {
+    const bashBlocked = [
+      "sleep 240; echo waited",
+      "sleep 300",
+      "sleep 4m",
+      "sleep 1h",
+      "sleep 10 10 10",
+      "sleep 15",
+      "sleep 20; echo done",
+      "sleep 60 && git status",
+      "sleep infinity",
+      "while true; do sleep 1; echo hi; done",
+      "while :; do sleep 1; done",
+      "for i in 1 2 3; do sleep 5; done",
+      "timeout /t 30",
+    ];
+    for (const command of bashBlocked) {
+      const result = inspectShellCommand("bash", command, DEFAULT_CONFIG);
+      assert.equal(result.action, "block", command);
+      if (result.action === "block") {
+        assert.equal(result.rule, "sync-sleep", command);
+        assert.match(result.reason, /\[shell-guard:sync-sleep\]/, command);
+      }
+    }
+
+    const blocked = inspectShellCommand("bash", "sleep 240", DEFAULT_CONFIG);
+    assert.equal(blocked.action, "block");
+    if (blocked.action === "block") {
+      assert.match(blocked.reason, /240/);
+      assert.match(blocked.reason, /阻塞当前回合与异步唤醒通知/);
+      assert.match(blocked.reason, /shell_task/);
+      assert.match(blocked.reason, /结束本轮回复/);
+      assert.match(blocked.reason, /自动唤醒下一轮/);
+      assert.doesNotMatch(blocked.reason, /mini-subagent|agent_status/);
+    }
+
+    const powershellBlocked = [
+      "Start-Sleep 60",
+      "Start-Sleep -Seconds 15",
+      "Start-Sleep -Seconds 60",
+      "Start-Sleep -s 60",
+      "Start-Sleep -Milliseconds 30000",
+      "Start-Sleep -ms 30000",
+      "while ($true) { Start-Sleep -Seconds 1 }",
+      "for ($i = 0; $i -lt 3; $i++) { Start-Sleep -Seconds 5 }",
+    ];
+    for (const command of powershellBlocked) {
+      const result = inspectShellCommand("powershell", command, DEFAULT_CONFIG);
+      assert.equal(result.action, "block", command);
+      if (result.action === "block") {
+        assert.equal(result.rule, "sync-sleep", command);
+      }
+    }
+  });
+
+  it("allows short backoff/preheat, ignores quoted/heredoc text, and respects mode off", () => {
+    const bashAllowed = [
+      "sleep 2 && git status",
+      "sleep 5 && curl http://localhost",
+      "sleep 5",
+      "sleep 0.2",
+      "sleep 14 && git status",
+      "echo \"sleep 240\"",
+      "printf 'sleep 240\\n'",
+      "cat <<'EOF'\nsleep 240\nEOF\necho ok",
+      "while true; do echo hi; done",
+    ];
+    for (const command of bashAllowed) {
+      assert.equal(inspectShellCommand("bash", command, DEFAULT_CONFIG).action, "allow", command);
+    }
+
+    const powershellAllowed = [
+      "Start-Sleep -Seconds 2",
+      "Start-Sleep -Milliseconds 200",
+      "Write-Output 'sleep 240'",
+      "Write-Output @'\nsleep 240\n'@",
+    ];
+    for (const command of powershellAllowed) {
+      assert.equal(inspectShellCommand("powershell", command, DEFAULT_CONFIG).action, "allow", command);
+    }
+
+    const disabled = mergeConfig({ scopeGuard: { mode: "off" } });
+    assert.equal(inspectShellCommand("bash", "sleep 240", disabled).action, "allow");
+    assert.equal(inspectShellCommand("powershell", "Start-Sleep 60", disabled).action, "allow");
+  });
+});
+
 describe("timeout policy & config bounds", () => {
   it("enforces user maxSeconds as a ceiling over tier defaults", () => {
     const cfg = mergeConfig({ timeouts: { maxSeconds: 120 } });
@@ -440,6 +528,54 @@ describe("extension entry hooks (index.ts)", () => {
     const otherInput: Record<string, unknown> = { language: "shell", code: "find /" };
     assert.equal(await h.emitToolCall("other_tool", otherInput, { cwd: "D:\\", hasUI: false }), undefined);
     assert.deepEqual(otherInput, { language: "shell", code: "find /" });
+  });
+
+  it("blocks sync-sleep without search hints and uses a sync-sleep confirm title", async () => {
+    const active = ["fffind", "ffgrep"];
+    const h = createHarness(undefined, active);
+    const blocked = await h.emitToolCall("bash", { command: "sleep 240" });
+    assert.equal(blocked?.block, true);
+    assert.match(blocked?.reason, /\[shell-guard:sync-sleep\]/);
+    assert.doesNotMatch(blocked?.reason, /fffind|ffgrep/);
+    const scanBlocked = await h.emitToolCall("bash", { command: "grep -rn foo /" });
+    assert.match(scanBlocked?.reason, /fffind.*ffgrep/);
+
+    const confirmHarness = createHarness(mergeConfig({ scopeGuard: { mode: "confirm" } }));
+    let sleepTitle = "";
+    const denied = await confirmHarness.emitToolCall(
+      "bash",
+      { command: "sleep 240" },
+      {
+        cwd: "E:\\work\\projects\\dcom",
+        hasUI: true,
+        ui: {
+          confirm: async (title: string) => {
+            sleepTitle = title;
+            return false;
+          },
+        },
+      },
+    );
+    assert.equal(denied?.block, true);
+    assert.match(sleepTitle, /检测到同步长等待\/轮询/);
+    assert.doesNotMatch(denied?.reason, /fffind|ffgrep/);
+
+    let scanTitle = "";
+    await confirmHarness.emitToolCall(
+      "bash",
+      { command: "find /" },
+      {
+        cwd: "E:\\work\\projects\\dcom",
+        hasUI: true,
+        ui: {
+          confirm: async (title: string) => {
+            scanTitle = title;
+            return false;
+          },
+        },
+      },
+    );
+    assert.match(scanTitle, /检测到无边界递归扫描/);
   });
 
   it("recommends FFF in prompts and block messages only while its tools are active", async () => {

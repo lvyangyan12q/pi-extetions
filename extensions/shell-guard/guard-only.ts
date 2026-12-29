@@ -96,10 +96,11 @@ export function registerShellGuard(
     // 1. High-confidence unbounded recursive scan guard (using ctx.cwd for relative targets)
     const decision = inspectShellCommand(shell, input.command, config, ctx?.cwd);
     if (decision.action === "block") {
-      const reason = `${decision.reason}\n${searchPolicy()}`;
+      const isSyncSleep = decision.rule === "sync-sleep";
+      const reason = isSyncSleep ? decision.reason : `${decision.reason}\n${searchPolicy()}`;
       if (config.scopeGuard.mode === "confirm" && ctx?.hasUI) {
         const ok = await ctx.ui.confirm(
-          "Shell Guard: 检测到无边界递归扫描",
+          isSyncSleep ? "Shell Guard: 检测到同步长等待/轮询" : "Shell Guard: 检测到无边界递归扫描",
           `${reason}\n\n命令: ${input.command}\n\n确认放行该命令吗？`,
         );
         if (!ok) return { block: true, reason };
