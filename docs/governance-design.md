@@ -2,7 +2,7 @@
 
 > 适用范围：`shell-guard`、`mini-subagent`、`pi-bot` 共用的依赖契约、轮询熔断、写作用域、只读白名单与诊断格式。各扩展自身的架构见 [shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[pi-bot-design.md](pi-bot-design.md)；变更记录见 [maintenance-log.md](maintenance-log.md)。
 >
-> 硬约束：不加第 4 个扩展、不新增模型工具、不新增全局 `governance.json`、不在 `systemPromptOptions.sections` 里放动态计数（保护约 180k tokens 的前缀缓存）。
+> 硬约束：治理层不新增模型工具、不新增全局 `governance.json`、不在 `systemPromptOptions.sections` 里放动态计数（保护长会话的前缀缓存）。
 
 ## 1. 两层依赖契约
 

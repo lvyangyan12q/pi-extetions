@@ -2,7 +2,7 @@
 
 > 维护目录：`F:\ai-project\my-pi-extentions`（所有自研扩展源码统一放在 `extensions/`，所有文档统一放在 `docs/`）  
 > 运行基线：Windows、Node.js v24、`@earendil-works/pi-coding-agent@1.11.0`（2026-12-29 核对本机实际安装版本；此前条目中的 `1.12.0` 与实际不符，以本行为准），主工作仓库 `dcom`。  
-> 本文件为总维护日志（按时间倒序记录已完成变更、当前有效基线及后续待优化问题）；单扩展架构设计归档于同目录：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[pi-bot-design.md](pi-bot-design.md)；三扩展共用的治理规则见 [governance-design.md](governance-design.md)。
+> 本文件为总维护日志（按时间倒序记录已完成变更、当前有效基线及后续待优化问题）；单扩展架构设计归档于同目录：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[context-trim-design.md](context-trim-design.md)、[pi-bot-design.md](pi-bot-design.md)；三扩展共用的治理规则见 [governance-design.md](governance-design.md)。
 
 ---
 
@@ -21,8 +21,8 @@
 ### 当前自然观察项（随日常使用验证，不额外空跑）
 
 1. 12 月 25 日残留的两个旧 Pi 会话在空闲退出重开后，确认 `~/.pi-lens/latency.log` 不再新增写入（旧进程 WMI 轮询消失）。
-2. 新会话真实对话跨过 180k tokens 时的首次自动压缩耗时、摘要质量与压缩后上下文规模。
-3. 交互式 TUI 的 `@` 补全体验，以及 `pi-context-view` 在长会话中的首包延迟与内存占用。
+2. 新会话在 280k 压缩线 + `context-trim` 已挂载下的自动压缩频率、压缩耗时、摘要质量与压缩后上下文规模。
+3. 交互式 TUI 的 `@` 补全体验，以及 `context-trim` 在真实长会话中的前缀缓存命中率、按批冻结节奏与状态栏表现（`pi-context-view` 已于 2026-12-29 停用）。
 4. `mini-subagent` 在真实多子 Agent 并发及 `edit + worktree` 隔离时的实际工具加载、`shell-guard` 生效与 worktree 回收情况（已替代原 `pi-subagents` 观察项）。
 
 ---
@@ -158,7 +158,7 @@
 
 ### 3.1 当前 Pi 运行与配置层面的 5 类短板
 
-1. ~~**缺少轻量微压缩（Micro-compaction）**：Pi 原生只有 180k 全量摘要压缩，没有在全量压缩前先清理早期大段 `read`/`bash` 原文的中间层；大输出滞留会加快触碰全量压缩并打断前缀缓存。~~ **已于 2026-12-29 由 `extensions/context-trim/` 解决**（按批冻结的 Head+Tail 微压缩，详见 [context-trim-design.md](context-trim-design.md)）；待挂载后用真实会话观察自动压缩频率与缓存命中变化。
+1. ~~**缺少轻量微压缩（Micro-compaction）**：Pi 原生只有全量摘要压缩，没有在全量压缩前先清理早期大段 `read`/`bash` 原文的中间层；大输出滞留会加快触碰全量压缩并打断前缀缓存。~~ **已于 2026-12-29 由 `extensions/context-trim/` 解决并已挂载**（按批冻结的 Head+Tail 微压缩，详见 [context-trim-design.md](context-trim-design.md)）；后续随真实会话观察自动压缩频率与缓存命中变化。
 2. **缺少轻量单文件结构导航与语义级代码理解**：停用 `pi-lens` 后，阅读 800–2000 行 Java / OpenAPI / SQL / Markdown 缺少一眼看清行号目录的工具；`pi-fff` 的 `definitions_only` 仅靠文本规则近似，无法替代 AST/LSP 的实现类与调用链查询。
 3. **缺少 OS 级文件/网络沙箱与细粒度权限表**：`shell-guard` 与 `cc-safety-net` 属于命令层拦截，无法像 OS 沙箱那样硬隔离脚本对仓外文件的间接修改，也缺少按“工具 + 路径 + 命令前缀”持久化的读写审批策略。
 4. **大输出截断、双轨搜索与后台范围边界**：
@@ -166,7 +166,7 @@
    - `pi-fff` 回退 `tools-and-ui` 后存在原生 `grep`/`find` 与 `ffgrep`/`fffind` 双套搜索工具（原 `pi-subagents` 的 23 工具宽工具面已于 2026-12-27 由 4 工具 `mini-subagent` 替代收敛）；
    - `shell-guard` 后台托管仅覆盖 `bash`，未覆盖 `powershell`。
 5. **保留扩展开销、HTTP MCP 代理与告警噪音**：
-   - `pi-context-view` 有 UI 时每轮都会捕获上下文；原 `pi-subagents` 已移除并由进程内 `mini-subagent` 替代，后续仍需观察多子代理并发时的内存占用；
+   - `pi-context-view` 已于 2026-12-29 停用，原 `pi-subagents` 已移除并由进程内 `mini-subagent` 替代；后续仍需观察 `mini-subagent` 多子代理并发时的内存占用；
    - Pi 内置 HTTP MCP 走 Node `undici` 全局 `fetch`，不读 Windows 系统代理，也不支持单服务局部代理；
    - 项目 `.claude/skills/speckit.*` 14 个带 `.` 技能名会在 Pi 启动时刷规范警告（不阻断功能）。
 
@@ -175,7 +175,7 @@
 | 优先级 | 问题 / 规划能力 | 建议载体 | 触发条件（满足再立项） | 核心边界与验收要求 |
 |---|---|---|---|---|
 | P1 | `pi-bot` 多团队总控与已关闭团队可视化管理（Phase 3） | 现有 `extensions/pi-bot/` | 团队 `close-team` 后从 `herdr-app` 左侧 Space 消失，难以查看历史任务/事件/保留 worktree 或跨团队启停 | 新增 `herdr-app` 全局只读/总控看板（如 `dashboard.ts --all` / 常驻 `bot:hub` 视图，支持切换查看 `active`/`closing`/`closed` 团队的任务、信箱、事件与脏 worktree 并一键重启/清理）；补齐 `/bot status [team]`、`/bot close-team [team]`、`/bot open-dashboard [team]`（支持只读查看已关闭团队）与 `/bot prune-team <team>`（仅清理无脏 worktree 的已关闭团队目录）；不增加工具 Schema 体积 |
-| ~~P1~~ 已完成 | 早期大工具输出微压缩 | `extensions/context-trim/`（2026-12-29 已实现，待挂载） | 新会话仍频繁撞 180k 压缩，或 `usage.jsonl` 缓存命中率明显下降 | 通过 `context` 钩子按批替换早期超阈值 `toolResult`，不改磁盘日志，不每轮逐条破坏缓存 |
+| ~~P1~~ 已完成 | 早期大工具输出微压缩 | `extensions/context-trim/`（2026-12-29 已实现并挂载） | 新会话仍频繁撞全量压缩，或 `usage.jsonl` 缓存命中率明显下降 | 通过 `context` 钩子按批替换早期超阈值 `toolResult`，不改磁盘日志，不每轮逐条破坏缓存 |
 | P1 | 单文件结构大纲定位 | `extensions/file-outline/` | 阅读大 Java / SQL / OpenAPI / Markdown 时频繁连续翻页 `read` | 独立只读单工具、零 npm 依赖、零常驻进程、与 `shell-guard` 零耦合，单次输出 <= 3 KB |
 | P1 | 本轮变更追踪与选择性恢复 | `extensions/pi-changes/` | 工作区含人工未提交修改时，需要精确区分 AI 改动并按文件/片段安全回滚 | 不依赖全局 `git stash`；恢复前展示差异并检测并发修改冲突 |
 | P1 | 统一权限模式与执行边界 | `extensions/pi-permissions/` | 需要 `readonly`/`workspace`/`trusted`/`custom` 统一审批与跨目录写入控制 | 覆盖 `bash`/`powershell`/`edit`/`write`/MCP/子代理；明确定位为应用层策略检查，不冒充 OS 硬沙箱 |
@@ -194,6 +194,6 @@
 1. **统一目录归属**：所有 Pi 自研扩展源码统一放在 `F:\ai-project\my-pi-extentions\extensions\<name>\`；所有相关文档统一放在 `F:\ai-project\my-pi-extentions\docs\`，不散落到临时目录或其他业务仓库。
 2. **文档分层原则**：
    - 总维护日志仅保留 [maintenance-log.md](maintenance-log.md) 一份；每次配置改动、扩展发布或根因修复完成后，在“二、更新记录日志”顶部追加记录，并同步刷新基线与待优化问题。
-   - 单个扩展的详细架构与契约设计按 `docs/<extension>-design.md` 归档（当前：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[pi-bot-design.md](pi-bot-design.md)）；跨扩展共用的治理规则归档于 [governance-design.md](governance-design.md)，新增共享模块须同时补充其静态边界检查。
+   - 单个扩展的详细架构与契约设计按 `docs/<extension>-design.md` 归档（当前：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[context-trim-design.md](context-trim-design.md)、[pi-bot-design.md](pi-bot-design.md)）；跨扩展共用的治理规则归档于 [governance-design.md](governance-design.md)，新增共享模块须同时补充其静态边界检查。
 3. **同步根 README**：新增扩展或变更扩展对外能力、限制与文档入口时，同步更新仓库根 [README.md](../README.md)。
 4. **事实与边界纪律**：严格区分“已落盘实测结果”、“待自然观察项”和“规划中项”；文档中不写入任何 API Key、Token、数据库密码或私有订阅地址。

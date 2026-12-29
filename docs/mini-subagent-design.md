@@ -21,7 +21,7 @@
 
 ### 明确不做（首版反目标）
 
-- **不用 Rust**：瓶颈在 LLM 网络流式 I/O 而非 CPU；同进程复用 Pi SDK 可零重写继承 `models.json`、Magpie 兼容层、thinking 档位、180k 自动压缩与安全护栏。
+- **不用 Rust**：瓶颈在 LLM 网络流式 I/O 而非 CPU；同进程复用 Pi SDK 可零重写继承 `models.json`、Magpie 兼容层、thinking 档位、自动压缩策略与安全护栏。
 - **不做重编排框架**：不做 `mission`、`lane`、`fleet`、`workflow`、`schedule`、`watchdog`、独立 `wait` 工具、同步 spawn、自动 merge / 自动 commit。
 - **禁止递归套娃**：子会话工具表硬排除 `agent_*`，深度锁死为 1。
 - **首版不加载 `pi-fff`**：沿用 Pi 原生 `grep`/`find`，避免每个子会话重复建内存索引与管理索引寿命。
