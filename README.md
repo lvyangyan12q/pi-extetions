@@ -82,6 +82,7 @@ docs/
 进程内轻量异步子 Agent（基于 Pi 原生 `createAgentSession()`，适合短生命周期并行检索、局部评审或单次写隔离任务）：
 
 - **4 个工具 + `/agents` 命令**：`agent_spawn`、`agent_send`、`agent_status`、`agent_close`，工具 Schema 总计 < 2 KB，0 个热路径钩子。
+- **`max_turns` 可控可续**：`agent_send({ max_turns })` 在子 Agent 运行中实时调高上限（零中断、不重派）；撞 `max_turns` 的子 Agent 保留会话（`failed` + `resumable: true`，并发槽立即释放），`agent_send` 原地续跑复用上下文与 worktree；`agent_close`/历史淘汰/`shutdown` 仍会干净销毁。
 - **安全与权限边界**：
   - `readonly` 模式强制加载 `cc-safety-net`，无写与 Shell 工具；
   - `edit` 模式强制加载 `shell-guard` + `cc-safety-net`（fail-closed），通过原生前台 `bash` 屏蔽子会话后台任务；
@@ -156,7 +157,7 @@ npm test
 node --test extensions/pi-bot/__tests__/manager.test.ts
 ```
 
-当前共 **17 个测试文件、234 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
+当前共 **17 个测试文件、239 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
 
 | 扩展 | 测试文件 | 用例数 | 覆盖重点 |
 |---|---|---:|---|
@@ -167,8 +168,8 @@ node --test extensions/pi-bot/__tests__/manager.test.ts
 | `shell-guard` | [background-hooks.test.ts](extensions/shell-guard/__tests__/background-hooks.test.ts) | 6 | 后台工具延迟初始化、`/bg` 命令、`notify_on_exit` 恰好唤醒一次与 `wait` 消费不重复投递 |
 | `shell-guard` | [background.test.ts](extensions/shell-guard/__tests__/background.test.ts) | 1 | Pi 集成加载 `bash`/`shell_task` 与重载清理 |
 | `mini-subagent` | [index.test.ts](extensions/mini-subagent/__tests__/index.test.ts) | 3 | 4 工具 + `/agents` 注册、状态栏清理与同步入参校验、工具描述去重（自动唤醒指引仅在系统提示分区）、`agent_status` 无 `wait_ms` 连查熔断（第 2 次 warn、第 3 次 break 且 `isError`）与已完成分页不受影响 |
-| `mini-subagent` | [manager.test.ts](extensions/mini-subagent/__tests__/manager.test.ts) | 16 | 并发槽、排队复用、超时/取消、`wait` 去重、分页与历史淘汰、物理工作树写作用域与跨 pi-bot 编辑冲突 |
-| `mini-subagent` | [runtime.test.ts](extensions/mini-subagent/__tests__/runtime.test.ts) | 9 | 护栏来源校验、白名单设置、隔离运行时、子会话 FFF 与离线冷加载 |
+| `mini-subagent` | [manager.test.ts](extensions/mini-subagent/__tests__/manager.test.ts) | 20 | 并发槽、排队复用、超时/取消、`wait` 去重、分页与历史淘汰、物理工作树写作用域与跨 pi-bot 编辑冲突、`max_turns` 实时调限、撞限保留会话原地续跑及关闭/淘汰/`shutdown` 时的销毁、普通失败不可续跑 |
+| `mini-subagent` | [runtime.test.ts](extensions/mini-subagent/__tests__/runtime.test.ts) | 10 | 护栏来源校验、白名单设置、隔离运行时、子会话 FFF 与离线冷加载、真实 `AgentSession` 撞 `max_turns` abort 后原地续跑与运行中调限（本地 OpenAI 兼容桩，无外部 API） |
 | `mini-subagent` | [worktree.test.ts](extensions/mini-subagent/__tests__/worktree.test.ts) | 4 | detached worktree 创建、子目录映射、干净自动回收与脏树保留 |
 | `pi-bot` | [store.test.ts](extensions/pi-bot/__tests__/store.test.ts) | 30 | 分片存储、Windows 文件锁与 `.reclaim.lock`、`.send.lock`、防循环三重守卫、8 KB 分页、Profile/MEMORY、裁剪保护 |
 | `pi-bot` | [hc-client.test.ts](extensions/pi-bot/__tests__/hc-client.test.ts) | 14 | `hc` 门控、退出码映射、`status` 归一化、`--force` 禁令、`spawnEvents` NDJSON 流 |

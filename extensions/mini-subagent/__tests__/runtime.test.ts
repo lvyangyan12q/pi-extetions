@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { loadExtensionModule, piRoot } from "./test-utils.ts";
+import { loadExtensionModule, piRoot, waitFor } from "./test-utils.ts";
 
 process.env.PI_OFFLINE = "1";
 const sdk = await import(pathToFileURL(path.join(piRoot, "dist/index.js")).href);
@@ -414,4 +415,129 @@ test("offline DefaultResourceLoader cold-loads mini-subagent together with shell
   for (const expected of ["agent_spawn", "agent_status", "agent_send", "agent_close"]) {
     assert.ok(toolNames.includes(expected), expected);
   }
+});
+
+test("a real child session survives a max_turns abort and continues in place; a live max_turns raise lets it finish", { timeout: 90000 }, async (t) => {
+  // OpenAI-compatible stub. The scenario is the first user message; n counts requests per scenario.
+  // "pause": two tool-call turns, then the third request hangs until the manager's abort closes it; after the
+  // continuation prompt (2 user messages) it answers with text. "live": the second request waits for the test
+  // to raise the budget mid-run, the third answers with text.
+  type Hit = { scenario: string; n: number; users: number; closed: boolean; ended: boolean };
+  const hits: Hit[] = [];
+  let releaseLiveSecond = () => {};
+  const liveGate = new Promise<void>((resolve) => { releaseLiveSecond = resolve; });
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => void (async () => {
+      const messages = JSON.parse(body).messages as Array<{ role: string; content: unknown }>;
+      const users = messages.filter((message) => message.role === "user");
+      const firstUser = users[0]?.content;
+      const scenario = typeof firstUser === "string" ? firstUser : String((firstUser as Array<{ type: string; text?: string }> | undefined)?.find((part) => part.type === "text")?.text ?? "");
+      const hit: Hit = { scenario, n: hits.filter((entry) => entry.scenario === scenario).length + 1, users: users.length, closed: false, ended: false };
+      hits.push(hit);
+      res.on("close", () => { hit.closed = true; });
+      res.setHeader("Content-Type", "text/event-stream");
+      const chunk = (payload: unknown) => res.write(`data: ${JSON.stringify({ id: "stub", object: "chat.completion.chunk", created: 1, model: "loop", ...payload })}\n\n`);
+      const finish = (reason: string) => {
+        chunk({ choices: [{ index: 0, delta: {}, finish_reason: reason }] });
+        chunk({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 } });
+        res.write("data: [DONE]\n\n");
+        hit.ended = true;
+        res.end();
+      };
+      const text = (value: string) => {
+        chunk({ choices: [{ index: 0, delta: { role: "assistant", content: value } }] });
+        finish("stop");
+      };
+      const tool = () => {
+        chunk({ choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `call-${scenario}-${hit.n}`, type: "function", function: { name: "read", arguments: "" } }] } }] });
+        chunk({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ path: "notes.txt" }) } }] } }] });
+        finish("tool_calls");
+      };
+      if (hit.users >= 2) return text("finished after resume");
+      if (scenario === "pause" && hit.n === 3) return; // held open: only the abort can close it
+      if (scenario === "live" && hit.n === 2) await liveGate;
+      if (scenario === "live" && hit.n === 3) return text("live done");
+      tool();
+    })());
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  t.after(() => { server.closeAllConnections(); server.close(); });
+
+  const cwd = tempDir(t);
+  fs.writeFileSync(path.join(cwd, "notes.txt"), "hello\n");
+  const stubAgentDir = tempDir(t);
+  fs.writeFileSync(path.join(stubAgentDir, "models.json"), JSON.stringify({
+    providers: { stub: { baseUrl: `http://127.0.0.1:${port}/v1`, api: "openai-completions", apiKey: "stub-key", models: [{ id: "loop", reasoning: false, contextWindow: 128000, maxTokens: 2048, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }] } },
+  }));
+  const { MiniSubagentManager } = await loadExtensionModule("../manager.ts");
+  const children: any[] = [];
+  const disposed: boolean[] = [];
+  const notifications: any[] = [];
+  const manager = new MiniSubagentManager({
+    createRuntime: (async (options: any) => {
+      const child = await createChildRuntime(options);
+      const originalDispose = child.session.dispose.bind(child.session);
+      child.session.dispose = () => { disposed.push(true); return originalDispose(); };
+      children.push(child);
+      return child;
+    }) as any,
+    readActivePiBotEditScopes: () => [],
+    sendFollowUp: (summary: any) => notifications.push(summary),
+  });
+  t.after(() => manager.shutdown());
+  const parent = { cwd, model: { provider: "stub", id: "loop" }, thinkingLevel: "high", settings: parentSettings, commands: commands() as any, agentDir: stubAgentDir };
+
+  // Scenario 1: the manager aborts the real session at max_turns, keeps it, and agent_send continues it in place.
+  const paused = manager.spawn({ role: "real-pause", prompt: "pause", max_turns: 2, notify_on_exit: true }, parent as any);
+  await waitFor(async () => (await manager.status({ agent_id: paused.agent_id })).resumable === true, 30000, "paused by max_turns");
+  const pausedView = await manager.status({ agent_id: paused.agent_id });
+  assert.equal(pausedView.status, "failed");
+  assert.equal(pausedView.turns, 3, "the real loop also ends the aborted third turn with turn_end");
+  assert.match(String(pausedView.error), /^max_turns exceeded \(2\); session preserved/);
+  const session = children[0].session;
+  assert.equal(session.isStreaming, false, "the abort left the real session idle");
+  assert.deepEqual(session.agent.state.tools.map((tool: any) => tool.name).sort(), ["find", "grep", "ls", "read"], "tool table intact");
+  assert.equal(session.state.messages.at(-1).stopReason, "aborted");
+  const pauseHits = hits.filter((hit) => hit.scenario === "pause");
+  // The abort is scheduled at the third turn_start; whether that request reaches the stub first is a race,
+  // but it must never complete if it does.
+  assert.ok(pauseHits.length === 2 || (pauseHits.length === 3 && !pauseHits[2].ended && pauseHits[2].closed), `unexpected stub hits: ${JSON.stringify(pauseHits)}`);
+  assert.deepEqual(notifications.map((entry) => entry.status), ["failed"]);
+
+  const resumed = await manager.send({ agent_id: paused.agent_id, max_turns: 5 });
+  assert.equal(resumed.status, "running");
+  assert.equal(children.length, 1, "no re-dispatch: the same child session is reused");
+  await waitFor(async () => (await manager.status({ agent_id: paused.agent_id })).status === "completed", 30000, "resumed run completed");
+  const done = await manager.status({ agent_id: paused.agent_id });
+  assert.equal(done.result, "finished after resume");
+  assert.equal(done.turns, 1, "the new run started with a fresh turn budget");
+  assert.equal(done.resumable, undefined);
+  assert.equal(children[0].session, session);
+  assert.equal(hits.at(-1)!.users, 2, "the continuation was appended to the same conversation");
+  assert.equal(session.state.messages.filter((message: any) => message.role === "user").length, 2);
+  assert.deepEqual(notifications.map((entry) => entry.status), ["failed", "completed"]);
+
+  // Scenario 2: raising the budget while the real session is mid-turn does not interrupt it.
+  const live = manager.spawn({ role: "real-live", prompt: "live", max_turns: 2, notify_on_exit: false }, parent as any);
+  await waitFor(() => hits.some((hit) => hit.scenario === "live" && hit.n === 2), 30000, "second request in flight");
+  await waitFor(async () => (await manager.status({ agent_id: live.agent_id })).turns === 1, 5000, "turn 1 ended");
+  assert.equal(children[1].session.isStreaming, true, "still streaming while the budget changes");
+  const raised = await manager.send({ agent_id: live.agent_id, max_turns: 4 });
+  assert.equal(raised.max_turns, 4);
+  assert.equal(raised.status, "running");
+  releaseLiveSecond();
+  await waitFor(async () => (await manager.status({ agent_id: live.agent_id })).status === "completed", 30000, "live run completed");
+  const liveView = await manager.status({ agent_id: live.agent_id });
+  assert.equal(liveView.result, "live done");
+  assert.equal(liveView.turns, 3, "a third turn ran; the original budget of 2 would have aborted it");
+  assert.deepEqual(hits.filter((hit) => hit.scenario === "live").map((hit) => hit.ended), [true, true, true], "no request was interrupted");
+
+  // Closing disposes both real sessions exactly once.
+  await manager.close({ agent_id: "all" }, "full");
+  assert.deepEqual(disposed, [true, true]);
+  assert.deepEqual((await manager.status({})).agents.map((agent) => agent.status), ["closed", "closed"]);
 });

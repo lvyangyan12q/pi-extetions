@@ -57,6 +57,18 @@ test("index registers 4 tools and /agents, handles status bar cleanup, and rejec
   assert.match(waitMs, /brief wait/i);
   assert.match(waitMs, /never call repeatedly in a loop/i);
   assert.match(waitMs, /auto-wake/i);
+  // agent_send: message is optional, max_turns is an optional 1..100 budget applied live or to the next run.
+  const sendParameters = tools.get("agent_send").parameters;
+  assert.deepEqual(sendParameters.required, ["agent_id"]);
+  assert.equal(sendParameters.properties.message.type, "string");
+  assert.equal(sendParameters.properties.max_turns.type, "integer");
+  assert.equal(sendParameters.properties.max_turns.minimum, 1);
+  assert.equal(sendParameters.properties.max_turns.maximum, 100);
+  const sendDescription = tools.get("agent_send").description;
+  assert.match(sendDescription, /raise max_turns live without interrupting/);
+  assert.match(sendDescription, /message may be omitted/);
+  assert.match(sendDescription, /resumable: true/);
+  assert.match(sendDescription, /reusing context and worktree/);
   for (const toolName of ["agent_spawn", "agent_status"]) {
     const description = tools.get(toolName).description;
     assert.doesNotMatch(description, /wakes the parent in a new turn/, toolName);
@@ -134,7 +146,7 @@ test("index registers 4 tools and /agents, handles status bar cleanup, and rejec
     /readonly.*worktree/i,
   );
   await assert.rejects(
-    tools.get("agent_spawn").execute("call-3", { role: "x", prompt: "x", max_turns: 51 }, undefined, undefined, ctx),
+    tools.get("agent_spawn").execute("call-3", { role: "x", prompt: "x", max_turns: 101 }, undefined, undefined, ctx),
     /max_turns/,
   );
   assert.equal(statuses.at(-1), undefined);
@@ -253,6 +265,7 @@ test("agent_status breaker covers no-wait checks on a running subagent and leave
   const status = (input: Record<string, unknown>) => tools.get("agent_status").execute("call-st", input, undefined, undefined, ctx);
 
   const spawned = await tools.get("agent_spawn").execute("call-sp", { role: "r", prompt: "p", mode: "readonly", notify_on_exit: false }, undefined, undefined, ctx);
+  assert.equal(spawned.structuredContent.max_turns, 60);
   const id = spawned.structuredContent.agent_id;
   await waitFor(() => session.prompts.length === 1, 2000, "prompt called");
   await waitFor(async () => (await status({ agent_id: id })).structuredContent.status === "running", 2000, "running");

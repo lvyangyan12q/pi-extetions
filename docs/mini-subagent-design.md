@@ -67,11 +67,14 @@ stateDiagram-v2
     starting --> closing: 启动中收到 agent_close / 父 shutdown
     starting --> failed: 异步初始化或建树失败 (自动回滚worktree, 释放并发槽, 可查失败原因)
     running --> completed: prompt正常结束 & 最终stopReason有效
-    running --> failed: 异常 / 非正常stopReason / 超max_turns
+    running --> failed: 异常 / 非正常stopReason (销毁会话) / 超时
+    running --> failed: 超max_turns (管理器自发 abort, 会话保留 resumable, 立即释放槽)
     running --> timed_out: 触发软超时 timeout_seconds
     running --> closing: agent_close / 父 shutdown
     completed --> running: agent_send 追发指令 (复用内存会话)
-    running --> running: agent_send 进入有界排队 -> 本轮结算后 prompt()
+    failed --> running: agent_send 原地续跑 (仅 resumable, 复用会话/worktree, 轮次预算清零)
+    failed --> closed: agent_close / 历史淘汰 / 父 shutdown (销毁保留的会话)
+    running --> running: agent_send 进入有界排队 和/或 实时调高 max_turns (不中断) -> 本轮结算后 prompt()
     closing --> closed: abort -> session_shutdown -> dispose -> worktree处理完成 -> 释放槽
     completed --> closed: agent_close 或历史淘汰 (释放会话, 按规则保留/删worktree)
     failed --> closed: agent_close 或历史淘汰
@@ -89,6 +92,8 @@ stateDiagram-v2
   - `readonly` + `isolation: "worktree"`：**直接报错拒绝**（只读无需建树）。
 - **取消宽限与 `closing` 态**：`agent_close` 发起 `abort()` 后等待有限宽限期；若子工具或 Windows 子进程超时未退出，状态保持 `closing` 并继续占槽，绝不谎报 `closed`，待后台真正收尾后再转 `closed` 释放槽位。
 - **终态判定由管理器统一收口**：不能只看 `agent_settled.aborted === false`；综合 `prompt()` 是否抛错、最终 assistant `stopReason`、本轮 `max_turns` / 超时 / 取消标志定稿。触发 `max_turns` 时在 `turn_end` 回调中异步调度 `abort()`，不在事件回调内同步等待同一轮结束。
+- **撞 `max_turns` 保留会话**：当且仅当因管理器自发的 `max_turns` abort 停止（`run.maxTurnsExceeded && run.aborted`，且 `prompt()` 未抛错、未请求关闭）时，`finishRun` **不**调用 `completeTerminalCleanup`，子会话与 worktree 原样保留：`status: "failed"`、`resumable: true`、`error: "max_turns exceeded (N); session preserved — call agent_send to continue (optionally with a higher max_turns) or agent_close to discard"`。`failed` 是终态，并发槽立即释放；之后不续跑也没有泄漏——`agent_close` / `evictHistory()` / `shutdown()` 都经 `performClose → cleanupChild` 干净销毁。其它任何失败（异常、非正常 stopReason、abort 伴随真实异常）仍立即销毁且不可续跑。
+- **`max_turns` 实时生效**：`turn_start` 每轮实时读取 `record.maxTurns`，所以 `agent_send({ max_turns })` 在 `running` 态直接改字段即生效，零中断、不重派。校验：整数 `1..100`；`running` 态要求 `max_turns >= record.turns`（不传 `message` 时要求 `> record.turns`，否则提示已跑轮次并拒绝），避免无意把上限压到已跑完轮次以下。
 
 ---
 
@@ -141,7 +146,7 @@ stateDiagram-v2
      cwd?: string,                           // 默认父会话 ctx.cwd
      model?: string,                         // 可选 "provider/modelId"（按首个 "/" 拆分，保留 modelId 内 "/"）
      thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max",
-     max_turns?: number,                     // 默认 20，硬上限 50（按 turn_end 计数，非 HTTP/token 硬上限）
+     max_turns?: number,                     // 默认 60，硬上限 100（按 turn_end 计数，非 HTTP/token 硬上限）
      timeout_seconds?: number,               // 默认 300，硬上限 900
      notify_on_exit?: boolean                // 默认 true
    }
@@ -169,11 +174,13 @@ stateDiagram-v2
    ```ts
    {
      agent_id: string,
-     message: string,
+     message?: string,        // 与 max_turns 至少提供一个非空值
+     max_turns?: number,      // 整数 1..100
      notify_on_exit?: boolean
    }
    ```
-   - `completed` 直接启动新一轮 `prompt()`；`running` 入 mini 有界队列，当前轮真正结算后再以 `prompt()` 交付；其余状态明确拒绝。
+   - `running`：只传 `max_turns` = 实时调高上限（不中断、不入队，返回含新 `max_turns` 的 `spawnView`）；同时传 `message` 则照常入有界队列（max 4）；`completed`：必须传 `message`，直接在同一会话上启动新一轮 `prompt()`，可选 `max_turns` 更新下一轮预算。
+   - `failed && resumable`（撞 `max_turns` 暂停）：先做 `slotConflict` 检查，可选更新 `max_turns`，`message` 可省略（默认 `"Continue and complete the remaining work."`），清除 `resumable` 后 `startRun` 复用原 `record.child` 会话与 worktree，`turns` 清零重算一轮新预算。其余状态明确拒绝。
 
 4. **`agent_close`**
    ```ts
@@ -206,8 +213,8 @@ F:\ai-project\my-pi-extentions\extensions\mini-subagent\
 ├── worktree.ts              # 短路径建树、baseHead 固定、fsmonitor 关闭、子目录映射、安全清理与 diff_stat
 └── __tests__\
     ├── index.test.ts        # 4 工具与 /agents 注册、状态栏清理、参数同步校验
-    ├── manager.test.ts      # 状态机、先占槽、starting/closing、max_turns、超时、等待与通知去重、排队追发、并发淘汰
-    ├── runtime.test.ts      # 真实 Pi SDK 离线集成：工具白名单、禁套娃、原生 bash 覆写验证、shell-guard/cc-safety-net 拦截、Windows 前台 Bash 取消与流式取消、父 session 切换清理
+    ├── manager.test.ts      # 状态机、先占槽、starting/closing、max_turns 实时调限与撞限保留会话原地续跑、超时、等待与通知去重、排队追发、并发淘汰
+    ├── runtime.test.ts      # 真实 Pi SDK 离线集成：工具白名单、禁套娃、原生 bash 覆写验证、shell-guard/cc-safety-net 拦截、Windows 前台 Bash 取消与流式取消、父 session 切换清理、真实 AgentSession 撞 max_turns abort 后原地续跑（本地 OpenAI 兼容桩）
     ├── worktree.test.ts     # 临时 git 仓：--detach baseHead、子目录映射、子模块拒绝、ignored/dirty/新提交保留、remove_worktree 校验、fsmonitor 关闭、短路径策略
     └── test-utils.ts        # 离线测试桩与夹具
 ```

@@ -106,5 +106,5 @@ extensions/_shared/
 3. 熔断指纹基于扩展自己构造的状态形状；状态里新增字段会被视为进展（设计上宁可少熔断也不误伤）。
 4. `pi-bot waitForReply` 在不支持 `fs.watch` 的文件系统上退化为 250ms 轮询（定时器已 `unref`，不会拖住宿主进程）。
 5. 身份未确认时的放行集合只有 4 个核心只读工具，`fffind`/`ffgrep` 也会被拦，直到下一次 `session_start` 重新确认身份。
-6. `pi-bot` 当前在本机 `~/.pi/agent/settings.json` 中处于停用状态；本文所述 `bot_*` 行为以离线测试为准。
+6. `pi-bot` 已挂载到本机 `~/.pi/agent/settings.json`；跨扩展治理（写作用域探测、轮询熔断、诊断汇总）在真实多 Bot 会话下的表现仍待日常观察，当前以离线测试为准。
 7. `redact()` 只识别 ENV 风格（全大写）的变量名与显式关键字，普通 `key: value` 文本不遮蔽；这意味着形如 `password hunter2`（无 `=`/`:`）的明文不会被处理，日志与提示词不应包含此类明文。

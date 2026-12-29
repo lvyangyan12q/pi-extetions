@@ -33,7 +33,7 @@ const spawnSchema = Type.Object({
   cwd: Type.Optional(Type.String({ description: "Working directory; defaults to parent cwd" })),
   model: Type.Optional(Type.String({ description: "Optional provider/modelId override; split at the first slash" })),
   thinking: Type.Optional(Type.String({ enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] })),
-  max_turns: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+  max_turns: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: "Default 60, max 100" })),
   timeout_seconds: Type.Optional(Type.Number({ minimum: 0.001, maximum: 900 })),
   notify_on_exit: Type.Optional(Type.Boolean({ description: NOTIFY_ON_EXIT_DESCRIPTION })),
 });
@@ -47,7 +47,12 @@ const statusSchema = Type.Object({
 
 const sendSchema = Type.Object({
   agent_id: Type.String(),
-  message: Type.String(),
+  message: Type.Optional(Type.String({ description: "Follow-up text. Required for completed agents; optional for running agents when max_turns is given and for max_turns-paused agents" })),
+  max_turns: Type.Optional(Type.Integer({
+    minimum: 1,
+    maximum: 100,
+    description: "Running agent: raise its turn budget live without interrupting (must exceed turns already run). Completed or max_turns-paused agent: budget for the next run",
+  })),
   notify_on_exit: Type.Optional(Type.Boolean({ description: NOTIFY_ON_EXIT_DESCRIPTION })),
 });
 
@@ -105,6 +110,7 @@ function agentLine(agent: Record<string, unknown>) {
     `elapsed=${String(agent.elapsed_seconds ?? 0)}s`,
   ];
   if (agent.worktree_path) parts.push(`worktree=${String(agent.worktree_path)}`);
+  if (agent.resumable) parts.push("resumable");
   if (agent.error) parts.push(`error=${String(agent.error)}`);
   if (agent.worktree_cleanup_error) parts.push(`worktree_cleanup_error=${String(agent.worktree_cleanup_error)}`);
   return parts.join(" ");
@@ -256,7 +262,8 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
   pi.registerTool({
     name: "agent_send",
     label: "Agent send",
-    description: "Send a follow-up message to a completed subagent or enqueue one (max 4) for a running subagent. Other states reject; spawn a new agent instead.",
+    description:
+      "Send a follow-up to a subagent. Running: enqueue a message (max 4) and/or raise max_turns live without interrupting it (message may be omitted). Completed: start a new run on the same session (message required, optional max_turns for the new budget). Paused by max_turns (status failed, resumable: true): continue in place, reusing context and worktree (message optional, defaults to a short continuation). Other states reject; spawn a new agent instead.",
     parameters: sendSchema,
     async execute(callId, params, _signal, _onUpdate, ctx) {
       uiCtx = ctx;

@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { delay, loadExtensionModule, waitFor } from "./test-utils.ts";
 
-const { MiniSubagentManager } = await loadExtensionModule("../manager.ts");
+const { MiniSubagentManager, RESUME_MESSAGE, MINI_SUBAGENT_LIMITS } = await loadExtensionModule("../manager.ts");
 
 type Deferred = { resolve: () => void; reject: (error: unknown) => void };
 
@@ -840,4 +840,197 @@ test("explicit removal runs once per close on failure, mid-close escalation work
   assert.equal(toView.result, "partial progress before timeout");
   assert.match(String(toView.error), /timed out/);
   assert.match(String(toView.error), /runtime dispose boom/);
+});
+
+// Drives a fake agent into a max_turns pause: one turn completes, the next turn_start triggers the manager's abort.
+async function pauseAtMaxTurns(h: ReturnType<typeof createHarness>, index: number, role: string, notifyOnExit = false) {
+  const spawned = h.manager.spawn({ role, prompt: "loop", max_turns: 1, notify_on_exit: notifyOnExit }, h.parent);
+  await waitFor(() => h.sessions[index]?.prompts.length === 1, 2000, `${role} prompt`);
+  const session = h.sessions[index];
+  session.emit({ type: "turn_start" });
+  session.emit({ type: "turn_end" });
+  session.emit({ type: "turn_start" });
+  await waitFor(() => session.aborts >= 1, 2000, `${role} abort`);
+  session.complete("partial");
+  await waitFor(async () => (await h.manager.status({ agent_id: spawned.agent_id })).resumable === true, 2000, `${role} paused`);
+  return { spawned, session };
+}
+
+test("agent_send raises max_turns live on a running agent without interrupting it", { timeout: 10000 }, async (t) => {
+  const h = createHarness();
+  t.after(() => h.manager.shutdown());
+  const spawned = h.manager.spawn({ role: "liver", prompt: "loop", max_turns: 2, notify_on_exit: false }, h.parent);
+  await waitFor(() => h.sessions[0]?.prompts.length === 1, 2000, "prompt");
+  const session = h.sessions[0];
+  session.emit({ type: "turn_start" });
+  session.emit({ type: "turn_end" });
+  assert.equal((await h.manager.status({ agent_id: spawned.agent_id })).turns, 1);
+
+  // Budget-only update: no new prompt, no queue entry, no abort.
+  const raised = await h.manager.send({ agent_id: spawned.agent_id, max_turns: 4 });
+  assert.equal(raised.max_turns, 4);
+  assert.equal(raised.queued_messages, 0);
+  assert.equal(raised.status, "running");
+  assert.equal(session.prompts.length, 1);
+  assert.equal(session.aborts, 0);
+  // The original budget would have aborted on turn 3; turns 3 and 4 now run through.
+  session.emit({ type: "turn_start" });
+  session.emit({ type: "turn_end" });
+  session.emit({ type: "turn_start" });
+  session.emit({ type: "turn_end" });
+  assert.equal(session.aborts, 0, "no abort after exceeding the original budget");
+  assert.equal((await h.manager.status({ agent_id: spawned.agent_id })).turns, 3, "a third turn ran; the original budget of 2 would have aborted it");
+  // A message alongside the budget is still queued for the current run.
+  const both = await h.manager.send({ agent_id: spawned.agent_id, message: "and then", max_turns: 6 });
+  assert.equal(both.max_turns, 6);
+  assert.equal(both.queued_messages, 1);
+  assert.equal(session.prompts.length, 1);
+  session.complete("done");
+  await waitFor(() => session.prompts.length === 2, 2000, "queued follow-up delivered");
+  assert.equal(session.prompts[1].text, "and then");
+  session.complete("and then done");
+  await waitFor(async () => (await h.manager.status({ agent_id: spawned.agent_id })).status === "completed", 2000, "completed");
+
+  // Lowering the budget to (or below) the turns already run is rejected with the current count.
+  const second = h.manager.spawn({ role: "liver2", prompt: "loop", max_turns: 3, notify_on_exit: false }, h.parent);
+  await waitFor(() => h.sessions[1]?.prompts.length === 1, 2000, "second prompt");
+  h.sessions[1].emit({ type: "turn_start" });
+  h.sessions[1].emit({ type: "turn_end" });
+  await assert.rejects(h.manager.send({ agent_id: second.agent_id, max_turns: 1 }), /must exceed the 1 turns already run \(got 1\)/);
+  await assert.rejects(h.manager.send({ agent_id: second.agent_id, message: "x", max_turns: 0 }), /integer between 1 and 100/);
+  await assert.rejects(h.manager.send({ agent_id: second.agent_id, message: "x", max_turns: 1.5 }), /integer between 1 and 100/);
+  await assert.rejects(h.manager.send({ agent_id: second.agent_id, message: "   " }), /message or max_turns is required/);
+  assert.equal((await h.manager.status({ agent_id: second.agent_id })).max_turns, 3, "rejected updates leave the budget untouched");
+  // Equal to the turns already run is allowed with a message: the current run finishes, the next one is capped.
+  const capped = await h.manager.send({ agent_id: second.agent_id, message: "wrap up", max_turns: 1 });
+  assert.equal(capped.max_turns, 1);
+  assert.equal(capped.queued_messages, 1);
+  h.sessions[1].complete("done");
+  await waitFor(() => h.sessions[1].prompts.length === 2, 2000, "capped follow-up delivered");
+  assert.equal(h.sessions[1].prompts[1].text, "wrap up");
+  h.sessions[1].emit({ type: "turn_start" });
+  h.sessions[1].emit({ type: "turn_end" });
+  h.sessions[1].emit({ type: "turn_start" });
+  await waitFor(() => h.sessions[1].aborts >= 1, 2000, "capped run aborts after one turn");
+  h.sessions[1].complete("wrapped");
+  await waitFor(async () => (await h.manager.status({ agent_id: second.agent_id })).resumable === true, 2000, "capped run paused");
+});
+
+test("max_turns pause keeps the session resumable, releases its slot, and agent_send continues it in place", { timeout: 10000 }, async (t) => {
+  const h = createHarness();
+  t.after(() => h.manager.shutdown());
+  const { spawned, session } = await pauseAtMaxTurns(h, 0, "paused", true);
+  const paused = await h.manager.status({ agent_id: spawned.agent_id });
+  assert.equal(paused.status, "failed");
+  assert.equal(paused.resumable, true);
+  assert.match(String(paused.error), /^max_turns exceeded \(1\); session preserved — call agent_send to continue \(optionally with a higher max_turns\) or agent_close to discard$/);
+  assert.equal(paused.turns, 1, "turns run are reported");
+  assert.equal(paused.result, "partial");
+  assert.equal(session.disposed, false);
+  assert.equal(session.shutdownEvents, 0);
+  assert.equal(h.activeCounts.slice(-1)[0], 0, "concurrency slot released immediately");
+  assert.deepEqual(h.notifications.map((entry) => entry.status), ["failed"]);
+
+  // Resume with a new budget and no message: same session, same worktree, fresh turn budget.
+  const resumed = await h.manager.send({ agent_id: spawned.agent_id, max_turns: 3 });
+  assert.equal(resumed.status, "running");
+  assert.equal(resumed.max_turns, 3);
+  assert.equal(resumed.resumable, undefined);
+  assert.equal(h.sessions.length, 1, "no re-dispatch");
+  await waitFor(() => session.prompts.length === 2, 2000, "resume prompt");
+  assert.equal(session.prompts[1].text, RESUME_MESSAGE);
+  const running = await h.manager.status({ agent_id: spawned.agent_id });
+  assert.equal(running.turns, 0, "turn budget restarts for the new run");
+  assert.equal(running.resumable, undefined);
+  session.emit({ type: "turn_start" });
+  session.emit({ type: "turn_end" });
+  session.emit({ type: "turn_start" });
+  session.emit({ type: "turn_end" });
+  assert.equal(session.aborts, 1, "the raised budget applies to the new run");
+  session.complete("resumed done");
+  await waitFor(async () => (await h.manager.status({ agent_id: spawned.agent_id })).status === "completed", 2000, "completed");
+  const done = await h.manager.status({ agent_id: spawned.agent_id });
+  assert.equal(done.status, "completed");
+  assert.equal(done.result, "resumed done");
+  assert.equal(done.resumable, undefined);
+  assert.equal(done.turns, 2);
+  assert.equal(session.disposed, false, "completed agents keep their session for reuse");
+  assert.deepEqual(h.notifications.map((entry) => entry.status), ["failed", "completed"]);
+  // Completed agents still require a message; the optional max_turns sets the next run's budget.
+  await assert.rejects(h.manager.send({ agent_id: spawned.agent_id, max_turns: 5 }), /message must be a non-empty string/);
+  const again = await h.manager.send({ agent_id: spawned.agent_id, message: "once more", max_turns: 5 });
+  assert.equal(again.max_turns, 5);
+  assert.equal(again.status, "running");
+  await waitFor(() => session.prompts.length === 3, 2000, "third prompt");
+  assert.equal(session.prompts[2].text, "once more");
+
+  // A paused agent also resumes with an explicit message instead of the default continuation.
+  const other = await pauseAtMaxTurns(h, 1, "paused-with-message");
+  const withText = await h.manager.send({ agent_id: other.spawned.agent_id, message: "focus on tests", max_turns: 2 });
+  assert.equal(withText.status, "running");
+  await waitFor(() => other.session.prompts.length === 2, 2000, "explicit resume prompt");
+  assert.equal(other.session.prompts[1].text, "focus on tests");
+  await assert.rejects(h.manager.send({ agent_id: other.spawned.agent_id }), /message or max_turns is required/, "still validated while running");
+});
+
+test("a max_turns-paused session is disposed by agent_close, history eviction and shutdown", { timeout: 15000 }, async (t) => {
+  const h = createHarness();
+  t.after(() => h.manager.shutdown());
+  const byClose = await pauseAtMaxTurns(h, 0, "by-close");
+  await h.manager.close({ agent_id: byClose.spawned.agent_id });
+  await waitFor(async () => (await h.manager.status({ agent_id: byClose.spawned.agent_id })).status === "closed", 2000, "closed");
+  assert.equal(byClose.session.disposed, true);
+  assert.equal(byClose.session.shutdownEvents, 1);
+  const closed = await h.manager.status({ agent_id: byClose.spawned.agent_id });
+  assert.equal(closed.resumable, undefined);
+  await assert.rejects(h.manager.send({ agent_id: byClose.spawned.agent_id, max_turns: 3 }), /while agent.*closed/);
+
+  // Eviction: 12 newer finished records push the oldest paused record out of history.
+  const byEvict = await pauseAtMaxTurns(h, 1, "by-evict");
+  for (let i = 0; i < MINI_SUBAGENT_LIMITS.maxHistory; i++) {
+    const filler = h.manager.spawn({ role: `filler-${i}`, prompt: "x", notify_on_exit: false }, h.parent);
+    await waitFor(() => h.sessions[i + 2]?.prompts.length === 1, 2000, `filler ${i} prompt`);
+    h.sessions[i + 2].complete("filled");
+    await waitFor(async () => (await h.manager.status({ agent_id: filler.agent_id })).status === "completed", 2000, `filler ${i} completed`);
+  }
+  await waitFor(() => byEvict.session.disposed, 2000, "evicted paused session disposed");
+  assert.equal(byEvict.session.shutdownEvents, 1);
+  assert.equal((await h.manager.status({})).agents.length, MINI_SUBAGENT_LIMITS.maxHistory);
+  assert.equal((await h.manager.status({})).agents.some((agent) => agent.agent_id === byEvict.spawned.agent_id), false);
+
+  const byShutdown = await pauseAtMaxTurns(h, 2 + MINI_SUBAGENT_LIMITS.maxHistory, "by-shutdown");
+  assert.equal(byShutdown.session.disposed, false);
+  await h.manager.shutdown();
+  assert.equal(byShutdown.session.disposed, true);
+  assert.equal(byShutdown.session.shutdownEvents, 1);
+});
+
+test("ordinary failures still dispose the child immediately and never become resumable", { timeout: 10000 }, async (t) => {
+  const h = createHarness();
+  t.after(() => h.manager.shutdown());
+  const spawned = h.manager.spawn({ role: "boom", prompt: "x", max_turns: 5 }, h.parent);
+  await waitFor(() => h.sessions[0]?.prompts.length === 1, 2000, "prompt");
+  h.sessions[0].fail(new Error("boom"));
+  await waitFor(async () => (await h.manager.status({ agent_id: spawned.agent_id })).status === "failed", 2000, "failed");
+  const failed = await h.manager.status({ agent_id: spawned.agent_id });
+  assert.equal(failed.resumable, undefined);
+  assert.match(String(failed.error), /^boom/);
+  assert.equal(h.sessions[0].disposed, true);
+  await assert.rejects(h.manager.send({ agent_id: spawned.agent_id, max_turns: 5 }), /while agent.*failed/);
+  await assert.rejects(h.manager.send({ agent_id: spawned.agent_id, message: "again" }), /while agent.*failed/);
+
+  // A max_turns abort that coincides with a real prompt error is not preserved: the session may be broken.
+  const raced = h.manager.spawn({ role: "raced", prompt: "loop", max_turns: 1, notify_on_exit: false }, h.parent);
+  await waitFor(() => h.sessions[1]?.prompts.length === 1, 2000, "raced prompt");
+  h.sessions[1].emit({ type: "turn_start" });
+  h.sessions[1].emit({ type: "turn_end" });
+  h.sessions[1].emit({ type: "turn_start" });
+  await waitFor(() => h.sessions[1].aborts >= 1, 2000, "raced abort");
+  h.sessions[1].fail(new Error("runtime crashed"));
+  await waitFor(async () => (await h.manager.status({ agent_id: raced.agent_id })).status === "failed", 2000, "raced failed");
+  const racedView = await h.manager.status({ agent_id: raced.agent_id });
+  assert.equal(racedView.resumable, undefined);
+  assert.match(String(racedView.error), /runtime crashed/);
+  assert.equal(h.sessions[1].disposed, true);
+  await assert.rejects(h.manager.send({ agent_id: raced.agent_id, max_turns: 5 }), /while agent.*failed/);
 });

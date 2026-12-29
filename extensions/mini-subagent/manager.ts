@@ -32,8 +32,8 @@ export const MINI_SUBAGENT_LIMITS = {
   maxActive: 4,
   maxEditNone: 1,
   maxEditWorktree: 2,
-  defaultMaxTurns: 20,
-  maxTurns: 50,
+  defaultMaxTurns: 60,
+  maxTurns: 100,
   defaultTimeoutSeconds: 300,
   maxTimeoutSeconds: 900,
   maxQueuedMessages: 4,
@@ -58,9 +58,14 @@ export interface SpawnParams {
 
 export interface SendParams {
   agent_id: string;
-  message: string;
+  /** Optional when max_turns is given: running agents only need the new budget, max_turns-paused agents get a default continuation. */
+  message?: string;
+  max_turns?: number;
   notify_on_exit?: boolean;
 }
+
+/** Prompt used when agent_send resumes a max_turns-paused agent without a message. */
+export const RESUME_MESSAGE = "Continue and complete the remaining work.";
 
 export interface CloseParams {
   agent_id: string;
@@ -151,6 +156,8 @@ interface AgentRecord {
   startedAt?: number;
   endedAt?: number;
   status: AgentStatus;
+  /** True only after a max_turns abort kept the child session alive for an in-place agent_send resume. */
+  resumable?: boolean;
   error?: string;
   turns: number;
   compactions: number;
@@ -358,6 +365,7 @@ export class MiniSubagentManager {
       notifyOnExit: params.notify_on_exit ?? true,
       createdAt: this.now(),
       status: "starting",
+      resumable: false,
       turns: 0,
       compactions: 0,
       logEvents: 0,
@@ -586,6 +594,7 @@ export class MiniSubagentManager {
     record.lastRunToken = token;
     record.status = "running";
     record.pendingTerminal = undefined;
+    record.resumable = false;
     record.error = undefined;
     record.endedAt = undefined;
     record.turns = 0;
@@ -622,7 +631,8 @@ export class MiniSubagentManager {
     const maxTurnsError = `max_turns exceeded (${record.maxTurns})`;
     if (run.maxTurnsExceeded && run.aborted) {
       finalStatus = "failed";
-      finalError = maxTurnsError;
+      // The abort was ours; surface a coincident prompt error instead of hiding it behind the budget.
+      finalError = error ? `${maxTurnsError}; ${errorMessage(error)}` : maxTurnsError;
     } else if (error) {
       finalStatus = "failed";
       finalError = errorMessage(error);
@@ -645,6 +655,21 @@ export class MiniSubagentManager {
     record.contextUsage = this.readContextUsage(record);
     const token = run.token;
     if (finalStatus === "failed") {
+      // A max_turns abort leaves the child session intact: the parent may continue it in place via agent_send.
+      // Slots are released immediately (status is terminal); close/eviction/shutdown still dispose it through cleanupChild.
+      // A real prompt error (not our abort) means the session may be broken, so only clean aborts are preserved.
+      if (run.maxTurnsExceeded && run.aborted && !error && record.child && !record.closeRequested && !this.closed) {
+        record.status = "failed";
+        record.resumable = true;
+        record.error = `${maxTurnsError}; session preserved — call agent_send to continue (optionally with a higher max_turns) or agent_close to discard`;
+        record.endedAt = this.now();
+        record.queue = [];
+        wakeWaiters(record);
+        this.scheduleNotify(record, token, "failed");
+        this.emitActiveCount();
+        this.evictHistory();
+        return;
+      }
       record.status = "closing";
       record.pendingTerminal = "failed";
       record.error = finalError;
@@ -838,21 +863,39 @@ export class MiniSubagentManager {
 
   async send(params: SendParams, callId?: string) {
     if (this.closed) throw new Error("mini-subagent manager is shut down");
-    if (typeof params.message !== "string" || !params.message.trim()) throw new Error("message must be a non-empty string");
+    const message = typeof params.message === "string" && params.message.trim() ? params.message : undefined;
+    const maxTurns = params.max_turns;
+    if (maxTurns !== undefined && (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > MINI_SUBAGENT_LIMITS.maxTurns)) {
+      throw new Error(`max_turns must be an integer between 1 and ${MINI_SUBAGENT_LIMITS.maxTurns}`);
+    }
+    if (!message && maxTurns === undefined) throw new Error("message or max_turns is required");
     const record = this.getRecord(params.agent_id);
     const notifyOnExit = params.notify_on_exit ?? true;
     if (record.status === "running") {
-      if (record.queue.length >= MINI_SUBAGENT_LIMITS.maxQueuedMessages) {
-        throw new Error(`Queued message limit reached (max ${MINI_SUBAGENT_LIMITS.maxQueuedMessages})`);
+      // Live budget change: the next turn_start reads record.maxTurns, so no interrupt or re-dispatch is needed.
+      if (maxTurns !== undefined) {
+        if (maxTurns < record.turns || (!message && maxTurns <= record.turns)) {
+          throw new Error(`max_turns must exceed the ${record.turns} turns already run (got ${maxTurns})`);
+        }
+        record.maxTurns = maxTurns;
       }
-      record.queue.push({ message: params.message, notifyOnExit });
+      if (message) {
+        if (record.queue.length >= MINI_SUBAGENT_LIMITS.maxQueuedMessages) {
+          throw new Error(`Queued message limit reached (max ${MINI_SUBAGENT_LIMITS.maxQueuedMessages})`);
+        }
+        record.queue.push({ message, notifyOnExit });
+      }
       return this.spawnView(record);
     }
-    if (record.status === "completed") {
+    const resumable = record.status === "completed" || (record.status === "failed" && record.resumable === true);
+    if (resumable) {
+      if (!message && record.status !== "failed") throw new Error("message must be a non-empty string");
       const conflict = this.slotConflict(record.mode, record.isolation, record.requestedCwd, record.id, callId);
       if (conflict) throw new Error(conflict);
       if (!record.child) throw new Error(`Agent ${record.id} cannot accept a new run without a live session`);
-      this.startRun(record, params.message, notifyOnExit);
+      if (maxTurns !== undefined) record.maxTurns = maxTurns;
+      // Reuses record.child (context and worktree); startRun resets the turn budget for the new run.
+      this.startRun(record, message ?? RESUME_MESSAGE, notifyOnExit);
       return this.spawnView(record);
     }
     throw new Error(`Cannot send a message while agent ${record.id} is ${record.status}`);
@@ -948,6 +991,7 @@ export class MiniSubagentManager {
       }
     } finally {
       record.status = "closed";
+      record.resumable = false;
       record.pendingTerminal = undefined;
       record.endedAt = this.now();
       record.currentRun = undefined;
@@ -1011,6 +1055,7 @@ export class MiniSubagentManager {
       context_usage: record.contextUsage ?? { tokens: null, context_window: 0, percent: null, compactions: record.compactions },
     };
     if (record.error) view.error = record.error;
+    if (record.resumable) view.resumable = true;
     this.addWorktreeFields(view, record);
     return view;
   }
@@ -1051,6 +1096,7 @@ export class MiniSubagentManager {
       elapsed_seconds: Math.round(((record.endedAt ?? this.now()) - record.createdAt) / 100) / 10,
     };
     if (record.error) view.error = record.error;
+    if (record.resumable) view.resumable = true;
     this.addWorktreeFields(view, record);
     return view;
   }

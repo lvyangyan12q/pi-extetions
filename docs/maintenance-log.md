@@ -10,7 +10,7 @@
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合）+ `extensions/mini-subagent`（4 工具 + `/agents` + `git worktree` 隔离）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板）；三者共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **234/234 通过**（17 个文件）；默认 8.3 短路径 `TEMP` 下同样全绿，无需规避 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合）+ `extensions/mini-subagent`（4 工具 + `/agents` + `git worktree` 隔离）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板）；三者共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **239/239 通过**（17 个文件）；默认 8.3 短路径 `TEMP` 下同样全绿，无需规避 |
 | 启用插件 | `modern-web-guidance`、`pi-web-access`、`@juicesharp/rpiv-todo`、`pi-sleep-agent`、`cc-safety-net` | 全部正常加载；`pi-subagents`（含 `pi-subagents/`、`missions/`）、`pi-deltabox`、`@plannotator/pi-extension` 及旧 `orca-*`/`jev.ts` 残留已清理移除 |
 | 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 11 个 1M 级模型：9 个 `1,000,000` 窗口设 `reserveTokens=820000`；2 个 `1,048,576` 窗口（`cc-switch-zhipu-glm/glm-5.3`、`glm-5.3-flash`）设 `reserveTokens=868576`；`keepRecentTokens=20000`。3 个 `codex`（272k/500k）模型保持默认 `16384/20000`。 | `SettingsManager` 解析 0 报错；11 个 1M 模型触发线均为 `> 180,000` tokens；残留 `contextMode` 段已删除 |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
@@ -28,6 +28,20 @@
 ---
 
 ## 二、更新记录日志
+
+### 2026-12-29 · `mini-subagent`：`max_turns` 实时调限 + 撞限保留会话原地续跑
+
+1. **预算上调**：`defaultMaxTurns` 20→60、硬上限 `maxTurns` 50→100（`agent_spawn` Schema 同步为 `1..100`）。
+2. **`agent_send` 扩展入参**：`message` 改为可选，新增 `max_turns?: number`（整数 `1..100`）；两者至少提供一个非空值。
+   - `running`：只传 `max_turns` 即实时调高上限——`turn_start` 每轮实时读 `record.maxTurns`，零中断、不重派、不入队；校验 `max_turns >= record.turns`（不传 `message` 时要求 `> record.turns`，否则提示已跑轮次并拒绝）；同时传 `message` 照常入有界队列（max 4）。
+   - `completed`：必须传 `message`，可选 `max_turns` 更新下一轮预算（场景 C）。
+   - `failed && resumable`（撞限暂停）：先 `slotConflict`，可选更新 `max_turns`，`message` 可省略（默认 `"Continue and complete the remaining work."`），`startRun` 复用原 `record.child` 会话与 worktree，`turns` 清零。
+3. **`finishRun` 保留会话**：仅当因管理器自发的 `max_turns` abort 停止（`maxTurnsExceeded && aborted`、`prompt()` 未抛错、未请求关闭）时不走 `completeTerminalCleanup`；状态保持 `failed`，新增 `resumable: true`，`error` 写明 `max_turns exceeded (N); session preserved — call agent_send to continue (optionally with a higher max_turns) or agent_close to discard`。终态立即释放并发槽；`agent_close` / `evictHistory()` / `shutdown()` 仍经 `performClose → cleanupChild` 销毁保留会话（零泄漏）。abort 伴随真实异常时在 `error` 中追加异常文本且不保留；其它失败路径不变（立即销毁、不可续跑）。`/agents list` 对可续跑条目追加 `resumable` 标记。
+4. **测试**（`mini-subagent` 32→37，合计 **239/239**，默认与原生 `TEMP` 均全绿）：
+   - `manager.test.ts` +4：运行中只传 `max_turns` 不中断并跑完超过旧上限的轮次（含非法值/压低拒绝、`message+max_turns` 入队、等于已跑轮次封顶）；撞限后 `failed`/`resumable`/`disposed === false`/槽释放，`agent_send({ max_turns })` 与显式 `message` 两种原地续跑复用同一 `session`，`completed` 仍要求 `message`；撞限后在 `agent_close`/历史淘汰/`shutdown` 三条路径均 `disposed === true`；普通异常 `failed` 与 abort 伴随异常均立即销毁且 `resumable` 不为 true、`agent_send` 拒绝。
+   - `runtime.test.ts` +1（**真实 `AgentSession`**）：测试内起本地 OpenAI 兼容 SSE 桩（前两次返回 `read` 工具调用、第三次挂起等 abort、续跑后返回文本），临时 `agentDir/models.json` 指向它，真实 `ModelRuntime`+`createAgentSession` 跑完整工具循环。验证：真实 `abort()` 后 `prompt()` 正常 resolve、最后一条消息 `stopReason: "aborted"`、`isStreaming === false`、工具表完整；`agent_send({ max_turns: 5 })` 不重派（同一 `session` 对象），续跑作为第 2 条 user 消息追加到同一对话并完成；运行中在 `isStreaming === true` 时调高上限，第 3 轮跑完（旧上限 2 会中止）、无请求被打断；`close all` 后两个真实会话各 dispose 一次。注：真实 loop 被 abort 的第 3 轮也会发 `turn_end`，因此 `turns` 为 3；abort 与第 3 个 HTTP 请求谁先发生是竞态，测试只断言“请求若发出必未完成”。
+   - `index.test.ts`：`agent_send` Schema 断言 `required === ["agent_id"]`、`max_turns` 为 `1..100` 整数、`message` 可选，描述含实时调限/可续跑说明。
+5. **文档**：`mini-subagent-design.md`（状态图新增 `failed --> running` 原地续跑、保留会话与实时生效规则、`agent_send` 新入参）、`governance-design.md` 第 6 条去掉“`pi-bot` 停用”旧注记（已挂载进本机 `settings.json`）、`README` 测试表（manager 20 / runtime 10 / 合计 239）。
 
 ### 2026-12-29 · 三扩展统一治理（`extensions/_shared/core` + `_shared/pi`）与缺陷修复
 
