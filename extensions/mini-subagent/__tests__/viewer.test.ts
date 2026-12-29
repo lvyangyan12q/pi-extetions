@@ -10,7 +10,7 @@ const { renderAgentWidget, widgetLine, transcriptLines, createAgentsViewerCompon
 
 function createFakeSession() {
   const listeners: Array<(event: any) => void> = [];
-  const pending: Array<() => void> = [];
+  const pending: Array<{ resolve: () => void; reject: (error: unknown) => void }> = [];
   const session: any = {
     state: { messages: [] as any[] },
     prompts: [] as string[],
@@ -23,14 +23,15 @@ function createFakeSession() {
       return () => listeners.splice(listeners.indexOf(listener), 1);
     },
     emit(event: any) { for (const listener of [...listeners]) listener(event); },
-    prompt(text: string) { session.prompts.push(text); return new Promise<void>((resolve) => pending.push(resolve)); },
+    prompt(text: string) { session.prompts.push(text); return new Promise<void>((resolve, reject) => pending.push({ resolve, reject })); },
     abort: async () => {},
     dispose() { session.disposed = true; },
     getContextUsage() { return session.usage; },
     complete(text = "done") {
       session.state.messages.push({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" });
-      pending.shift()?.();
+      pending.shift()?.resolve();
     },
+    fail(error: unknown) { pending.shift()?.reject(error); },
   };
   return session;
 }
@@ -336,6 +337,59 @@ test("overlay viewer switches tabs, scrolls with auto-follow, re-renders on live
   empty.handleInput(VIEWER_KEYS.escape);
   assert.deepEqual(results.at(-1), { agent_id: undefined });
   empty.dispose();
+});
+
+test("the viewer redacts secrets in error lines and binds a close confirmation to one agent_id", { timeout: 20000 }, async (t) => {
+  const h = createHarness();
+  t.after(() => h.manager.shutdown());
+  const settled = async (id: string, status: string) => waitFor(async () => (await h.manager.status({ agent_id: id })).status === status, 2000, `${id} ${status}`);
+
+  // A failed run's error reaches the screen only through redact().
+  const leaking = await h.spawnRunning("leaking");
+  leaking.session.fail(new Error("request failed: Authorization: Bearer abc.def-ghi (token=hunter2)"));
+  await settled(leaking.agent_id, "failed");
+  const failedViewer = createAgentsViewerComponent(h.manager, { focusId: leaking.agent_id });
+  const failedLines = failedViewer.render(100);
+  assert.match(failedLines[2] ?? "", /^error: .*Bearer \[redacted\]/);
+  assert.doesNotMatch(failedLines.join("\n"), /abc\.def|hunter2/);
+  failedViewer.dispose();
+
+  // Twelve finished agents fill the history (slots free up as each run completes); the first one is the eviction candidate.
+  const finished = [leaking];
+  for (let index = 1; index < 12; index++) {
+    const agent = await h.spawnRunning(`filler-${index}`);
+    agent.session.complete("done");
+    await settled(agent.agent_id, "completed");
+    finished.push(agent);
+  }
+  const victim = finished[0];
+  const viewer = createAgentsViewerComponent(h.manager, { focusId: victim.agent_id, throttleMs: 10 });
+  t.after(() => viewer.dispose());
+  viewer.handleInput("k");
+  assert.equal(viewer.render(80).at(-1), `Close ${victim.agent_id}? (y/n)`);
+
+  // The confirmed agent is evicted by the 13th spawn while the prompt is up: the confirmation cancels itself and y closes nothing.
+  const newcomer = await h.spawnRunning("newcomer");
+  await waitFor(() => !(h.manager.snapshot().agents ?? []).some((agent: any) => agent.agent_id === victim.agent_id), 2000, "victim evicted");
+  await delay(60);
+  assert.match(viewer.render(80).at(-1) ?? "", /^Tab\/←→ switch/, "confirmation cancelled once its target disappeared");
+  viewer.handleInput("y");
+  await delay(60);
+  const afterY = (await h.manager.status({})).agents as Array<{ agent_id: string; status: string }>;
+  assert.equal(afterY.length, 12);
+  assert.ok(afterY.every((agent) => agent.status !== "closed"), "y after the eviction closed no agent");
+  assert.ok(afterY.some((agent) => agent.agent_id === newcomer.agent_id && agent.status === "running"), "the new selection is untouched");
+
+  // While the target is alive the confirmation survives unrelated events, and y closes exactly that agent.
+  viewer.handleInput("k");
+  const bound = viewer.render(80).at(-1)!;
+  assert.match(bound, /^Close agent-/);
+  const boundId = bound.slice("Close ".length, -"? (y/n)".length);
+  newcomer.session.emit({ type: "message_update", message: {}, assistantMessageEvent: { type: "text_delta", delta: "x" } });
+  await delay(60);
+  assert.equal(viewer.render(80).at(-1), bound, "unrelated events keep the confirmation");
+  viewer.handleInput("y");
+  await settled(boundId, "closed");
 });
 
 test("transcript lines render every entry kind and the log/diff tails within the width", () => {

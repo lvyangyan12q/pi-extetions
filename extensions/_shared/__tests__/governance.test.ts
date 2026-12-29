@@ -194,6 +194,18 @@ test("RetryGuard trips on identical consecutive failures, sooner for slow or tim
   assert.equal(normalizeCommandKey("bash", "  npm   test \n --silent\t"), "bash:npm test --silent");
   assert.equal(normalizeCommandKey("powershell", "mvn test"), "powershell:mvn test", "the shell is part of the key");
   assert.equal(normalizeCommandKey("bash", "   "), "bash:", "an empty command still yields a stable key");
+  // Whitespace inside quotes is part of the argument and stays verbatim; only bare whitespace collapses.
+  assert.equal(normalizeCommandKey("bash", 'git  commit -m "fix  the   bug"  --no-verify'), 'bash:git commit -m "fix  the   bug" --no-verify');
+  assert.equal(normalizeCommandKey("bash", "echo 'a\t b'   c"), "bash:echo 'a\t b' c");
+  assert.equal(normalizeCommandKey("bash", 'say "a \\"  b"'), 'bash:say "a \\"  b"', "an escaped quote does not end the quoted span");
+  assert.notEqual(normalizeCommandKey("bash", 'grep "a  b" f'), normalizeCommandKey("bash", 'grep "a b" f'), "different quoted arguments stay different keys");
+  assert.notEqual(
+    normalizeCommandKey("powershell", 'Write-Output "a `"  b"'),
+    normalizeCommandKey("powershell", 'Write-Output "a `" b"'),
+    "PowerShell backtick-escaped quotes keep inner spaces distinct",
+  );
+  // The check result is a discriminated union: the blocked shape carries exactly count/threshold/errorSignature.
+  assert.match(fs.readFileSync(path.join(sharedDir, "core/retry-guard.ts"), "utf8"), /export type RetryCheck =\s*\| \{ blocked: false \}\s*\| \{ blocked: true; count: number; threshold: number; errorSignature: string \};/, "Extract<RetryCheck, { blocked: true }> must narrow, not collapse to never");
 
   assert.equal(extractErrorSignature(""), "");
   assert.equal(extractErrorSignature(undefined), "");
@@ -303,6 +315,32 @@ test("diagnostics redact secrets and commands, keep the [extension:rule] prefix,
   assert.equal(history[0], "[shell-guard:scan] blocked 6");
   assert.equal(history.at(-1), "[mini-subagent:poll_break] already formatted", "prefix is not doubled");
   assert.match(buffer.summary(), /^本会话阻断\/熔断 36 次，最近一次 \[mini-subagent:poll_break\] already formatted$/);
+});
+
+test("diagnostics redact Bearer tokens after any auth scheme and whole multi-line command blocks", () => {
+  // Bearer <token> goes first, then `Authorization: Bearer ...` keeps its scheme but never the token; quotes stay paired.
+  assert.equal(diagnostics.redact("Authorization: Bearer abc.def"), "Authorization: Bearer [redacted]");
+  assert.equal(diagnostics.redact('curl -H "Authorization: Bearer sk-abc.def" https://x/v1'), 'curl -H "Authorization: Bearer [redacted]" https://x/v1');
+  assert.equal(diagnostics.redact("authorization=Basic dXNlcjpwYXNz"), "authorization=Basic [redacted]");
+  assert.equal(diagnostics.redact("Bearer eyJhbGciOi.abc.def-ghi"), "Bearer [redacted]");
+  assert.equal(diagnostics.redact("Bearer token-abc123"), "Bearer [redacted]", "token-prefixed values are still secrets");
+  assert.equal(diagnostics.redact("password='abc123"), "password=[redacted]", "unclosed single-quoted secret is redacted");
+  assert.equal(diagnostics.redact('password="abc123'), "password=[redacted]", "unclosed double-quoted secret is redacted");
+  assert.equal(diagnostics.redact("use a Bearer token in the header"), "use a Bearer token in the header", "prose survives");
+  assert.equal(diagnostics.redact("-H \"X-Api-Key: abc\" -H \"Authorization: Bearer a.b.c\""), "-H \"X-Api-Key: [redacted]\" -H \"Authorization: Bearer [redacted]\"");
+
+  // Command blocks swallow their continuation lines (indented, after \\ | && ||, open quote, or heredoc); later prose survives.
+  assert.equal(diagnostics.redact("command: npm install\nSECRET=abc second line\nthird line"), "[redacted] SECRET=[redacted] second line third line");
+  assert.equal(diagnostics.redact("command: npm test\nExit code 1"), "[redacted] Exit code 1");
+  assert.equal(diagnostics.redact("argv: --verbose\n  --secret=abc\nnext: yaml"), "[redacted] next: yaml");
+  assert.equal(diagnostics.redact("cmd: echo a &&\n  echo b\ndone"), "[redacted] done");
+  assert.equal(diagnostics.redact("cmd: bash -c 'echo a\necho b'\nexit 1"), "[redacted] exit 1");
+  assert.equal(diagnostics.redact("cmd: echo \"a\nb\"\nexit 2"), "[redacted] exit 2");
+  assert.equal(diagnostics.redact("command: echo \"don't fail\"\nnext line survives"), "[redacted] next line survives", "apostrophe inside double quotes does not leave the block open");
+  assert.equal(diagnostics.redact("command: cat <<EOF\nabc123\nEOF\nafter heredoc"), "[redacted] after heredoc", "heredoc body is redacted");
+  assert.equal(diagnostics.redact("command: cat <<'EOF'\nabc123\nEOF\nafter quoted heredoc"), "[redacted] after quoted heredoc", "quoted heredoc body is redacted");
+  assert.equal(diagnostics.redact("command: ls\n\nnot indented after blank"), "[redacted] not indented after blank");
+  assert.equal(diagnostics.redact("before\r\ncommand: dir /s\r\nafter"), "before [redacted] after");
 });
 
 // ---------------------------------------------------------- prompt-section
@@ -437,7 +475,7 @@ test("_shared/core depends only on Node builtins and itself; _shared/pi imports 
 });
 
 test("extensions never import a sibling extension, and shell-guard's rules stay plugin-agnostic", () => {
-  const names = ["shell-guard", "mini-subagent", "pi-bot"];
+  const names = ["shell-guard", "mini-subagent", "pi-bot", "context-trim"];
   for (const name of names) {
     for (const file of sourceFiles(path.join(extensionsDir, name))) {
       const source = fs.readFileSync(file, "utf8");

@@ -2552,6 +2552,52 @@ test("discoverIdentity requires matching live terminal_id, skips starting-with-t
   assert.equal(labelIdentity.mode, "readonly");
 });
 
+test("discoverIdentity matches instance_id both ways: a labelled terminal with an instance-less record fails closed", async (t) => {
+  const root = setupTempBotRoot(t, "pi-bot-instance-guard-");
+  const cwd = path.join(root, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  const store = new BotStore({ root });
+  store.ensureLayout("default");
+  const writeBot = (extra: Record<string, unknown>) =>
+    store.writeTeam("default", makeTeam("default", root, cwd, { bots: { coder: makeBot("coder", "default", cwd, { terminal_id: "term_1", status: "live", mode: "edit", ...extra }) } }));
+  const hcMock = createHcMock();
+  hcMock.state.terminals.set("term_1", {
+    address: "term_1",
+    state: "live",
+    status: { app: "pi", state: "idle" },
+    labels: { pi_bot_managed: "true", pi_bot_team: "default", pi_bot_name: "coder", pi_bot_instance: "inst-1" },
+  });
+  const env = { HC_TERMINAL_ID: "term_1", HC_TERMINAL_SOCKET: "mock-socket" };
+  const discover = async () => {
+    const manager = new PiBotManager({
+      store,
+      hc: new HcClient({ env, runner: hcMock.runner }),
+      herdrApp: new HerdrAppClient({ runner: createHerdrMock().runner }),
+      env,
+      cwd,
+      identity: null,
+      identityRetryDelayMs: 1,
+      identityRetryAttempts: 1,
+    });
+    const identity = await manager.discoverIdentity();
+    return { verified: identity.kind === "worker" ? identity.verified : null, instance: identity.kind === "worker" ? identity.instance_id : null };
+  };
+
+  // An edit record without instance_id used to pass any labelled terminal: now it fails closed.
+  writeBot({});
+  assert.deepEqual(await discover(), { verified: false, instance: "inst-1" });
+  writeBot({ instance_id: "inst-2" });
+  assert.equal((await discover()).verified, false, "instance mismatch");
+  writeBot({ instance_id: "inst-1" });
+  assert.equal((await discover()).verified, true, "exact instance match");
+
+  // A record with an instance but an unlabelled terminal stays unverified; both absent keeps the legacy behaviour.
+  hcMock.state.terminals.set("term_1", { ...hcMock.state.terminals.get("term_1")!, labels: { pi_bot_managed: "true", pi_bot_team: "default", pi_bot_name: "coder" } });
+  assert.equal((await discover()).verified, false, "record instance without terminal label");
+  writeBot({ instance_id: null });
+  assert.equal((await discover()).verified, true, "no instance on either side");
+});
+
 test("startBot rejects late completion when closeTeam runs while hc.run is pending", async (t) => {
   const f = await startCoordinatorFixture(t);
   f.hcMock.state.runBehavior = async () => {

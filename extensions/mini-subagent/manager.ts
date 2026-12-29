@@ -239,6 +239,8 @@ interface AgentRecord {
   maxTurns: number;
   timeoutSeconds: number;
   notifyOnExit: boolean;
+  /** The parent muted this run on purpose (notify_on_exit: false); the poll breaker must not re-arm it. */
+  mutedExplicitly: boolean;
   createdAt: number;
   startedAt?: number;
   endedAt?: number;
@@ -498,6 +500,7 @@ export class MiniSubagentManager {
       maxTurns,
       timeoutSeconds,
       notifyOnExit: params.notify_on_exit ?? true,
+      mutedExplicitly: params.notify_on_exit === false,
       createdAt: this.now(),
       status: "starting",
       resumable: false,
@@ -747,6 +750,7 @@ export class MiniSubagentManager {
     };
     record.currentRun = run;
     record.notifyOnExit = notifyOnExit;
+    record.mutedExplicitly = !notifyOnExit;
     record.lastPoll = undefined;
     record.lastRunToken = token;
     record.status = "running";
@@ -943,12 +947,13 @@ export class MiniSubagentManager {
     return { fingerprint, progressed };
   }
 
+  /** Second read for the circuit breaker. `unchanged` trips the breaker even for an explicitly muted run; only an un-muted run gets auto-wake re-armed. */
   pollSnapshot(params: StatusParams & { agent_id: string }, armIfUnchanged?: string) {
     const record = this.getRecord(params.agent_id);
-    const armed = armIfUnchanged !== undefined && !record.closeRequested && isActive(record.status) &&
+    const unchanged = armIfUnchanged !== undefined && !record.closeRequested && isActive(record.status) &&
       this.progress(record) === armIfUnchanged;
-    if (armed) record.notifyOnExit = true;
-    return { armed, status: this.fullStatusView(record, params) };
+    if (unchanged && !record.mutedExplicitly) record.notifyOnExit = true;
+    return { unchanged, wakeArmed: record.notifyOnExit, status: this.fullStatusView(record, params) };
   }
 
   async status(params: StatusParams, signal?: AbortSignal, untilProgress?: string) {
@@ -963,9 +968,20 @@ export class MiniSubagentManager {
     const waitMs = params.wait_ms ?? 0;
     if (waitMs > 0) await this.waitForRecord(record, waitMs, signal, untilProgress);
     // Reading a finished run by id counts as consuming it: a receipt still in flight must not wake the parent again.
-    if (isTerminal(record.status)) record.consumedRunTokens.add(record.lastRunToken);
+    // Marked synchronously when the wait returns (ahead of the queued receipt) so a waiting caller suppresses the
+    // duplicate wake-up; if a newer run starts during the worktree await, undo the speculative mark so consumption
+    // strictly matches the snapshot actually returned below.
+    const preTerminal = isTerminal(record.status)
+      ? { token: record.lastRunToken, alreadyConsumed: record.consumedRunTokens.has(record.lastRunToken) }
+      : undefined;
+    if (preTerminal) record.consumedRunTokens.add(preTerminal.token);
     if (record.status !== "starting") await this.refreshWorktreeInfoOnce(record);
-    return this.fullStatusView(record, params);
+    if (preTerminal && !preTerminal.alreadyConsumed && (record.lastRunToken !== preTerminal.token || !isTerminal(record.status))) {
+      record.consumedRunTokens.delete(preTerminal.token);
+    }
+    const view = this.fullStatusView(record, params);
+    if (isTerminal(record.status)) record.consumedRunTokens.add(record.lastRunToken);
+    return view;
   }
 
   private async refreshWorktreeInfoOnce(record: AgentRecord) {
@@ -1039,25 +1055,29 @@ export class MiniSubagentManager {
     }
     const record = this.getRecord(params.agent_id);
     if (record.status === "running") {
-      // Live mute/unmute of the current run; takes effect immediately without interrupting it.
+      // Validate everything first, then commit: a rejected call leaves notify/mute/budget/queue untouched.
+      if (record.currentRun?.maxTurnsExceeded || record.currentRun?.aborted) {
+        throw new Error(`Agent ${record.id} is pausing after exceeding max_turns; wait for status failed (resumable: true) and call agent_send again to continue in place`);
+      }
+      if (maxTurns !== undefined && (maxTurns < record.turns || (!message && maxTurns <= record.turns))) {
+        throw new Error(`max_turns must exceed the ${record.turns} turns already run (got ${maxTurns})`);
+      }
+      if (message && record.queue.length >= MINI_SUBAGENT_LIMITS.maxQueuedMessages) {
+        throw new Error(`Queued message limit reached (max ${MINI_SUBAGENT_LIMITS.maxQueuedMessages})`);
+      }
+      // Live mute/unmute of the current run; takes effect immediately without interrupting it. An explicit
+      // toggle wins over the poll breaker's re-arming until the next run starts.
       if (muteToggle !== undefined) {
         record.notifyOnExit = muteToggle;
+        record.mutedExplicitly = muteToggle === false;
         this.changed(record);
       }
       // Live budget change: the next turn_start reads record.maxTurns, so no interrupt or re-dispatch is needed.
       if (maxTurns !== undefined) {
-        if (maxTurns < record.turns || (!message && maxTurns <= record.turns)) {
-          throw new Error(`max_turns must exceed the ${record.turns} turns already run (got ${maxTurns})`);
-        }
         record.maxTurns = maxTurns;
         this.notifyListeners();
       }
-      if (message) {
-        if (record.queue.length >= MINI_SUBAGENT_LIMITS.maxQueuedMessages) {
-          throw new Error(`Queued message limit reached (max ${MINI_SUBAGENT_LIMITS.maxQueuedMessages})`);
-        }
-        record.queue.push({ message, notifyOnExit: muteToggle ?? true });
-      }
+      if (message) record.queue.push({ message, notifyOnExit: muteToggle ?? true });
       return this.spawnView(record);
     }
     const resumable = record.status === "completed" || (record.status === "failed" && record.resumable === true);

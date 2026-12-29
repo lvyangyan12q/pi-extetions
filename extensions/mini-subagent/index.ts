@@ -160,7 +160,9 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
   // Receipts finished while the parent is still streaming are held until agent_end and then dropped if the
   // parent already read that run by id (consumedRunTokens) or closed the agent. A receipt arriving while the
   // parent is idle wakes it immediately. Pi delivers a followUp queued from an agent_end handler as a continuation.
+  // Keyed by agent and run token: two finished runs of one agent never overwrite each other.
   const pendingReceipts = new Map<string, FollowUpSummary>();
+  const receiptKey = (summary: FollowUpSummary) => `${summary.agent_id}:${summary.run_token}`;
   let parentStreaming = false;
   const releaseReceipt = (summary: FollowUpSummary) => {
     if (manager?.receiptConsumed(summary.agent_id, summary.run_token)) return;
@@ -232,7 +234,7 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
         ...options,
         onEditConflict: (message, callId) => governance(uiCtx).diagnostics.record(STATUS_KEY, "edit_conflict", message, callId),
         sendFollowUp: (summary) => {
-          if (parentStreaming) pendingReceipts.set(summary.agent_id, summary);
+          if (parentStreaming) pendingReceipts.set(receiptKey(summary), summary);
           else releaseReceipt(summary);
         },
         onActiveCountChange: (count) => setStatus(count),
@@ -321,13 +323,16 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
         const result = await instance.status(params, signal, poll.fingerprint);
         if (decision === "ok") return toolResult(result);
       }
-      // Recheck after a brief wait. Never promise a wake for a finished or replaced run.
-      const { armed, status } = instance.pollSnapshot(target, poll.fingerprint);
-      if (!armed) return toolResult(status);
+      // Recheck after a brief wait. The breaker trips on no progress even for a muted run; the guidance must not
+      // promise a wake-up the parent explicitly turned off.
+      const { unchanged, wakeArmed, status } = instance.pollSnapshot(target, poll.fingerprint);
+      if (!unchanged) return toolResult(status);
       const stopped = decision === "break";
       const rule = stopped ? "poll_break" : "poll_warn";
-      const message = `agent_status ${id} has made no progress. ${stopped ? "Circuit breaker stopped this check" : "Repeated checks will be stopped"}. ` +
-        "Auto-wake is enabled. End your turn when idle and wait for notification. Do not sleep or poll again.";
+      const head = `agent_status ${id} has made no progress. ${stopped ? "Circuit breaker stopped this check" : "Repeated checks will be stopped"}. `;
+      const message = wakeArmed
+        ? head + "Auto-wake is enabled. End your turn when idle and wait for notification. Do not sleep or poll again."
+        : head + "Auto-wake is muted for this run (notify_on_exit: false). Do not tight-poll: call agent_send with notify_on_exit: true to re-arm auto-wake before waiting, or check again only after other work makes progress.";
       if (stopped) diagnostics.record(STATUS_KEY, rule, message, callId);
       return toolResult({ ...status, warning: formatDiagnostic(STATUS_KEY, rule, message), circuit_breaker: stopped }, stopped);
     },

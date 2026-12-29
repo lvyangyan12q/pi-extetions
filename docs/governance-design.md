@@ -33,6 +33,7 @@ extensions/_shared/
 - 扩展之间**互不 import**；`shell-guard/scope-guard.ts` 与 `guard-only.ts` 不得出现其他扩展的工具名（`grep` 可校验）。
 - 以上约束由 [`governance.test.ts`](../extensions/_shared/__tests__/governance.test.ts) 的静态检查固化：违反即测试失败。
 - **子集加载**：三个扩展可任意组合加载；`governance.test.ts` 同时验证三扩展同进程注册时共享同一份会话账本。
+- **`context-trim`（第四个扩展，2026-12-29）** 只消费 `_shared/core/utf8.ts`（`clipUtf8Head` / `clipUtf8Tail` / `utf8ByteLength`），不挂治理账本（无轮询/重试/诊断）；“扩展互不 import”静态检查名单已纳入，四扩展离线冷加载 0 报错。
 
 **共享状态注册表**（`pi/governance.ts`）：`registerGovernance(pi)` 返回按 `sessionId` 取状态的访问器，注册表挂在 `globalThis[Symbol.for("my-pi-extensions.governance.v1")]`，因此 ESM 与 jiti 双重求值同一文件也只会有一个实例。状态在 `session_shutdown` 时删除；访问会懒创建状态，所以 shutdown 后不要再访问。每个会话持有一份 `PollGuard`、一份 `RetryGuard` 与一份 `DiagnosticBuffer`。
 
@@ -68,7 +69,7 @@ extensions/_shared/
 
 模型对同一条失败命令“原样重跑”会烧掉整回合预算。治理把“失败是否在变化”变成可判定的事实，与领域、语言、工具链无关：
 
-- **命令键** `normalizeCommandKey(shell, command)`：`<shell>:<去首尾空白、折叠连续空白的命令>`，PowerShell 与 Bash 分开记账。
+- **命令键** `normalizeCommandKey(shell, command)`：`<shell>:<去首尾空白、折叠引号外连续空白的命令>`（单/双引号内的空白原样保留，双引号内的 `\"` 不结束引号），PowerShell 与 Bash 分开记账。
 - **错误签名** `extractErrorSignature(text)`：取结果文本中第一条像错误的行（error/exception/fatal/failed/timed out/ENOENT/EACCES/cannot/unknown/missing/not found/panic/abort…，忽略大小写），否则取第一行；把时间戳、时钟、时长、PID、十六进制地址、`file:line[:col]`、`line N`、**目录前缀**（保留文件名，临时目录差异不再制造“新错误”）替换为占位符，再经 `redact()` 脱敏并截到 160 字符。同一根因跨次运行得到同一签名。
 - **`RetryGuard`**（`recordFailure / check / recordSuccess / reset`，最多跟踪 64 条命令，按最久未失败淘汰）：
 
@@ -120,7 +121,7 @@ extensions/_shared/
 ## 5. 诊断格式与已知限制
 
 - 行内格式固定为 `[<扩展>:<规则>] <消息>`，例如 `[shell-guard:sync-sleep] …`、`[mini-subagent:edit_conflict] …`、`[pi-bot:poll-break] …`。`tool_call` 的 `block.reason`、`/shell-guard`、`/agents`、`/bot status` 共用同一格式；`[shell-guard:<rule>]` 正则保持兼容。
-- 消息经 `redact()`：删除 `command:`/`cmd:`/`argv:`/`env:` 之后的全部内容，遮蔽 Bearer/token/key/secret/password/API_KEY 赋值与 `sk-`/`ghp_` 前缀，折叠空白，默认 360 字节封顶加 `…`。
+- 消息经 `redact()`：删除 `command:`/`cmd:`/`argv:`/`env:` 之后的**整个命令块**（本行余下内容 + 缩进续行、`\\`/`|`/`&&`/`||` 续行、引号未闭合的后续行；之后的普通文本保留），先遮蔽独立 `Bearer|Basic <token>` 再遮蔽 `Authorization: Bearer <token>`（scheme 保留、token 必不残留）与 token/key/secret/password/API_KEY 赋值（引号成对保留）及 `sk-`/`ghp_` 前缀，折叠空白，默认 360 字节封顶加 `…`。
 - `DiagnosticBuffer` 每会话一个，30 条环形缓冲，计数在旧条目轮换后仍保留；`/shell-guard` 与 `/agents` 底部显示 `本会话阻断/熔断 N 次，最近一次 …`。probe 合成调用不计入。
 
 **已知限制**

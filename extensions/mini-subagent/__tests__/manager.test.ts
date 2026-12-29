@@ -1114,3 +1114,122 @@ test("agent_send mutes and re-arms a running agent live; reading or closing a fi
   assert.equal((await h.manager.status({ agent_id: takenOver.agent_id })).notify_on_exit, false);
 });
 
+test("an explicit mute survives the breaker's re-arm, status marks the receipt it returns, and agent_send validates before committing", { timeout: 15000 }, async (t) => {
+  const h = createHarness();
+  t.after(() => h.manager.shutdown());
+  const settled = async (manager: any, agentId: string, status: string) =>
+    waitFor(async () => (await manager.status({ agent_id: agentId })).status === status, 2000, `${agentId} ${status}`);
+
+  // Explicit mute at spawn: the breaker sees "unchanged" but must not re-arm; an explicit re-arm lifts the mute.
+  const muted = h.manager.spawn({ role: "muted", prompt: "run", notify_on_exit: false }, h.parent);
+  await waitFor(() => h.sessions[0]?.prompts.length === 1, 2000, "muted prompt");
+  await settled(h.manager, muted.agent_id, "running");
+  const poll = (manager: any, agentId: string) => {
+    const fingerprint = manager.beginPoll(agentId)!.fingerprint;
+    const snapshot = manager.pollSnapshot({ agent_id: agentId }, fingerprint);
+    return { unchanged: snapshot.unchanged, wakeArmed: snapshot.wakeArmed, notify: snapshot.status.notify_on_exit };
+  };
+  assert.deepEqual(poll(h.manager, muted.agent_id), { unchanged: true, wakeArmed: false, notify: false }, "explicitly muted: unchanged, not re-armed");
+  await h.manager.send({ agent_id: muted.agent_id, notify_on_exit: true });
+  assert.deepEqual(poll(h.manager, muted.agent_id), { unchanged: true, wakeArmed: true, notify: true }, "explicit re-arm wins over the mute");
+  await h.manager.send({ agent_id: muted.agent_id, notify_on_exit: false });
+  assert.deepEqual(poll(h.manager, muted.agent_id), { unchanged: true, wakeArmed: false, notify: false });
+  // The mute belongs to one run: the next run starts armed by default and the breaker may re-arm it again.
+  h.sessions[0].complete("muted result");
+  await settled(h.manager, muted.agent_id, "completed");
+  assert.equal((await h.manager.send({ agent_id: muted.agent_id, message: "again" })).notify_on_exit, true);
+  await waitFor(() => h.sessions[0].prompts.length === 2, 2000, "second prompt");
+  assert.deepEqual(poll(h.manager, muted.agent_id), { unchanged: true, wakeArmed: true, notify: true });
+  h.sessions[0].complete("second result");
+  await settled(h.manager, muted.agent_id, "completed");
+
+  // A run finishing while status() awaits the worktree refresh is returned as finished and its receipt is consumed.
+  let gate: Promise<void> | undefined;
+  const gated = createHarness({
+    inspectWorktree: async (wtPath: string) => {
+      if (gate) await gate;
+      return createFakeWorktree(wtPath);
+    },
+  });
+  t.after(() => gated.manager.shutdown());
+  const wt = gated.manager.spawn({ role: "wt", prompt: "run", mode: "edit", isolation: "worktree", notify_on_exit: true }, gated.parent);
+  await waitFor(() => gated.sessions[0]?.prompts.length === 1, 2000, "worktree prompt");
+  await settled(gated.manager, wt.agent_id, "running");
+  let open!: () => void;
+  gate = new Promise<void>((resolve) => { open = resolve; });
+  const pendingStatus = gated.manager.status({ agent_id: wt.agent_id });
+  await waitFor(() => gated.calls.inspect.length >= 2, 2000, "refresh started");
+  gated.sessions[0].complete("wt result");
+  await waitFor(() => gated.sessions[0].state.messages.length === 1, 2000, "finished during the refresh");
+  open();
+  gate = undefined;
+  const lateView = await pendingStatus;
+  assert.equal(lateView.status, "completed", "the snapshot reflects the finished run");
+  assert.equal(gated.manager.receiptConsumed(wt.agent_id, 1), true, "and that run's receipt is consumed with it");
+
+  // If a newer run starts while status() awaits the worktree refresh, the returned snapshot is the new running
+  // run and the previous completed run's receipt must NOT be marked consumed.
+  let gate2: Promise<void> | undefined;
+  const replaced = createHarness({
+    inspectWorktree: async (wtPath: string) => {
+      if (gate2) await gate2;
+      return createFakeWorktree(wtPath);
+    },
+  });
+  t.after(() => replaced.manager.shutdown());
+  const wt2 = replaced.manager.spawn({ role: "wt2", prompt: "run1", mode: "edit", isolation: "worktree", notify_on_exit: true }, replaced.parent);
+  await waitFor(() => replaced.sessions[0]?.prompts.length === 1, 2000, "wt2 run 1 prompt");
+  await settled(replaced.manager, wt2.agent_id, "running");
+  replaced.sessions[0].complete("run1 done");
+  await waitFor(() => replaced.sessions[0].state.messages.length === 1, 2000, "wt2 run 1 finished");
+  await waitFor(() => replaced.notifications.length === 1, 2000, "run 1 notification delivered");
+  assert.equal(replaced.manager.receiptConsumed(wt2.agent_id, 1), false, "run 1 not yet consumed");
+  let open2!: () => void;
+  gate2 = new Promise<void>((resolve) => { open2 = resolve; });
+  const racingStatus = replaced.manager.status({ agent_id: wt2.agent_id });
+  await waitFor(() => replaced.calls.inspect.length >= 2, 2000, "wt2 refresh started");
+  await replaced.manager.send({ agent_id: wt2.agent_id, message: "run2" });
+  await waitFor(() => replaced.sessions[0].prompts.length === 2, 2000, "wt2 run 2 started during refresh");
+  open2();
+  gate2 = undefined;
+  const view2 = await racingStatus;
+  assert.equal(view2.status, "running", "snapshot belongs to run 2");
+  assert.equal(replaced.manager.receiptConsumed(wt2.agent_id, 1), false, "run 1 receipt was NOT consumed because run 1 snapshot was not returned");
+
+  // send() validates every precondition before committing any of notify/mute/budget/queue.
+  const atomic = createHarness();
+  t.after(() => atomic.manager.shutdown());
+  const busy = atomic.manager.spawn({ role: "busy", prompt: "run", max_turns: 3, notify_on_exit: true }, atomic.parent);
+  await waitFor(() => atomic.sessions[0]?.prompts.length === 1, 2000, "busy prompt");
+  await settled(atomic.manager, busy.agent_id, "running");
+  atomic.sessions[0].emit({ type: "turn_start" });
+  atomic.sessions[0].emit({ type: "turn_end" });
+  const state = async () => {
+    const view = await atomic.manager.status({ agent_id: busy.agent_id });
+    return { notify: view.notify_on_exit, max: view.max_turns, queued: view.queued_messages };
+  };
+  await assert.rejects(atomic.manager.send({ agent_id: busy.agent_id, max_turns: 1, notify_on_exit: false }), /max_turns must exceed the 1 turns/);
+  assert.deepEqual(await state(), { notify: true, max: 3, queued: 0 }, "a rejected call changed nothing");
+  assert.equal((await atomic.manager.send({ agent_id: busy.agent_id, message: "q0", max_turns: 2, notify_on_exit: false })).status, "running");
+  for (let index = 1; index < MINI_SUBAGENT_LIMITS.maxQueuedMessages; index++) await atomic.manager.send({ agent_id: busy.agent_id, message: `q${index}` });
+  assert.deepEqual(await state(), { notify: false, max: 2, queued: 4 });
+  await assert.rejects(atomic.manager.send({ agent_id: busy.agent_id, message: "overflow", max_turns: 3, notify_on_exit: true }), /Queued message limit reached/);
+  assert.deepEqual(await state(), { notify: false, max: 2, queued: 4 }, "overflow rejected without applying the budget or the toggle");
+
+  // A run that is already pausing on max_turns rejects a live raise (and anything else) until it is resumable.
+  const pausing = createHarness();
+  t.after(() => pausing.manager.shutdown());
+  const limited = pausing.manager.spawn({ role: "limited", prompt: "loop", max_turns: 1, notify_on_exit: false }, pausing.parent);
+  await waitFor(() => pausing.sessions[0]?.prompts.length === 1, 2000, "limited prompt");
+  pausing.sessions[0].emit({ type: "turn_start" });
+  pausing.sessions[0].emit({ type: "turn_end" });
+  pausing.sessions[0].emit({ type: "turn_start" });
+  await assert.rejects(pausing.manager.send({ agent_id: limited.agent_id, max_turns: 5, notify_on_exit: true }), /is pausing after exceeding max_turns; wait for status failed \(resumable: true\)/);
+  await assert.rejects(pausing.manager.send({ agent_id: limited.agent_id, message: "late" }), /is pausing after exceeding max_turns/);
+  assert.equal((await pausing.manager.status({ agent_id: limited.agent_id })).notify_on_exit, false, "the rejected toggle did not apply");
+  await waitFor(() => pausing.sessions[0].aborts >= 1, 2000, "abort");
+  pausing.sessions[0].complete("partial");
+  await waitFor(async () => (await pausing.manager.status({ agent_id: limited.agent_id })).resumable === true, 2000, "paused");
+  await pausing.manager.send({ agent_id: limited.agent_id, max_turns: 2 });
+  await waitFor(() => pausing.sessions[0].prompts.length === 2, 2000, "resumed in place");
+});

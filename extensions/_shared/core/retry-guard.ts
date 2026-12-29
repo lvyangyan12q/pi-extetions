@@ -9,9 +9,38 @@ export const RETRY_LIMITS = {
   maxTrackedCommands: 64,
 } as const;
 
-/** Trim + collapse whitespace so the same command typed twice shares one fingerprint. */
+/**
+ * Trim + collapse whitespace outside quotes so the same command typed twice shares one fingerprint while
+ * quoted arguments (which may carry meaningful spaces) stay verbatim.
+ */
 export function normalizeCommandKey(shell: string, command: string): string {
-  return `${shell}:${String(command ?? "").trim().replace(/\s+/g, " ")}`;
+  const text = String(command ?? "");
+  const doubleQuoteEscape = shell === "powershell" ? "`" : "\\";
+  let out = "";
+  let quote: string | undefined;
+  let pendingSpace = false;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (quote) {
+      out += char;
+      if (quote === '"' && char === doubleQuoteEscape && index + 1 < text.length) out += text[++index];
+      else if (char === quote) quote = undefined;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      if (pendingSpace && out) out += " ";
+      pendingSpace = false;
+      quote = char;
+      out += char;
+    } else if (/\s/.test(char)) {
+      pendingSpace = out.length > 0;
+    } else {
+      if (pendingSpace) out += " ";
+      pendingSpace = false;
+      out += char;
+    }
+  }
+  return `${shell}:${out}`;
 }
 
 const ERROR_LINE_PATTERN = /\b(?:errors?|exception|fatal|fail(?:ed|ure|s)?|timed?\s?out|timeout|enoent|eacces|eprem|enotdir|emfile|cannot|can't|unable|unknown|missing|not found|no such file|denied|refused|panic|abort(?:ed|s)?)\b/i;
@@ -46,12 +75,10 @@ export function extractErrorSignature(text: unknown): string {
   return redact(normalized, RETRY_LIMITS.signatureChars);
 }
 
-export interface RetryCheck {
-  blocked: boolean;
-  count?: number;
-  threshold?: number;
-  errorSignature?: string;
-}
+/** Discriminated union so `Extract<RetryCheck, { blocked: true }>` narrows to the blocked shape. */
+export type RetryCheck =
+  | { blocked: false }
+  | { blocked: true; count: number; threshold: number; errorSignature: string };
 
 interface FailureRecord {
   signature: string;

@@ -2,6 +2,7 @@
 // Pure Component protocol (render(width) / handleInput / invalidate / dispose); no timers except a
 // short throttle that only exists while manager events arrive and is cleared on dispose.
 import { clipDisplayWidth, displayWidth, stripControlSequences } from "../_shared/core/display.ts";
+import { redact } from "../_shared/core/diagnostics.ts";
 import type { MiniSubagentManager, TranscriptEntry } from "./manager.ts";
 
 const ACTIVE_STATUSES: ReadonlySet<string> = new Set(["starting", "running", "closing"]);
@@ -132,7 +133,8 @@ export function createAgentsViewerComponent(manager: MiniSubagentManager, option
   let selectedId: string | undefined = options.focusId || undefined;
   let scroll = 0;
   let follow = true;
-  let confirmClose = false;
+  /** The agent a pending y/n confirmation is bound to; never the "current selection" at y-time. */
+  let confirmCloseId: string | undefined;
   let disposed = false;
   let version = 0;
   let cache: { width: number; version: number; lines: string[] } | undefined;
@@ -153,6 +155,9 @@ export function createAgentsViewerComponent(manager: MiniSubagentManager, option
   // Leading-edge throttle: the first event redraws at once, later events within the window coalesce into one.
   const onEvent = () => {
     if (disposed) return;
+    // A confirmation bound to an agent that has been evicted or closed is cancelled at once, so a later y
+    // can never hit whatever selection replaced it.
+    if (confirmCloseId && !manager.snapshot().agents?.some((agent) => agent.agent_id === confirmCloseId)) confirmCloseId = undefined;
     if (timer) {
       pending = true;
       return;
@@ -193,7 +198,7 @@ export function createAgentsViewerComponent(manager: MiniSubagentManager, option
     selectedId = agents[next].agent_id;
     scroll = 0;
     follow = true;
-    confirmClose = false;
+    confirmCloseId = undefined;
     redraw();
   };
   const scrollBy = (delta: number) => {
@@ -254,20 +259,20 @@ export function createAgentsViewerComponent(manager: MiniSubagentManager, option
       current?.worktree_path ? `wt=${String(current.worktree_path)}` : "",
       current.activity ? String(current.activity) : "",
     ].filter(Boolean).join(" · ") : "-";
-    const error = current?.error ? fit(`error: ${String(current.error)}`, width) : undefined;
+    const error = current?.error ? fit(`error: ${redact(String(current.error))}`, width) : undefined;
     const out: string[] = [fit(tabText, width), fit(meta, width)];
     if (error) out.push(error);
     const slice = lines.slice(scroll, scroll + bodyHeight);
     while (slice.length < bodyHeight) slice.push("");
     out.push(...slice);
-    out.push(fit(confirmClose ? `Close ${id ?? ""}? (y/n)` : KEY_HINT, width));
+    out.push(fit(confirmCloseId ? `Close ${confirmCloseId}? (y/n)` : KEY_HINT, width));
     if (options.colorize) {
       const colorize = options.colorize;
       return out.map((line, position) => {
         if (position === 0) return colorize("accent", line);
         if (position === 1) return colorize("dim", line);
         if (error && position === 2) return colorize("error", line);
-        if (position === out.length - 1) return colorize(confirmClose ? "warning" : "muted", line);
+        if (position === out.length - 1) return colorize(confirmCloseId ? "warning" : "muted", line);
         return line;
       });
     }
@@ -286,16 +291,17 @@ export function createAgentsViewerComponent(manager: MiniSubagentManager, option
       if (!data) return;
       const agents = agentsOf();
       const index = resolveSelection(agents);
-      if (confirmClose) {
+      if (confirmCloseId) {
         if (data === "y" || data === "Y") {
-          confirmClose = false;
-          const target = selectedId;
+          const target = confirmCloseId;
+          confirmCloseId = undefined;
           redraw();
-          if (target) void manager.close({ agent_id: target }).catch(() => undefined);
+          // Only the agent the confirmation was bound to; selection changes never redirect a pending y.
+          if (agents.some((agent) => agent.agent_id === target)) void manager.close({ agent_id: target }).catch(() => undefined);
           return;
         }
         if (data === "n" || data === "N" || data === VIEWER_KEYS.escape) {
-          confirmClose = false;
+          confirmCloseId = undefined;
           redraw();
         }
         return;
@@ -331,7 +337,7 @@ export function createAgentsViewerComponent(manager: MiniSubagentManager, option
           redraw();
           return;
         case "k":
-          confirmClose = !!selectedId;
+          confirmCloseId = selectedId;
           redraw();
           return;
         case "q":

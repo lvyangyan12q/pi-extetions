@@ -482,7 +482,10 @@ export class PiBotManager {
           teamFile?.status === "active" &&
           record.core_id === coreId &&
           record.terminal_id === terminalId &&
-          (!record.instance_id || labels.pi_bot_instance === record.instance_id) &&
+          // Strict two-way match: a terminal that carries an instance label must match the record's instance,
+          // and a record that has one must be matched by the terminal. A mismatch (or a record without an
+          // instance) fails closed as unverified instead of silently granting edit rights.
+          (record.instance_id ?? null) === (labels.pi_bot_instance ?? null) &&
           (record.mode === "readonly" || record.mode === "edit") &&
           record.status === "live",
       );

@@ -578,3 +578,103 @@ test("receipts finished during a parent turn are held until agent_end and droppe
   await delay(20);
   assert.equal(sent.length, 2);
 });
+
+test("held receipts are keyed by agent and run token, and the breaker tells the truth about an explicitly muted run", { timeout: 15000 }, async () => {
+  const mod = await loadExtensionModule("../index.ts");
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const tools = new Map<string, any>();
+  const sent: Array<{ message: any; options: any }> = [];
+  const pi: any = {
+    on(event: string, handler: any) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerTool(tool: any) { tools.set(tool.name, tool); },
+    registerCommand() {},
+    getSettings() { return { shellPath: "D:/software/Git/bin/bash.exe" }; },
+    getActiveTools() { return []; },
+    getCommands() { return []; },
+    sendMessage(message: any, options: any) { sent.push({ message, options }); },
+  };
+  const listeners: Array<(event: any) => void> = [];
+  const pending: Array<() => void> = [];
+  const session: any = {
+    state: { messages: [] as any[] },
+    prompts: [] as string[],
+    usage: { tokens: 120, contextWindow: 1000, percent: 12 },
+    extensionRunner: { emit: async () => {} },
+    modelRuntime: { dispose: async () => {} },
+    subscribe(listener: (event: any) => void) { listeners.push(listener); return () => listeners.splice(listeners.indexOf(listener), 1); },
+    emit(event: any) { for (const listener of [...listeners]) listener(event); },
+    prompt(text: string) { session.prompts.push(text); return new Promise<void>((resolve) => pending.push(resolve)); },
+    abort: async () => {},
+    dispose() {},
+    getContextUsage() { return session.usage; },
+    complete(text = "done") {
+      session.state.messages.push({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" });
+      pending.shift()?.();
+    },
+  };
+  mod.default(pi, {
+    createRuntime: async () => ({ session, modelRuntime: session.modelRuntime, loader: {}, settingsManager: {}, model: { provider: "p", id: "m" }, thinking: "high", guards: {} }),
+  });
+  const ctx: any = {
+    cwd: os.tmpdir(), hasUI: false, model: { provider: "p", id: "m" }, thinkingLevel: "high",
+    sessionManager: { getSessionId: () => "twice-session" },
+    ui: { setStatus() {}, notify() {} },
+  };
+  const fire = async (event: string, payload: Record<string, unknown> = {}) => {
+    for (const handler of handlers.get(event) ?? []) await handler({ type: event, ...payload }, ctx);
+  };
+  const status = (input: Record<string, unknown>) => tools.get("agent_status").execute(`call-${input.agent_id}-p`, input, undefined, undefined, ctx);
+  const finish = async (run: number) => {
+    session.complete(`run ${run} done`);
+    await waitFor(() => session.state.messages.length === run, 2000, `run ${run} finished`);
+    await delay(20);
+  };
+  await fire("session_start", { reason: "startup" });
+
+  // Two finished runs of one agent while the parent streams: both receipts are held and both are released.
+  const spawned = await tools.get("agent_spawn").execute("call-sp", { role: "twice", prompt: "p", mode: "readonly", notify_on_exit: true }, undefined, undefined, ctx);
+  const id = spawned.structuredContent.agent_id;
+  await waitFor(() => session.prompts.length === 1, 2000, "first prompt");
+  await fire("agent_start");
+  await finish(1);
+  assert.equal(sent.length, 0, "first receipt held");
+  await tools.get("agent_send").execute("call-again", { agent_id: id, message: "again" }, undefined, undefined, ctx);
+  await waitFor(() => session.prompts.length === 2, 2000, "second prompt");
+  await finish(2);
+  assert.equal(sent.length, 0, "second receipt held too");
+  await fire("agent_end");
+  await waitFor(() => sent.length === 2, 2000, "both receipts released");
+  assert.deepEqual(sent.map((entry) => entry.message.details.run_token), [1, 2], "the first run's receipt was not overwritten by the second");
+  assert.ok(sent.every((entry) => entry.message.details.agent_id === id));
+
+  // Explicit mute: the breaker still trips, but never claims an auto-wake the parent turned off.
+  const muted = await tools.get("agent_spawn").execute("call-muted", { role: "quiet", prompt: "p", mode: "readonly", notify_on_exit: false }, undefined, undefined, ctx);
+  const mutedId = muted.structuredContent.agent_id;
+  await waitFor(() => session.prompts.length === 3, 2000, "muted prompt");
+  await waitFor(async () => (await status({ agent_id: mutedId })).structuredContent.status === "running", 2000, "muted running");
+  await fire("input", { source: "interactive" });
+  await status({ agent_id: mutedId });
+  const warn = await status({ agent_id: mutedId });
+  assert.match(warn.structuredContent.warning, /^\[mini-subagent:poll_warn\] agent_status .*no progress\. Repeated checks will be stopped\. Auto-wake is muted for this run \(notify_on_exit: false\)\. Do not tight-poll: call agent_send with notify_on_exit: true to re-arm auto-wake before waiting, or check again only after other work makes progress\.$/);
+  assert.doesNotMatch(warn.structuredContent.warning, /Auto-wake is enabled/);
+  assert.doesNotMatch(warn.structuredContent.warning, /end your turn/i, "never advise ending the turn without an armed wake-up");
+  assert.equal(warn.structuredContent.notify_on_exit, false, "the breaker did not undo the explicit mute");
+  assert.equal(warn.isError, undefined);
+  const broken = await status({ agent_id: mutedId });
+  assert.match(broken.structuredContent.warning, /^\[mini-subagent:poll_break\] .*no progress\. Circuit breaker stopped this check\. Auto-wake is muted/);
+  assert.equal(broken.isError, true, "muted or not, the breaker stops the loop");
+  assert.equal(broken.structuredContent.notify_on_exit, false);
+  // Explicit re-arm: the next cycle promises the wake-up again and keeps the run armed.
+  await tools.get("agent_send").execute("call-rearm", { agent_id: mutedId, notify_on_exit: true }, undefined, undefined, ctx);
+  await fire("input", { source: "interactive" });
+  await status({ agent_id: mutedId });
+  const armed = await status({ agent_id: mutedId });
+  assert.match(armed.structuredContent.warning, /Auto-wake is enabled\. End your turn when idle and wait for notification\. Do not sleep or poll again\.$/);
+  assert.equal(armed.structuredContent.notify_on_exit, true);
+  await fire("session_shutdown", { reason: "quit" });
+});

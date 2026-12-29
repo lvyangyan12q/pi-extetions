@@ -10,9 +10,9 @@
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合；含 `sync-sleep` 与 `retry-break` 熔断）+ `extensions/mini-subagent`（4 工具 + `/agents` + 进度 Widget/`/agents view` + `git worktree` 隔离 + 运行中静音/回执按次消费）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板）；三者共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **249/249 通过**（18 个文件）；默认 8.3 短路径 `TEMP` 下同样全绿，无需规避 |
-| 启用插件 | `pi-web-access`、`pi-btw`、`cc-safety-net`、`@ff-labs/pi-fff`；`pi-bot` 已于 2026-12-29 挂载进本机 `settings.json` | 11 个扩展离线冷加载 0 报错；`pi-context-view`、`pi-deltabox`、`@plannotator/pi-extension` 已停用，`pi-subagents`/`orca-*` 已清理 |
-| 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 6 个 Magpie 1M 模型，2026-12-29 调优为 `reserveTokens=720000`（触发线 280k）、`keepRecentTokens=12000`（缓解中文 `chars/4` 低估导致的 3–5 分钟高频压缩） | `SettingsManager` 解析 0 报错；`dcom2` 实测此前 180k 线触发 30 次压缩，调宽后净可用空间翻倍 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合；含 `sync-sleep` 与 `retry-break` 熔断）+ `extensions/mini-subagent`（4 工具 + `/agents` + 进度 Widget/`/agents view` + `git worktree` 隔离 + 运行中静音/回执按次消费）+ `extensions/context-trim`（早期大工具输出按批微压缩 + `/context-trim` + 压缩交接提醒）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板）；三者共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **263/263 通过**（19 个文件）；默认 8.3 短路径 `TEMP` 下同样全绿，无需规避 |
+| 启用插件 | `pi-web-access`、`pi-btw`、`cc-safety-net`、`@ff-labs/pi-fff`；`pi-bot` 与 `context-trim` 均已于 2026-12-29 挂载进本机 `settings.json` | 11 个扩展离线冷加载 0 报错（`context-trim` 零新增模型工具）；`pi-context-view`、`pi-deltabox`、`@plannotator/pi-extension` 已停用，`pi-subagents`/`orca-*` 已清理 |
+| 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 6 个 Magpie 1M 模型，2026-12-29 调优为 `reserveTokens=720000`（触发线 280k）、`keepRecentTokens=12000`（缓解中文 `chars/4` 低估导致的 3–5 分钟高频压缩） | `SettingsManager` 解析 0 报错；`dcom2` 实测此前 180k 线触发 30 次压缩；按压缩后约 65k–90k tokens 的实测占用，180k→280k 触发线使单轮压缩间的净余量约从 90k–115k 增至 190k–215k |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
 | MCP 配置（`mcp.json`） | `playwright`、`chrome-devtools`、`postgres` 均为 `enabled: false`；`stitch` 已由用户手动关闭；`dcom` 无项目级 `.pi/mcp.json` | 临时 Pi RPC 进程（`--offline --no-session`）确认零常驻 MCP 子进程 |
 | `dcom` Git 加速 | 本地配置开启 `core.fsmonitor=true`、`core.untrackedCache=true` | `fsmonitor-daemon` 监听中；`git status --short` 降至 **246 ms**（原 5.8–6.7 s）；临时探针已清理 |
@@ -28,6 +28,29 @@
 ---
 
 ## 二、更新记录日志
+
+### 2026-12-29 · 联合审计修复：共享脱敏、mini-subagent 状态机边界、context-trim 批冷却与 reset 语义
+
+来源：t10 + t1c(Codex) 对 `391f618..HEAD` + `context-trim` 的全量审计，P1/P2 一次性打包修复，配套回归测试与文档。
+
+1. **共享脱敏（`_shared/core/diagnostics.ts`）**：`redact()` 先遮蔽独立 `Bearer|Basic <token>`（含 `token-*` 前缀，仅放行独立英文词 `token`/`tokens`），再遮蔽 `Authorization: Bearer <token>` 与未闭合引号密钥（如 `password='abc123`）；`command:`/`cmd:`/`argv:`/`env:` 改为单趟 O(n) 消费**整个命令块**（本行余下 + 缩进续行、`\\`/`|`/`&&`/`||` 续行、正确区分单/双引号状态的未闭合跨行、以及 `<<EOF`/`<<'EOF'` heredoc 块），之后的普通文本保留。`mini-subagent/viewer.ts` 的 `error:` 行渲染前经 `redact()`。
+2. **pi-bot 身份门控**：`discoverIdentity()` 的 `instance_id` 改为 `(record.instance_id ?? null) === (labels.pi_bot_instance ?? null)` 双向严格等价——终端带 `pi_bot_instance` 而 team 记录缺 `instance_id` 时 fail-closed 为 `unverified`，不再误放行 edit。
+3. **mini-subagent 交互与状态机**：`/agents view` 关闭确认改为绑定 `confirmCloseId`（目标被淘汰/消失立即自动取消，`y` 只关绑定的 id）；`pendingReceipts` 键改为 `${agent_id}:${run_token}`（同 Agent 两轮回执互不覆盖）；新增 `mutedExplicitly`（spawn/`agent_send` 显式 `notify_on_exit: false` 置 true，显式 true 或新一轮默认布防置 false），`pollSnapshot` 返回 `{ unchanged, wakeArmed }`——熔断按 `unchanged` 照常触发，但不再撤销显式静音，提示如实说明已静音且**不再建议 `end your turn`**（避免无唤醒挂死，引导先用 `agent_send notify_on_exit: true` 重新布防或待其他工作推进后再查）；`status()` 在等待返回时同步预标记、worktree 刷新 `await` 后若已切入新一轮则回滚预标记，保证消费状态严格绑定实际交付快照；`send()` 运行态改为**先校验后提交**（已进入 `max_turns` 暂停流程时拒绝实时提额/入队并提示原地续跑；范围/`> turns`/队列上限全部通过后才一次性改 `notifyOnExit`/`mutedExplicitly`/`maxTurns`/`queue`）。
+4. **context-trim**：新增最小批间隔 `minTurnsBetweenBatches = 4`（首批无冷却；`pendingBytes >= emergencyBytes 128 KiB` 立即冻结；`now` 跳过冷却并清零；`onCompacted`/`onBranchSwitch`/`clearSession` 重置），修复连续 ≥ 32 KiB 输出每轮新冻 1 条破坏前缀缓存；`reset()` 改为把 frozen ∪ pending 移入**忽略集合**，`trim()` 跳过忽略条目，直到 `now`/压缩/`session_tree`/`clearSession`，修复 reset 后立即回冻；无 `toolCallId` 指纹补入 FNV-1a 内容哈希与序号（`role:toolName:timestamp:bytes:fnv1a#序号`）防同大小/同时间戳碰撞；`/context-trim off` 暂停期间归零 `lastStats` 并持续刷新 `candidates`（`now` 不用过期候选）；`now` 与 `off → on` 在下一次请求自动重亮状态栏；`savedBytes` 改为扣除完整占位文本字节（`composePlaceholder` 只截断一次）；新增 `session_tree` 监听（`/tree` 切分支清空 frozen/pending/ignored/冷却/统计，保留 `enabled` 与压缩计数，并清状态栏）；`/context-trim off` 提示明确“已裁剪条目立刻回到上下文、占用回涨”，设计文档准确区分 Pi 正常 `usage` 判断、估算回退与原生压缩读取原始会话日志，以及 `/fork`（`session_start`）与 `/tree`（`session_tree`）。
+5. **P2**：`RetryCheck` 改为判别联合 `{ blocked: false } | { blocked: true; count; threshold; errorSignature }`（修复 `guard-only.ts` 中 `Extract<RetryCheck, { blocked: true }>` 退化为 `never`）；`normalizeCommandKey` 保留引号内空白（并识别 PowerShell 双引号内反引号 `` ` `` 转义）、只折叠引号外空白；本日志基线行“净可用空间翻倍”改为基于 dcom2 实测的客观范围（180k→280k 触发线使单轮压缩间净余量约从 90k–115k 增至 190k–215k）。
+6. **测试**（+7，合计 **263/263**，19 个文件，默认与原生 `TEMP` 均全绿）：governance 16（Bearer/多行命令块脱敏、引号内空白、`RetryCheck` 联合类型静态断言）、context-trim 9（冷却合并 + 128 KiB 紧急通道、reset 保留原文不回冻、`session_tree` 清态、节省字节扣占位）、mini-subagent index 6 / manager 22 / viewer 6（双 `run_token` 回执、显式静音下熔断如实措辞、status 消费与 await 顺序、send 零脏写与暂停中拒提额、确认绑定 id 与淘汰自动取消、error 脱敏）、pi-bot manager 45（`instance_id` fail-closed）。反向验证 17 项（去 Bearer 遮蔽/单行命令块/折叠引号内空白/非联合类型/取消自动取消/不脱敏 error/旧实例校验/熔断撤销静音/去掉二次消费/去暂停拒绝/去队列预检/回执按 agent 键/熔断谎称布防/去冷却/忽略集重冻/节省不扣占位/去分支清态）各自变红，源码字节级还原。
+7. **文档**：`context-trim-design.md`（冷却/忽略集合/`session_tree`/暂停代价）、`mini-subagent-design.md`、`governance-design.md`、`pi-bot-design.md`、`README`（能力说明与测试表 263/19）同步。
+
+### 2026-12-29 · 新增 `context-trim`：早期大工具输出按批微压缩 + 压缩交接提醒
+
+1. **新建 `extensions/context-trim/`**（零模型工具、零外部依赖、不改磁盘会话日志）：`trimmer.ts`（纯 Node，仅依赖 `_shared/core/utf8.ts`）与 `index.ts`（Pi 入口，SDK 仅类型引用；`context` / `session_start` / `session_shutdown` / `session_compact` 钩子 + `/context-trim`）。
+2. **按批冻结的 Sticky 水位线**：保护最近 8 条 `toolResult` 原文；更早且文本 `>= 4 KB` 的结果先记为待触发，累计 `>= 32 KiB` 或 `>= 6 条` 时一次性全部冻结；冻结后每轮生成字节级完全一致的占位（只由原文推导，无时间戳/计数），两次批量之间前缀字节稳定。未命中时 `context` 钩子返回 `undefined`（宿主布局不动）；命中时返回新数组（未裁剪项按引用共享，绝不 mutate 输入）。
+3. **Head + Tail 占位**：`[context-trim: trimmed <toolName> output (<origBytes>B -> <keptBytes>B; full output remains in session log)]` + 首 300 B/尾 250 B（`isError: true` 放宽到 550/450 B），`clipUtf8Head`/`clipUtf8Tail` 按字节裁剪不切坏中文/emoji；只替换文本块，图片等非文本块原样保留；无 `toolCallId` 时用 `role:toolName:timestamp:bytes:fnv1a#序号` 指纹。
+4. **压缩交接提醒**：`session_compact` 清空冻结/待触发集合并计数；自动压缩（`threshold`/`overflow`）累计 `>= 3` 次且有 UI 时 `notify` “本会话已自动压缩 N 次，建议完成当前阶段后 /new 开干净会话”；手动 `/compact` 单独计数不提醒；动态计数不进 `systemPromptOptions.sections`。状态栏仅在新一批冻结时写一次短标 `✂ N 条 −X`。
+5. **`/context-trim [status|on|off|now|reset]`**：状态（启用/已裁剪/节省/待触发/压缩次数）、会话级开关（暂停时恢复原文、冻结集保留）、`now` 立即冻结待触发项、`reset` 清空冻结集合。
+6. **测试**（新增 7 项，合计 **256/256**，19 个文件，默认与原生 `TEMP` 均全绿）：前缀缓存稳定性与零 mutate、保护窗口/最小字节/双触发、`isError` 预算/UTF-8/图片、指纹、压缩清空与提醒、全子命令与状态栏、四扩展离线 `DefaultResourceLoader` 冷加载 0 报错且零新增工具；`governance.test.ts` 的“扩展互不 import”名单纳入 `context-trim`。反向验证 13 项（原地 mutate、去掉批量阈值/保护窗口/最小字节/错误预算、按字符裁剪、压缩不清空、手动计入自动、`now` 空操作、总是返回消息、每次压缩都提醒、每轮刷状态栏，各自均有测试变红），源码字节级还原。
+7. **文档**：新建 [context-trim-design.md](context-trim-design.md)；`README` 将 `context-trim` 升为已实现（目录树、安装示例、能力/限制、测试表）；本日志 3.1 第 1 条标记已解决、3.2 对应行标记已完成。
+8. **已挂载验收**：已写入本机 `~/.pi/agent/settings.json`，离线 `DefaultResourceLoader` 实测 11 个扩展全部加载 0 报错，`context-trim` 零新增模型工具、`/context-trim` 命令正常注册。
 
 ### 2026-12-29 · P0 同类失败熔断（`shell-guard: retry-break`）+ P1 `mini-subagent` 回执静音与按次消费
 
@@ -135,7 +158,7 @@
 
 ### 3.1 当前 Pi 运行与配置层面的 5 类短板
 
-1. **缺少轻量微压缩（Micro-compaction）**：Pi 原生只有 180k 全量摘要压缩，没有在全量压缩前先清理早期大段 `read`/`bash` 原文的中间层；大输出滞留会加快触碰全量压缩并打断前缀缓存。
+1. ~~**缺少轻量微压缩（Micro-compaction）**：Pi 原生只有 180k 全量摘要压缩，没有在全量压缩前先清理早期大段 `read`/`bash` 原文的中间层；大输出滞留会加快触碰全量压缩并打断前缀缓存。~~ **已于 2026-12-29 由 `extensions/context-trim/` 解决**（按批冻结的 Head+Tail 微压缩，详见 [context-trim-design.md](context-trim-design.md)）；待挂载后用真实会话观察自动压缩频率与缓存命中变化。
 2. **缺少轻量单文件结构导航与语义级代码理解**：停用 `pi-lens` 后，阅读 800–2000 行 Java / OpenAPI / SQL / Markdown 缺少一眼看清行号目录的工具；`pi-fff` 的 `definitions_only` 仅靠文本规则近似，无法替代 AST/LSP 的实现类与调用链查询。
 3. **缺少 OS 级文件/网络沙箱与细粒度权限表**：`shell-guard` 与 `cc-safety-net` 属于命令层拦截，无法像 OS 沙箱那样硬隔离脚本对仓外文件的间接修改，也缺少按“工具 + 路径 + 命令前缀”持久化的读写审批策略。
 4. **大输出截断、双轨搜索与后台范围边界**：
@@ -152,7 +175,7 @@
 | 优先级 | 问题 / 规划能力 | 建议载体 | 触发条件（满足再立项） | 核心边界与验收要求 |
 |---|---|---|---|---|
 | P1 | `pi-bot` 多团队总控与已关闭团队可视化管理（Phase 3） | 现有 `extensions/pi-bot/` | 团队 `close-team` 后从 `herdr-app` 左侧 Space 消失，难以查看历史任务/事件/保留 worktree 或跨团队启停 | 新增 `herdr-app` 全局只读/总控看板（如 `dashboard.ts --all` / 常驻 `bot:hub` 视图，支持切换查看 `active`/`closing`/`closed` 团队的任务、信箱、事件与脏 worktree 并一键重启/清理）；补齐 `/bot status [team]`、`/bot close-team [team]`、`/bot open-dashboard [team]`（支持只读查看已关闭团队）与 `/bot prune-team <team>`（仅清理无脏 worktree 的已关闭团队目录）；不增加工具 Schema 体积 |
-| P1 | 早期大工具输出微压缩 | `extensions/context-trim/` | 新会话仍频繁撞 180k 压缩，或 `usage.jsonl` 缓存命中率明显下降 | 通过 `context` 钩子按批替换早期超阈值 `toolResult`，不改磁盘日志，不每轮逐条破坏缓存 |
+| ~~P1~~ 已完成 | 早期大工具输出微压缩 | `extensions/context-trim/`（2026-12-29 已实现，待挂载） | 新会话仍频繁撞 180k 压缩，或 `usage.jsonl` 缓存命中率明显下降 | 通过 `context` 钩子按批替换早期超阈值 `toolResult`，不改磁盘日志，不每轮逐条破坏缓存 |
 | P1 | 单文件结构大纲定位 | `extensions/file-outline/` | 阅读大 Java / SQL / OpenAPI / Markdown 时频繁连续翻页 `read` | 独立只读单工具、零 npm 依赖、零常驻进程、与 `shell-guard` 零耦合，单次输出 <= 3 KB |
 | P1 | 本轮变更追踪与选择性恢复 | `extensions/pi-changes/` | 工作区含人工未提交修改时，需要精确区分 AI 改动并按文件/片段安全回滚 | 不依赖全局 `git stash`；恢复前展示差异并检测并发修改冲突 |
 | P1 | 统一权限模式与执行边界 | `extensions/pi-permissions/` | 需要 `readonly`/`workspace`/`trusted`/`custom` 统一审批与跨目录写入控制 | 覆盖 `bash`/`powershell`/`edit`/`write`/MCP/子代理；明确定位为应用层策略检查，不冒充 OS 硬沙箱 |

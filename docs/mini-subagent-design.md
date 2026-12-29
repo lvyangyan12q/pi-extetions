@@ -167,8 +167,8 @@ stateDiagram-v2
    ```
    - **上下文水位可观测**：返回 `context_usage: { tokens, context_window, percent, compactions }`（来自子会话 `session.getContextUsage()` 与 `compaction_end` 统计），便于父会话和 `/agents` 观察子 Agent 上下文消耗与自动压缩次数。
    - **长结果纯内存分页**：子 Agent 完整最终文本缓存在内存上限内（如 ≤ 256 KB UTF-8）；`agent_status` 每次按 UTF-8 字符边界安全切分返回 **≤ 4 KB**，附带 `{ truncated, total_bytes, offset, next_offset }`，父会话可按需用 `result_offset` 续读，`/agents show <id>` 人工可直接看完整文本；**首版不做自动落盘文件与费用估算**，保持零额外磁盘垃圾。
-   - **通知与等待去重（按次消费）**：每轮运行持独立 `runToken`，回执携带 `run_token`；父 Agent **按 `agent_id` 读到终态**（`completed`/`failed`/`closed`，无论是否传 `wait_ms`）即视为已消费该轮回执，`agent_close`（含 `all`、淘汰、`shutdown`）同样把当前轮标记为已消费并把记录静音；同一 `runToken` 的 `followUp` 只投递一次，已消费的不再投递。回执到达时若父 Agent 正在流式输出，先暂存到 `agent_end` 再按消费状态决定投递或丢弃（Pi 会把 `agent_end` 处理器里排入的 followUp 作为延续回合执行）；父会话 `shutdown`/切换后停止一切投递。精简回执仅含 `agent_id`、`role`、`status`、`run_token` 与提示用 `agent_status` 查看详情。
-   - **轮询熔断**：`agent_status`（无论是否带 `wait_ms`）对同一运行中 `agent_id` 连续无进展（状态/输出字节/轮次均未变）第 2 次返回 `poll_warn`、第 3 次返回 `poll_break` 并跳过等待（`isError: true`）；已完成子 Agent 的 `result_offset` 分页不计入，`include_log` 首次开启或翻页视为新读取。因 `notify_on_exit` 默认开启，熔断消息直接建议结束回合等待自动唤醒。规则与重置条件见 [governance-design.md](governance-design.md) 第 2 节。
+   - **通知与等待去重（按次消费）**：每轮运行持独立 `runToken`，回执携带 `run_token`；父 Agent **按 `agent_id` 读到终态**（`completed`/`failed`/`closed`，无论是否传 `wait_ms`）即视为已消费该轮回执（`status()` 在等待返回时同步标记、并在 worktree 刷新的 `await` 之后再标记一次，保证标记与返回快照一致），`agent_close`（含 `all`、淘汰、`shutdown`）同样把当前轮标记为已消费并把记录静音；同一 `runToken` 的 `followUp` 只投递一次，已消费的不再投递。回执到达时若父 Agent 正在流式输出，按 `${agent_id}:${run_token}` 暂存到 `agent_end` 再按消费状态决定投递或丢弃（同一 Agent 两轮回执互不覆盖）（Pi 会把 `agent_end` 处理器里排入的 followUp 作为延续回合执行）；父会话 `shutdown`/切换后停止一切投递。精简回执仅含 `agent_id`、`role`、`status`、`run_token` 与提示用 `agent_status` 查看详情。
+   - **轮询熔断**：`agent_status`（无论是否带 `wait_ms`）对同一运行中 `agent_id` 连续无进展（状态/输出字节/轮次均未变）第 2 次返回 `poll_warn`、第 3 次返回 `poll_break` 并跳过等待（`isError: true`）；已完成子 Agent 的 `result_offset` 分页不计入，`include_log` 首次开启或翻页视为新读取。熔断消息按真实布防状态措辞：未静音时建议结束回合等待自动唤醒；若父 Agent 显式传过 `notify_on_exit: false`（`mutedExplicitly`），熔断照常触发（`isError: true`）但**不会**把 `notifyOnExit` 改回 `true`，文案如实提示“已静音，停止紧轮询或用 `agent_send notify_on_exit: true` 恢复”。显式 `notify_on_exit: true` 或新一轮默认布防都会清除 `mutedExplicitly`。规则与重置条件见 [governance-design.md](governance-design.md) 第 2 节。
 
 3. **`agent_send`**
    ```ts
@@ -179,7 +179,7 @@ stateDiagram-v2
      notify_on_exit?: boolean // running 态：实时静音/重新布防当前轮；其他态：新一轮的布防标志
    }
    ```
-   - `running`：只传 `notify_on_exit: false` = **实时静音**当前轮（不中断、不入队、立即生效，返回 `spawnView` 可见 `notify_on_exit: false`；`true` 重新布防）；只传 `max_turns` = 实时调高上限（不中断、不入队）；同时传 `message` 则照常入有界队列（max 4，该条消息沿用本次 `notify_on_exit`）；`completed`：必须传 `message`（仅 `notify_on_exit` 被拒），直接在同一会话上启动新一轮 `prompt()`，可选 `max_turns` 更新下一轮预算。
+   - `running`：只传 `notify_on_exit: false` = **实时静音**当前轮（不中断、不入队、立即生效，返回 `spawnView` 可见 `notify_on_exit: false`，并记 `mutedExplicitly`；`true` 重新布防）；只传 `max_turns` = 实时调高上限（不中断、不入队）；**先校验后提交**：若本轮已因 `max_turns` 进入暂停流程（`maxTurnsExceeded`/`aborted`），拒绝实时提额与入队并提示“等待 `failed (resumable)` 后 `agent_send` 原地续跑”；`max_turns` 范围与 `> turns`、队列上限（max 4）全部通过后才一次性修改 `notifyOnExit`/`mutedExplicitly`/`maxTurns`/`queue`，被拒调用零副作用；同时传 `message` 则照常入有界队列（max 4，该条消息沿用本次 `notify_on_exit`）；`completed`：必须传 `message`（仅 `notify_on_exit` 被拒），直接在同一会话上启动新一轮 `prompt()`，可选 `max_turns` 更新下一轮预算。
    - `failed && resumable`（撞 `max_turns` 暂停）：先做 `slotConflict` 检查，可选更新 `max_turns`，`message` 可省略（默认 `"Continue and complete the remaining work."`），清除 `resumable` 后 `startRun` 复用原 `record.child` 会话与 worktree，`turns` 清零重算一轮新预算。其余状态明确拒绝。
 
 4. **`agent_close`**
@@ -219,7 +219,7 @@ stateDiagram-v2
 **展示面（`viewer.ts`）**
 
 - **Widget**：`renderAgentWidget(agents, width)` 只列 `starting/running/closing` 与 `resumable` 的记录，最多 4 行 + 1 行提示 `/agents view [id]`（超出显示 `+N more`）；全部结束返回 `undefined` → `setWidget("mini-subagent", undefined)` 由 Pi 清空。行格式 `● <id> [<status> <turns>/<max_turns>t <elapsed>s] <role> · <activity>`（`◌` 表示可续跑）。
-- **覆盖层**：`createAgentsViewerComponent(manager, { focusId, tui, colorize, done })`：顶部数字 Tab 栏（选中项永远可见，窄宽度自动前缀 `…`）、元信息行（id/角色/模式/状态/轮次/耗时/上下文 tokens/%/worktree/活动/`resumable`）、可选 `error:` 行、滚动正文（`↑↓`/`jk` 行滚、`PgUp/PgDn` 翻页、`g` 顶、`G` 底；贴底时自动跟随，手动上滚后停止跟随）、底部快捷键提示；`k` 进入行内 `Close <id>? (y/n)`，`y` 调 `manager.close({ agent_id })`，`Esc`/`q` 关闭并回调 `done({ agent_id })`。
+- **覆盖层**：`createAgentsViewerComponent(manager, { focusId, tui, colorize, done })`：顶部数字 Tab 栏（选中项永远可见，窄宽度自动前缀 `…`）、元信息行（id/角色/模式/状态/轮次/耗时/上下文 tokens/%/worktree/活动/`resumable`）、可选 `error:` 行、滚动正文（`↑↓`/`jk` 行滚、`PgUp/PgDn` 翻页、`g` 顶、`G` 底；贴底时自动跟随，手动上滚后停止跟随）、底部快捷键提示；`k` 进入行内 `Close <id>? (y/n)`，确认**绑定当时选中的 `agent_id`**（`confirmCloseId`）：确认期间若该 Agent 被淘汰/消失，确认立即自动取消，`y` 只关闭绑定的那个 id，绝不误关新首项；`error:` 行渲染前经 `redact()`，密钥不上屏；`Esc`/`q` 关闭并回调 `done({ agent_id })`。
 - **重绘与节流**：Widget 侧由管理器事件触发 `scheduleWidgetRefresh()`（80 ms 内多次事件合并为一次 `requestRender`，定时器 `unref`，`session_start/shutdown` 清理）；覆盖层侧首个事件立即重绘、窗口内事件合并为一次尾随重绘；Widget 自身在 `render` 时才读快照，不缓存旧状态。
 - **宽度与脱敏**：所有行先经 `stripControlSequences` + 单行化，再 `clipDisplayWidth` 裁到当前宽度（CJK/emoji 安全），着色只包整行；工具参数、对话文本、`error` 均经 `redact()`，Shell 命令只露程序名。宽度原语统一来自 `_shared/core/display.ts`（与 `pi-bot/dashboard.ts` 同源）。
 - **释放**：`dispose()` 退订管理器、清节流定时器、清缓存；`session_start`/`session_shutdown` 同时清 Widget 与状态栏。
@@ -238,9 +238,9 @@ F:\ai-project\my-pi-extentions\extensions\mini-subagent\
 ├── runtime.ts               # 隔离 loader/settings/ModelRuntime、createAgentSession、bindExtensions、原生 bash 覆盖
 ├── worktree.ts              # 短路径建树、baseHead 固定、fsmonitor 关闭、子目录映射、安全清理与 diff_stat
 └── __tests__\
-    ├── index.test.ts        # 4 工具与 /agents 注册、状态栏清理、参数同步校验、进度 Widget 生命周期与 /agents view 降级、回执暂存到 agent_end 并按消费/关闭/静音过滤
-    ├── viewer.test.ts       # 参数摘要/转写脱敏、活动跟踪与订阅、转写冻结、Widget 显隐/CJK、覆盖层切页/滚动/节流/关闭确认/释放
-    ├── manager.test.ts      # 状态机、先占槽、starting/closing、max_turns 实时调限与撞限保留会话原地续跑、超时、等待与通知去重、运行中静音/重新布防与终态按次消费、排队追发、并发淘汰
+    ├── index.test.ts        # 4 工具与 /agents 注册、状态栏清理、参数同步校验、进度 Widget 生命周期与 /agents view 降级、回执按 agent:run_token 暂存到 agent_end 并按消费/关闭/静音过滤、显式静音下熔断如实措辞
+    ├── viewer.test.ts       # 参数摘要/转写脱敏、活动跟踪与订阅、转写冻结、Widget 显隐/CJK、覆盖层切页/滚动/节流/关闭确认绑定 id 与淘汰自动取消/error 脱敏/释放
+    ├── manager.test.ts      # 状态机、先占槽、starting/closing、max_turns 实时调限与撞限保留会话原地续跑、超时、等待与通知去重、运行中静音/重新布防与终态按次消费、显式静音不被熔断撤销、status 消费标记与 await 顺序、send 先校验后提交、排队追发、并发淘汰
     ├── runtime.test.ts      # 真实 Pi SDK 离线集成：工具白名单、禁套娃、原生 bash 覆写验证、shell-guard/cc-safety-net 拦截、Windows 前台 Bash 取消与流式取消、父 session 切换清理、真实 AgentSession 撞 max_turns abort 后原地续跑（本地 OpenAI 兼容桩）
     ├── worktree.test.ts     # 临时 git 仓：--detach baseHead、子目录映射、子模块拒绝、ignored/dirty/新提交保留、remove_worktree 校验、fsmonitor 关闭、短路径策略
     └── test-utils.ts        # 离线测试桩与夹具
