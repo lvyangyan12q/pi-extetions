@@ -8,9 +8,11 @@ import {
   PiBotError,
   isPiBotError,
   createBotStore,
+  buildHcBotName,
   validateTeamName,
   validateBotName,
   validateMemberName,
+  validatePresetName,
   validateTaskId,
   MAX_MESSAGE_BODY_BYTES,
   isSystemBlockedAlert,
@@ -22,7 +24,7 @@ import {
   resolveWorktreeRoot,
   workScopesOverlap,
 } from "../_shared/core/repo-scope.ts";
-import { redact } from "../_shared/core/diagnostics.ts";
+import { redact, redactMultiline } from "../_shared/core/diagnostics.ts";
 import { KNOWN_MUTATING_TOOLS } from "../_shared/core/tool-policy.ts";
 import { sliceUtf8ByBytes, utf8ByteLength } from "../_shared/core/utf8.ts";
 import type {
@@ -30,9 +32,11 @@ import type {
   BotRecord,
   EventFile,
   MessageType,
+  PresetBotSpec,
   TaskFile,
   TaskStatus,
   TeamFile,
+  TeamPreset,
 } from "./store.ts";
 import { HcClient, createHcClient } from "./hc-client.ts";
 import type { HcTerminalInfo } from "./hc-client.ts";
@@ -851,10 +855,16 @@ export class PiBotManager {
     const tasks = this.store
       .listTasks(team)
       .filter((task) => task.assignee === botName && task.status === "in_progress");
+    const blockedIds: string[] = [];
     for (const task of tasks) {
       const ts = this.nowIso();
+      let transitioned = false;
       this.store.updateTask(team, task.id, (current) => {
-        if (!current) return task;
+        // Re-verify inside lock so concurrent retry/reassignment is never overwritten.
+        if (!current || current.assignee !== botName || current.status !== "in_progress") {
+          return current as unknown as TaskFile;
+        }
+        transitioned = true;
         return {
           ...current,
           status: "blocked",
@@ -866,9 +876,10 @@ export class PiBotManager {
           updated_at: ts,
         };
       });
+      if (transitioned) blockedIds.push(task.id);
     }
     if (options.writeAlert !== false) {
-      const suffix = tasks.length > 0 ? `; blocked tasks: ${tasks.map((t) => t.id).join(", ")}` : "";
+      const suffix = blockedIds.length > 0 ? `; blocked tasks: ${blockedIds.join(", ")}` : "";
       this.writeStatusAlert(team, `[pi-bot] Bot ${botName} crashed: ${reason}${suffix}`);
     }
   }
@@ -2517,11 +2528,7 @@ export class PiBotManager {
     }
     const lines = Math.max(1, Math.min(200, options.lines ?? 60));
     const read = await this.hc.read(bot.terminal_id, { lines });
-    const safeOutput = String(read.output ?? "")
-      .split(/\r?\n/)
-      .map((line) => (line.trim() ? redact(line, 400) : ""))
-      .join("\n")
-      .trimEnd();
+    const safeOutput = redactMultiline(String(read.output ?? ""), lines, 400);
     return {
       team,
       name,
@@ -2539,7 +2546,7 @@ export class PiBotManager {
   async restartBot(
     name: string,
     options: { team?: string } = {},
-  ): Promise<BotManageResult & { resumed_task_id?: string | null }> {
+  ): Promise<BotManageResult & { resumed_task_id?: string | null; resume_error?: string }> {
     await this.requireCoordinator("restart");
     await this.hc.assertGate();
     validateBotName(name);
@@ -2571,27 +2578,833 @@ export class PiBotManager {
     });
 
     let resumedTaskId: string | null = null;
+    let resumeError: string | undefined;
     if (prevTaskId) {
       const task = this.store.readTask(team, prevTaskId);
       if (task && task.assignee === name && (task.status === "in_progress" || task.status === "blocked")) {
-        resumedTaskId = task.id;
         try {
           await this.send(
             {
               team,
               to: name,
               task_id: task.id,
-              type: "task_assign",
+              type: "task",
               body: `Bot restarted. Continue unfinished task ${task.id}: ${task.title}`,
             },
             { resetPairGuard: true, human: true },
           );
-        } catch {
-          // Restart itself succeeded even if follow-up nudge fails.
+          resumedTaskId = task.id;
+        } catch (err) {
+          resumeError = redact(err instanceof Error ? err.message : String(err), 200);
         }
       }
     }
-    return { ...started, resumed_task_id: resumedTaskId };
+    return {
+      ...started,
+      resumed_task_id: resumedTaskId,
+      ...(resumeError ? { resume_error: resumeError } : {}),
+    };
+  }
+
+  /** Strictly read-only worktree/cwd diff summary for a Bot (never reconciles or deletes files). */
+  async inspectBotDiff(
+    name: string,
+    options: { team?: string } = {},
+  ): Promise<{
+    ok: true;
+    team: string;
+    name: string;
+    status: BotRecord["status"];
+    isolation: BotRecord["isolation"];
+    path: string;
+    worktree_path: string | null;
+    exists: boolean;
+    is_git: boolean;
+    inspect_state: "ok" | "missing_worktree" | "missing_path" | "non_git" | "inspect_error";
+    base_head_recorded: string | null;
+    base_head: string | null;
+    head: string | null;
+    head_moved: boolean;
+    dirty: boolean | null;
+    clean: boolean | null;
+    in_progress: boolean | null;
+    locked: boolean | null;
+    registered: boolean | null;
+    untracked_files: string[];
+    diff_stat: string;
+    error?: string;
+  }> {
+    await this.getIdentity();
+    validateBotName(name);
+    const team = await this.resolveTeam(options.team);
+    const teamFile = this.store.readTeam(team);
+    if (!teamFile) throw new PiBotError(`Team not found: ${team}`, "not_found");
+    const bot = teamFile.bots[name];
+    if (!bot) throw new PiBotError(`Bot not found: ${name}`, "not_found");
+
+    const targetPath = bot.worktree_path ?? bot.cwd;
+    const baseHeadRecorded = bot.base_head ?? null;
+    const baseResult = {
+      ok: true as const,
+      team,
+      name,
+      status: bot.status,
+      isolation: bot.isolation,
+      path: targetPath,
+      worktree_path: bot.worktree_path,
+      base_head_recorded: baseHeadRecorded,
+      base_head: baseHeadRecorded,
+      head: null as string | null,
+      head_moved: false,
+      dirty: null as boolean | null,
+      clean: null as boolean | null,
+      in_progress: null as boolean | null,
+      locked: null as boolean | null,
+      registered: null as boolean | null,
+      untracked_files: [] as string[],
+      diff_stat: "",
+    };
+
+    if (!fs.existsSync(targetPath)) {
+      return {
+        ...baseResult,
+        exists: false,
+        is_git: false,
+        inspect_state: bot.worktree_path ? "missing_worktree" : "missing_path",
+      };
+    }
+    if (!resolveWorktreeRoot(targetPath)) {
+      return {
+        ...baseResult,
+        exists: true,
+        is_git: false,
+        inspect_state: "non_git",
+      };
+    }
+    try {
+      const info = await inspectWorktree(targetPath, baseHeadRecorded ?? undefined);
+      return {
+        ...baseResult,
+        exists: true,
+        is_git: true,
+        inspect_state: "ok",
+        base_head: info.base_head,
+        head: info.head,
+        head_moved: Boolean(baseHeadRecorded && info.head !== baseHeadRecorded),
+        dirty: info.dirty,
+        clean: info.clean,
+        in_progress: info.in_progress,
+        locked: info.locked,
+        registered: info.registered,
+        untracked_files: info.untracked_files.map((f) => redact(f, 200)),
+        diff_stat: redactMultiline(info.diff_stat, 80, 240),
+      };
+    } catch (err) {
+      return {
+        ...baseResult,
+        exists: true,
+        is_git: true,
+        inspect_state: "inspect_error",
+        error: redact(err instanceof Error ? err.message : String(err), 240),
+      };
+    }
+  }
+
+  /** Strictly read-only team acceptance summary: bots, task totals, artifacts, and worktree statuses. */
+  async summarizeTeam(options: { team?: string } = {}): Promise<{
+    ok: true;
+    team: string;
+    status: TeamFile["status"];
+    cwd: string;
+    bots: Array<Record<string, unknown>>;
+    tasks_summary: Record<TaskStatus, number>;
+    artifacts: Array<{
+      task_id: string;
+      title: string;
+      status: TaskStatus;
+      assignee: string | null;
+      artifacts: string[];
+    }>;
+    worktrees: Array<{
+      bot: string;
+      status: BotRecord["status"];
+      worktree_path: string;
+      base_head_recorded: string | null;
+      exists: boolean;
+      inspect_state: "ok" | "missing_worktree" | "inspect_error";
+      dirty: boolean | null;
+      head_moved: boolean;
+      clean: boolean | null;
+      untracked_count: number;
+      diff_stat: string;
+      error?: string;
+    }>;
+  }> {
+    await this.getIdentity();
+    const team = await this.resolveTeam(options.team);
+    const teamFile = this.store.readTeam(team);
+    if (!teamFile) throw new PiBotError(`Team not found: ${team}`, "not_found");
+
+    const tasks = this.store.listTasks(team);
+    const artifacts = tasks
+      .filter((task) => Array.isArray(task.artifacts) && task.artifacts.length > 0)
+      .map((task) => ({
+        task_id: task.id,
+        title: redact(task.title, 160),
+        status: task.status,
+        assignee: task.assignee,
+        artifacts: task.artifacts.map((item) => redact(item, 240)),
+      }));
+
+    const worktrees: Array<{
+      bot: string;
+      status: BotRecord["status"];
+      worktree_path: string;
+      base_head_recorded: string | null;
+      exists: boolean;
+      inspect_state: "ok" | "missing_worktree" | "inspect_error";
+      dirty: boolean | null;
+      head_moved: boolean;
+      clean: boolean | null;
+      untracked_count: number;
+      diff_stat: string;
+      error?: string;
+    }> = [];
+    for (const bot of Object.values(teamFile.bots ?? {}).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!bot.worktree_path) continue;
+      if (!fs.existsSync(bot.worktree_path)) {
+        worktrees.push({
+          bot: bot.name,
+          status: bot.status,
+          worktree_path: bot.worktree_path,
+          base_head_recorded: bot.base_head ?? null,
+          exists: false,
+          inspect_state: "missing_worktree",
+          dirty: null,
+          head_moved: false,
+          clean: null,
+          untracked_count: 0,
+          diff_stat: "",
+        });
+        continue;
+      }
+      try {
+        const info = await inspectWorktree(bot.worktree_path, bot.base_head ?? undefined);
+        worktrees.push({
+          bot: bot.name,
+          status: bot.status,
+          worktree_path: bot.worktree_path,
+          base_head_recorded: bot.base_head ?? null,
+          exists: true,
+          inspect_state: "ok",
+          dirty: info.dirty,
+          head_moved: Boolean(bot.base_head && info.head !== bot.base_head),
+          clean: info.clean,
+          untracked_count: info.untracked_files.length,
+          diff_stat: redactMultiline(info.diff_stat, 80, 240),
+        });
+      } catch (err) {
+        worktrees.push({
+          bot: bot.name,
+          status: bot.status,
+          worktree_path: bot.worktree_path,
+          base_head_recorded: bot.base_head ?? null,
+          exists: true,
+          inspect_state: "inspect_error",
+          dirty: null,
+          head_moved: false,
+          clean: null,
+          untracked_count: 0,
+          diff_stat: "",
+          error: redact(err instanceof Error ? err.message : String(err), 200),
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      team,
+      status: teamFile.status,
+      cwd: teamFile.cwd,
+      bots: this.botsList(team, teamFile),
+      tasks_summary: this.tasksSummary(team),
+      artifacts,
+      worktrees,
+    };
+  }
+
+  /** Strictly read-only team health diagnostics with actionable `/bot` remediation commands. */
+  async diagnoseTeam(options: { team?: string } = {}): Promise<{
+    ok: true;
+    team: string;
+    status: TeamFile["status"];
+    healthy: boolean;
+    hc_status: "ok" | "unknown";
+    gui_status: "ok" | "headless" | "missing" | "unknown" | "not_applicable";
+    issues: Array<{
+      severity: "error" | "warning" | "info";
+      code: string;
+      message: string;
+      fix: string;
+    }>;
+  }> {
+    await this.getIdentity();
+    const team = await this.resolveTeam(options.team);
+    const teamFile = this.store.readTeam(team);
+    if (!teamFile) throw new PiBotError(`Team not found: ${team}`, "not_found");
+
+    const issues: Array<{
+      severity: "error" | "warning" | "info";
+      code: string;
+      message: string;
+      fix: string;
+    }> = [];
+
+    let hcStatus: "ok" | "unknown" = "unknown";
+    let terminals: HcTerminalInfo[] = [];
+    try {
+      const ls = await this.hc.ls();
+      terminals = ls.terminals ?? [];
+      hcStatus = "ok";
+    } catch (err) {
+      issues.push({
+        severity: "warning",
+        code: "hc_unavailable",
+        message: `herdr-core terminal probe failed: ${redact(err instanceof Error ? err.message : String(err), 160)}`,
+        fix: "hc ls",
+      });
+    }
+
+    let guiStatus: "ok" | "headless" | "missing" | "unknown" | "not_applicable" = "not_applicable";
+    if (teamFile.status === "active") {
+      if (!teamFile.space_id) {
+        guiStatus = "headless";
+        issues.push({
+          severity: "info",
+          code: "gui_headless",
+          message: `Team ${team} is running without an attached dashboard Space`,
+          fix: `/bot open-dashboard ${team}`,
+        });
+      } else {
+        try {
+          const spacesRes = await this.herdrApp.ls();
+          if (!spacesRes.available) {
+            guiStatus = "unknown";
+          } else {
+            const alive = spacesRes.spaces.some(
+              (space) => extractId(space) === teamFile.space_id || space.id === teamFile.space_id,
+            );
+            if (alive) {
+              guiStatus = "ok";
+            } else {
+              guiStatus = "missing";
+              issues.push({
+                severity: "warning",
+                code: "gui_space_missing",
+                message: `Recorded dashboard Space ${teamFile.space_id} is no longer open`,
+                fix: `/bot open-dashboard ${team}`,
+              });
+            }
+          }
+        } catch {
+          guiStatus = "unknown";
+        }
+      }
+    }
+
+    const bots = Object.values(teamFile.bots ?? {}).sort((a, b) => a.name.localeCompare(b.name));
+    for (const bot of bots) {
+      if (bot.status === "crashed") {
+        issues.push({
+          severity: "error",
+          code: "bot_crashed",
+          message: `Bot ${bot.name} is crashed`,
+          fix: `/bot restart ${bot.name} --team ${team}`,
+        });
+      } else if (bot.status === "cleanup_pending") {
+        issues.push({
+          severity: "warning",
+          code: "bot_cleanup_pending",
+          message: `Bot ${bot.name} is stuck in cleanup_pending`,
+          fix: `/bot stop ${bot.name}`,
+        });
+      } else if ((bot.status === "live" || bot.status === "starting") && hcStatus === "ok") {
+        const found = bot.terminal_id
+          ? terminals.find((t) => t.address === bot.terminal_id || t.id === bot.terminal_id)
+          : null;
+        if (!bot.terminal_id || !found || (typeof found.state === "string" && found.state !== "live")) {
+          issues.push({
+            severity: "error",
+            code: "bot_terminal_missing",
+            message: `Bot ${bot.name} (${bot.status}) has missing or non-live terminal ${bot.terminal_id ?? "-"}`,
+            fix: `/bot restart ${bot.name} --team ${team}`,
+          });
+        }
+      }
+
+      if (bot.worktree_path) {
+        if (!fs.existsSync(bot.worktree_path)) {
+          if (bot.status !== "stopped") {
+            issues.push({
+              severity: "warning",
+              code: "worktree_missing",
+              message: `Worktree path for ${bot.name} does not exist on disk: ${redact(bot.worktree_path, 160)}`,
+              fix: `/bot diff ${bot.name} --team ${team}`,
+            });
+          }
+        } else {
+          try {
+            const info = await inspectWorktree(bot.worktree_path, bot.base_head ?? undefined);
+            const headMoved = Boolean(bot.base_head && info.head !== bot.base_head);
+            if (info.dirty || headMoved || info.in_progress) {
+              issues.push({
+                severity: "warning",
+                code: "worktree_changes",
+                message: `Bot ${bot.name} worktree has ${[
+                  info.dirty ? "uncommitted changes" : "",
+                  headMoved ? "new commits" : "",
+                  info.in_progress ? "in-progress git op" : "",
+                ].filter(Boolean).join(", ")}`,
+                fix: `/bot diff ${bot.name} --team ${team}`,
+              });
+            }
+          } catch (err) {
+            issues.push({
+              severity: "warning",
+              code: "worktree_inspect_unknown",
+              message: `Could not inspect worktree for ${bot.name}: ${redact(err instanceof Error ? err.message : String(err), 160)}`,
+              fix: `/bot diff ${bot.name} --team ${team}`,
+            });
+          }
+        }
+      }
+    }
+
+    const tasks = this.store.listTasks(team);
+    for (const task of tasks) {
+      if (task.status === "blocked") {
+        issues.push({
+          severity: "error",
+          code: "task_blocked",
+          message: `Task ${task.id} (${redact(task.title, 80)}) is blocked`,
+          fix: `/bot retry ${task.id} --team ${team}`,
+        });
+      } else if (task.status === "in_progress") {
+        const owner = task.assignee ? teamFile.bots[task.assignee] : undefined;
+        const ownerLive = Boolean(owner && owner.status === "live");
+        const ownerTerminalMissing =
+          hcStatus === "ok" &&
+          owner &&
+          (!owner.terminal_id || !terminals.some((t) => t.address === owner.terminal_id || t.id === owner.terminal_id));
+        if (!task.assignee || !ownerLive || ownerTerminalMissing) {
+          issues.push({
+            severity: "error",
+            code: "task_orphaned",
+            message: `Task ${task.id} is in_progress but assignee ${task.assignee ?? "(none)"} is not live`,
+            fix: `/bot retry ${task.id} --team ${team}`,
+          });
+        }
+      }
+    }
+
+    const membersToCheck = ["coordinator", ...bots.map((b) => b.name)];
+    for (const member of membersToCheck) {
+      try {
+        const read = new Set(this.store.getReadState(team, member).read_ids);
+        const unread = this.store.listMessages(team, member).filter((m) => !read.has(m.id)).length;
+        if (unread >= 5) {
+          issues.push({
+            severity: "warning",
+            code: "unread_backlog",
+            message: `Member ${member} has ${unread} unread mailbox messages`,
+            fix: member === "coordinator" ? `/bot inbox` : `/bot logs ${member} --team ${team}`,
+          });
+        }
+      } catch {
+        // ignore mailbox inspection errors
+      }
+    }
+
+    return {
+      ok: true,
+      team,
+      status: teamFile.status,
+      healthy: !issues.some((issue) => issue.severity === "error"),
+      hc_status: hcStatus,
+      gui_status: guiStatus,
+      issues,
+    };
+  }
+
+  /** Reset a blocked/cancelled or orphaned in_progress task to pending and re-dispatch when ready. */
+  async retryTask(
+    taskId: string,
+    options: {
+      team?: string;
+      assignee?: string;
+      reason?: string;
+      expectedEpoch?: number;
+      expectedDispatchVersion?: number;
+    } = {},
+  ): Promise<{
+    ok: true;
+    team: string;
+    task: Record<string, unknown>;
+    dispatched: boolean;
+    delivery?: string;
+    pending_deps: boolean;
+  }> {
+    await this.requireCoordinator("retry_task");
+    await this.hc.assertGate();
+    validateTaskId(taskId);
+    if (options.assignee !== undefined) {
+      validateBotName(options.assignee);
+    }
+    const team = await this.resolveTeam(options.team);
+
+    let scheduledTask: TaskFile | null = null;
+    let updatedTask: TaskFile | null = null;
+    let previousAssignee: string | null = null;
+    let targetAssignee: string | null = null;
+    let hasOpenDeps = false;
+    let expectedDispatchVersion: number | undefined;
+    let expectedMessageId: string | undefined;
+
+    this.store.withDagLock(team, () => {
+      this.store.withTaskLock(team, taskId, () => {
+        const teamFile = this.store.readTeam(team);
+        if (!teamFile) throw new PiBotError(`Team not found: ${team}`, "not_found");
+        if (teamFile.status !== "active") {
+          throw new PiBotError(`Team ${team} is not active (status: ${teamFile.status})`, "invalid_input");
+        }
+        const teamEpoch = teamFile.team_epoch ?? 1;
+        if (options.expectedEpoch !== undefined && options.expectedEpoch !== teamEpoch) {
+          throw new PiBotError(
+            `Team ${team} epoch changed (${options.expectedEpoch} -> ${teamEpoch}); refresh before retrying`,
+            "status_mismatch",
+          );
+        }
+
+        const current = this.store.readTask(team, taskId);
+        if (!current) throw new PiBotError(`Task not found: ${taskId}`, "not_found");
+        const currentVersion = current.dispatch_version ?? 0;
+        if (
+          options.expectedDispatchVersion !== undefined &&
+          options.expectedDispatchVersion !== currentVersion
+        ) {
+          throw new PiBotError(
+            `Task ${taskId} changed (dispatch_version ${options.expectedDispatchVersion} -> ${currentVersion}); refresh before retrying`,
+            "status_mismatch",
+          );
+        }
+
+        const currentOwner = current.assignee ? teamFile.bots[current.assignee] : undefined;
+        const isOrphanedInProgress =
+          current.status === "in_progress" && (!currentOwner || currentOwner.status !== "live");
+        const retryable =
+          current.status === "blocked" || current.status === "cancelled" || isOrphanedInProgress;
+        if (!retryable) {
+          throw new PiBotError(
+            `Task ${taskId} in status ${current.status} is not retryable`,
+            "invalid_input",
+          );
+        }
+
+        previousAssignee = current.assignee;
+        targetAssignee = options.assignee ?? current.assignee;
+        hasOpenDeps = current.depends_on.some(
+          (dep) => this.store.readTask(team, dep)?.status !== "done",
+        );
+
+        if (!hasOpenDeps) {
+          const targetBot = targetAssignee ? teamFile.bots[targetAssignee] : undefined;
+          if (!targetAssignee || !targetBot || targetBot.status !== "live") {
+            const hint = targetAssignee
+              ? `Run /bot restart ${targetAssignee} --team ${team} or pass --assignee <live-bot>`
+              : `Pass --assignee <live-bot>`;
+            throw new PiBotError(
+              `Cannot retry ${taskId}: target assignee ${targetAssignee ?? "(none)"} is not live (${targetBot?.status ?? "missing"}). ${hint}`,
+              "invalid_input",
+            );
+          }
+        } else if (targetAssignee && !teamFile.bots[targetAssignee]) {
+          throw new PiBotError(`Bot not found in team: ${targetAssignee}`, "not_found");
+        }
+
+        const ts = this.nowIso();
+        const nextVersion = currentVersion + 1;
+        const noteText = options.reason?.trim()
+          ? `Task retried: ${options.reason.trim()}`
+          : "Task retried by coordinator";
+        const pendingDispatch =
+          !hasOpenDeps && targetAssignee
+            ? {
+                message_id: `msg_${randomUUID()}`,
+                ts_ms: this.nowMs(),
+                target: targetAssignee,
+                target_instance_id: teamFile.bots[targetAssignee]?.instance_id ?? null,
+                dispatch_version: nextVersion,
+              }
+            : null;
+
+        const next: TaskFile = {
+          ...current,
+          status: "pending",
+          assignee: targetAssignee,
+          pending_notify: Boolean(hasOpenDeps && targetAssignee),
+          dispatch_version: nextVersion,
+          pending_dispatch: pendingDispatch,
+          guard_reset_at: ts,
+          status_or_artifact_updated_at: ts,
+          notes: [...current.notes, { ts, by: "coordinator", text: noteText }],
+          updated_at: ts,
+        };
+        this.store.writeJsonAtomic(this.store.taskPath(team, taskId), {
+          ...next,
+          schema_version: 1,
+          team,
+          id: taskId,
+        });
+        updatedTask = next;
+        if (pendingDispatch) {
+          scheduledTask = next;
+          expectedDispatchVersion = nextVersion;
+          expectedMessageId = pendingDispatch.message_id;
+        }
+      });
+    });
+
+    if (targetAssignee) {
+      const pairs: Array<[string, string]> = [["coordinator", targetAssignee]];
+      if (previousAssignee && previousAssignee !== targetAssignee) {
+        pairs.push([previousAssignee, targetAssignee]);
+      }
+      this.resetPairGuardsForMembers(team, pairs);
+    }
+
+    if (previousAssignee && previousAssignee !== targetAssignee) {
+      this.updateBotCurrentTask(team, previousAssignee, taskId, true);
+      await this.updateTaskLabel(team, previousAssignee, null);
+    }
+
+    let delivery: string | undefined;
+    if (scheduledTask && targetAssignee) {
+      delivery = await this.dispatchTaskAssignment(team, scheduledTask, targetAssignee, {
+        expectedDispatchVersion,
+        expectedMessageId,
+      });
+    }
+
+    this.appendEventSafe(team, {
+      kind: "task",
+      actor: "coordinator",
+      target: taskId,
+      task_id: taskId,
+      summary: { action: "retry", assignee: targetAssignee, pending_deps: hasOpenDeps },
+    });
+
+    const finalTask = this.store.readTask(team, taskId) ?? updatedTask!;
+    return {
+      ok: true,
+      team,
+      task: finalTask as unknown as Record<string, unknown>,
+      dispatched: Boolean(scheduledTask),
+      ...(delivery ? { delivery } : {}),
+      pending_deps: hasOpenDeps,
+    };
+  }
+
+  private builtinPresets(): TeamPreset[] {
+    return [
+      {
+        name: "dev-pair",
+        description: "coder (edit + worktree) + reviewer (readonly)",
+        source: "builtin",
+        bots: [
+          { name: "coder", role: "coder", mode: "edit", isolation: "worktree" },
+          { name: "reviewer", role: "reviewer", mode: "readonly", isolation: "none" },
+        ],
+      },
+      {
+        name: "review-squad",
+        description: "security + reviewer + tester (all readonly)",
+        source: "builtin",
+        bots: [
+          { name: "security", role: "security-reviewer", mode: "readonly", isolation: "none" },
+          { name: "reviewer", role: "code-reviewer", mode: "readonly", isolation: "none" },
+          { name: "tester", role: "test-reviewer", mode: "readonly", isolation: "none" },
+        ],
+      },
+    ];
+  }
+
+  /** List built-in and valid custom presets (~/.pi/bots/presets/*.json). Built-ins cannot be shadowed. */
+  listPresets(): TeamPreset[] {
+    const builtins = this.builtinPresets();
+    const builtinNames = new Set(builtins.map((p) => p.name));
+    const customs = this.store.listCustomPresets().filter((p) => !builtinNames.has(p.name));
+    return [...builtins, ...customs];
+  }
+
+  /** Idempotently apply a team preset with full pre-flight validation before creating or starting any Bot. */
+  async applyPreset(
+    presetName: string,
+    options: { team?: string; cwd?: string } = {},
+  ): Promise<{
+    ok: boolean;
+    team: string;
+    preset: string;
+    started: string[];
+    skipped: string[];
+    failed: Array<{ name: string; error: string }>;
+  }> {
+    await this.requireCoordinator("apply_preset");
+    await this.hc.assertGate();
+    const validPresetName = validatePresetName(presetName);
+    const builtin = this.builtinPresets().find((p) => p.name === validPresetName);
+    const preset = builtin ?? this.store.loadCustomPreset(validPresetName);
+
+    const team = await this.resolveTeam(options.team, { forInit: true });
+    const existingTeam = this.store.readTeam(team);
+    if (existingTeam && existingTeam.status !== "active") {
+      throw new PiBotError(
+        `Team ${team} is ${existingTeam.status}; cannot apply preset without explicit /bot init`,
+        "invalid_input",
+      );
+    }
+
+    const effectiveCwd = canonicalNativePath(options.cwd ?? existingTeam?.cwd ?? this.cwd);
+    const existingBots = existingTeam?.bots ?? {};
+    const toStart: Array<{ spec: PresetBotSpec; mode: BotMode; isolation: "none" | "worktree"; role: string; profile: string | null; model: string | null; thinking: string | null; canSpawn: boolean }> = [];
+    const skipped: string[] = [];
+
+    for (const spec of preset.bots) {
+      buildHcBotName(team, spec.name);
+      const loadedProfile = spec.profile !== undefined ? this.store.loadProfile(spec.profile) : null;
+      const mode = spec.mode ?? loadedProfile?.mode;
+      if (mode !== "readonly" && mode !== "edit") {
+        throw new PiBotError(
+          `Preset bot ${spec.name} is missing an explicit mode (and profile has no mode)`,
+          "invalid_input",
+        );
+      }
+      const isolation = spec.isolation ?? loadedProfile?.isolation ?? "none";
+      const role = spec.role || loadedProfile?.role || spec.name;
+      const profileName = spec.profile ?? null;
+      const model = spec.model ?? loadedProfile?.model ?? null;
+      const thinking = spec.thinking ?? loadedProfile?.thinking ?? null;
+      const canSpawn = spec.can_spawn ?? loadedProfile?.can_spawn ?? false;
+
+      if (mode === "edit") {
+        this.assertEditableCwd(effectiveCwd);
+        const wtBase = process.env[PI_BOT_WORKTREE_ENV]?.trim();
+        if (isolation === "worktree" && wtBase) this.assertEditableCwd(wtBase);
+      }
+
+      const existingBot = existingBots[spec.name];
+      if (existingBot) {
+        if (existingBot.status === "cleanup_pending") {
+          throw new PiBotError(
+            `Bot ${spec.name} is cleanup_pending; wait for cleanup before applying preset`,
+            "status_mismatch",
+          );
+        }
+        if (existingBot.status === "live" || existingBot.status === "starting") {
+          const configMatches =
+            existingBot.mode === mode &&
+            existingBot.isolation === isolation &&
+            existingBot.role === role &&
+            (existingBot.profile ?? null) === profileName &&
+            (existingBot.model ?? null) === model &&
+            (existingBot.thinking ?? null) === thinking &&
+            existingBot.can_spawn === canSpawn;
+          if (!configMatches) {
+            throw new PiBotError(
+              `Bot ${spec.name} is already ${existingBot.status} with conflicting configuration`,
+              "status_mismatch",
+            );
+          }
+          skipped.push(spec.name);
+          continue;
+        }
+      }
+
+      toStart.push({ spec, mode, isolation, role, profile: profileName, model, thinking, canSpawn });
+    }
+
+    const activeCount = Object.values(existingBots).filter(
+      (b) => b.status === "live" || b.status === "starting" || b.status === "cleanup_pending",
+    ).length;
+    if (activeCount + toStart.length > ACTIVE_BOT_LIMIT) {
+      throw new PiBotError(
+        `Applying preset ${preset.name} would exceed ${ACTIVE_BOT_LIMIT} active bots (${activeCount} active + ${toStart.length} new)`,
+        "invalid_input",
+      );
+    }
+
+    // Pre-flight check for edit + isolation="none" path overlap against existing active bots AND within preset.
+    const editNoWtExisting = Object.values(existingBots).filter(
+      (b) =>
+        (b.status === "live" || b.status === "starting" || b.status === "cleanup_pending") &&
+        b.mode === "edit" &&
+        b.isolation === "none",
+    );
+    const editNoWtNew = toStart.filter((entry) => entry.mode === "edit" && entry.isolation === "none");
+    if (editNoWtNew.length > 1) {
+      throw new PiBotError(
+        `Preset ${preset.name} defines multiple edit bots without worktree isolation on the same path`,
+        "invalid_input",
+      );
+    }
+    if (editNoWtNew.length === 1) {
+      for (const active of editNoWtExisting) {
+        if (workScopesOverlap(effectiveCwd, active.cwd)) {
+          throw new PiBotError(
+            `Preset bot ${editNoWtNew[0].spec.name} (edit, isolation=none) conflicts with active bot ${active.name}`,
+            "invalid_input",
+          );
+        }
+      }
+    }
+
+    if (!existingTeam) {
+      await this.initTeam({ action: "init_team", team, cwd: effectiveCwd });
+    }
+
+    const started: string[] = [];
+    const failed: Array<{ name: string; error: string }> = [];
+    for (const entry of toStart) {
+      try {
+        await this.startBot({
+          action: "start",
+          team,
+          name: entry.spec.name,
+          role: entry.role,
+          mode: entry.mode,
+          isolation: entry.isolation,
+          ...(entry.profile ? { profile: entry.profile } : {}),
+          ...(entry.model ? { model: entry.model } : {}),
+          ...(entry.thinking ? { thinking: entry.thinking } : {}),
+          can_spawn: entry.canSpawn,
+          cwd: effectiveCwd,
+        });
+        started.push(entry.spec.name);
+      } catch (err) {
+        failed.push({
+          name: entry.spec.name,
+          error: redact(err instanceof Error ? err.message : String(err), 240),
+        });
+      }
+    }
+
+    return {
+      ok: failed.length === 0,
+      team,
+      preset: preset.name,
+      started,
+      skipped,
+      failed,
+    };
   }
 
   async openDashboard(input: BotManageInput): Promise<BotManageResult> {
@@ -2950,6 +3763,7 @@ export class PiBotManager {
     team: string,
     task: TaskFile,
     target: string,
+    options: { expectedDispatchVersion?: number; expectedMessageId?: string } = {},
   ): Promise<string> {
     if (task.status === "done" || task.status === "cancelled") {
       return "target_finished";
@@ -2970,6 +3784,18 @@ export class PiBotManager {
     let currentTask = this.store.readTask(team, task.id) ?? task;
     if (currentTask.status === "done" || currentTask.status === "cancelled") {
       return "target_finished";
+    }
+    if (
+      options.expectedDispatchVersion !== undefined &&
+      (currentTask.dispatch_version ?? 0) !== options.expectedDispatchVersion
+    ) {
+      return "superseded";
+    }
+    if (
+      options.expectedMessageId !== undefined &&
+      currentTask.pending_dispatch?.message_id !== options.expectedMessageId
+    ) {
+      return "superseded";
     }
     if (!currentTask.pending_dispatch) {
       let prepared: TaskFile | null = null;
@@ -3008,6 +3834,15 @@ export class PiBotManager {
     const pending = currentTask.pending_dispatch;
     if (!pending) return "target_finished";
     const actualTarget = pending.target || target;
+    const latestBot = this.store.readTeam(team)?.bots?.[actualTarget];
+    if (
+      pending.target_instance_id &&
+      latestBot &&
+      (latestBot.instance_id ?? null) !== pending.target_instance_id
+    ) {
+      this.clearPendingDispatch(team, task.id, pending.message_id);
+      return "target_finished";
+    }
     const existingFile = path.join(
       this.store.mailboxDir(team, actualTarget),
       this.store.messageFileName({ ts_ms: pending.ts_ms, id: pending.message_id }),
@@ -3623,6 +4458,20 @@ export class PiBotManager {
     ) {
       throw new PiBotError("wait_ms must be between 0 and 30000", "invalid_input");
     }
+  }
+
+  private resetPairGuardsForMembers(team: string, pairs: Array<[string, string]>): void {
+    if (pairs.length === 0) return;
+    const ts = this.nowIso();
+    this.store.updateTeam(team, (current) => {
+      if (!current) return current as unknown as TeamFile;
+      const nextPairs: Record<string, string> = { ...current.pair_guard_reset_at };
+      for (const [a, b] of pairs) {
+        if (!a || !b || a === b) continue;
+        nextPairs[[a, b].sort().join("|")] = ts;
+      }
+      return { ...current, pair_guard_reset_at: nextPairs, updated_at: ts };
+    });
   }
 
   private resetPairGuard(team: string, target: string): void {

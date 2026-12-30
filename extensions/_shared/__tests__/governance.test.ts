@@ -600,3 +600,15 @@ test("each extension registers standalone, and all three share one governance le
   await fire("session_shutdown", { reason: "quit" });
   assert.equal(registry.sessions.has("shared-session"), false);
 });
+
+test("redactMultiline redacts multi-line heredocs before line splitting and strips BEL/control chars", async () => {
+  const { redactMultiline } = await jiti.import(pathToFileURL(path.join(sharedDir, "core/diagnostics.ts")).href) as any;
+  const input = "line0\r\ncommand: cat <<EOF\r\nabc123\r\nEOF\r\nsafe\x07line\x1b[31m!";
+  const out = redactMultiline(input, 20, 200);
+  assert.doesNotMatch(out, /abc123/);
+  assert.doesNotMatch(out, /\x07/);
+  assert.doesNotMatch(out, /\x1b/);
+  assert.match(out, /line0/);
+  assert.match(out, /\[redacted\]/);
+  assert.match(out, /safeline!/);
+});

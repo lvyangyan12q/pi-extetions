@@ -141,6 +141,31 @@ export function formatTokens(tokens: number | null): string {
   return `${Math.round(tokens)}`;
 }
 
+export function extractAssistantUsage(message: unknown): CacheStats | null {
+  return extractUsage(message);
+}
+
+/**
+ * Strictly O(1) status-bar summary for `agent_end`: reads only the single cached `CacheStats`
+ * from `message_end` and `ctx.model.contextWindow` (zero branch scan, zero array iteration,
+ * zero `ctx.getContextUsage()` call). Returns undefined when no valid usage exists.
+ */
+export function formatUsageStatus(
+  usage: CacheStats | null | undefined,
+  contextWindow?: number,
+  reserveTokens?: number,
+): string | undefined {
+  const tokens = usage?.totalTokens ?? null;
+  if (tokens === null || !Number.isFinite(tokens) || tokens <= 0) return undefined;
+  const window = typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 0;
+  const trigger = window > 0 && typeof reserveTokens === "number" && reserveTokens > 0
+    ? Math.max(0, window - reserveTokens)
+    : window;
+  const denom = trigger > 0 ? `/${formatTokens(trigger)}` : "";
+  const ch = usage && usage.cacheHitPercent !== null ? ` · CH ${usage.cacheHitPercent.toFixed(0)}%` : "";
+  return `ctx ${formatTokens(tokens)}${denom}${ch}`;
+}
+
 /** Pure, side-effect-free context breakdown anchored on real provider usage. */
 export function analyzeContext(input: ContextSnapshotInput): ContextBreakdown {
   const { messages, trimmer } = input;

@@ -1435,3 +1435,69 @@ test("/bot teams lists active and closed teams, marks current team, and rejects 
   assert.equal(mock.notifications.at(-1)?.level, "error");
   assert.match(mock.notifications.at(-1)?.text ?? "", /Unexpected argument for \/bot teams/);
 });
+
+test("/bot diff, summary, doctor, retry, and preset subcommands dispatch cleanly and validate arguments", async (t) => {
+  const mod = await loadExtensionModule("../index.ts");
+  const register = mod.default;
+  const root = setupTempBotRoot(t, "pi-bot-index-v4-");
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const fakeManager: any = {
+    identity: { kind: "coordinator", team: "alpha", member: "coordinator", can_spawn: true, terminal_id: "t1" },
+    lastTeam: "alpha",
+    activeTeam: "alpha",
+    store: {} as any,
+    async discoverIdentity() { return this.identity; },
+    buildStatusBar() { return "🤖 alpha"; },
+    dispose() {},
+    async inspectBotDiff(name: string, opts: any) {
+      calls.push({ method: "inspectBotDiff", args: [name, opts] });
+      return { ok: true, team: "alpha", name, status: "live", isolation: "worktree", path: "/wt", worktree_path: "/wt", exists: true, is_git: true, inspect_state: "ok", base_head_recorded: "abc", base_head: "abc", head: "def", head_moved: true, dirty: true, clean: false, in_progress: false, locked: false, registered: true, untracked_files: [], diff_stat: " 1 file changed" };
+    },
+    async summarizeTeam(opts: any) {
+      calls.push({ method: "summarizeTeam", args: [opts] });
+      return { ok: true, team: "alpha", status: "active", cwd: "/repo", bots: [], tasks_summary: { pending: 0, in_progress: 0, review: 0, blocked: 1, done: 0, cancelled: 0 }, artifacts: [], worktrees: [] };
+    },
+    async diagnoseTeam(opts: any) {
+      calls.push({ method: "diagnoseTeam", args: [opts] });
+      return { ok: true, team: "alpha", status: "active", healthy: true, hc_status: "ok", gui_status: "ok", issues: [] };
+    },
+    async retryTask(id: string, opts: any) {
+      calls.push({ method: "retryTask", args: [id, opts] });
+      return { ok: true, team: "alpha", task: {}, dispatched: true, delivery: "woken_idle", pending_deps: false };
+    },
+    listPresets() {
+      calls.push({ method: "listPresets", args: [] });
+      return [{ name: "dev-pair", description: "pair", source: "builtin", bots: [{ name: "coder", role: "coder" }, { name: "reviewer", role: "reviewer" }] }];
+    },
+    async applyPreset(name: string, opts: any) {
+      calls.push({ method: "applyPreset", args: [name, opts] });
+      return { ok: true, team: "alpha", preset: name, started: ["coder"], skipped: ["reviewer"], failed: [] };
+    },
+  };
+
+  const mock = createPiMock(root);
+  register(mock.pi, { manager: fakeManager, enableWatchers: false });
+  const botCmd = mock.commands.get("bot")!;
+
+  await botCmd.handler("diff coder --team alpha", mock.ctx);
+  assert.match(mock.notifications.at(-1)?.text ?? "", /Diff alpha\/coder/);
+
+  await botCmd.handler("summary alpha", mock.ctx);
+  assert.match(mock.notifications.at(-1)?.text ?? "", /Summary alpha/);
+
+  await botCmd.handler("doctor alpha", mock.ctx);
+  assert.match(mock.notifications.at(-1)?.text ?? "", /Doctor alpha \[active\] healthy=true/);
+
+  await botCmd.handler("retry tsk_12345678 --assignee coder --team alpha", mock.ctx);
+  assert.match(mock.notifications.at(-1)?.text ?? "", /Retried alpha\/tsk_12345678/);
+
+  await botCmd.handler("preset list", mock.ctx);
+  assert.match(mock.notifications.at(-1)?.text ?? "", /dev-pair \[builtin\]/);
+
+  await botCmd.handler("preset dev-pair --team alpha", mock.ctx);
+  assert.match(mock.notifications.at(-1)?.text ?? "", /Preset dev-pair on alpha/);
+
+  assert.equal(calls.length, 6);
+  await botCmd.handler("diff", mock.ctx);
+  assert.equal(mock.notifications.at(-1)?.level, "error");
+});

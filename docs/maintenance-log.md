@@ -10,7 +10,7 @@
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2 增强）+ `extensions/mini-subagent`（4 工具 + `/agents` + Widget/`/agents view` + worktree）+ `extensions/context-trim`（微压缩 + `/context` 查看器）+ `extensions/file-outline`（只读单工具 `file_outline`，单文件行号大纲 <= 3 KB）+ `extensions/pi-bot`（Phase 1–3：4 工具 + `/bot` + `dashboard.ts` 单团队/`--all` 全局看板）；共享 `extensions/_shared/`，详见 [governance-design.md](governance-design.md) | `npm test` **276/276 通过**（20 个文件）；本机 12 扩展离线冷加载 0 报错 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2 增强）+ `extensions/mini-subagent`（4 工具 + `/agents` + Widget/`/agents view` + worktree）+ `extensions/context-trim`（微压缩 + `/context`/`/context-view` + O(1) 页脚）+ `extensions/file-outline`（只读单工具 `file_outline`，单文件行号大纲 <= 3 KB）+ `extensions/pi-bot`（Phase 1–4：4 工具 + `/bot` + `dashboard.ts` 单团队/`--all` 全局看板 + 验收/巡检/重派/预设） | `npm test` **282/282 通过**（20 个文件）；本机 12 扩展离线冷加载 0 报错 |
 | 启用插件 | `pi-web-access`、`pi-btw`、`cc-safety-net`、`@ff-labs/pi-fff`；5 个自研扩展（含 `file-outline`）均已挂载进本机 `settings.json` | 12 个扩展离线冷加载 0 报错；`pi-context-view`、`pi-deltabox`、`@plannotator/pi-extension` 已停用，`pi-subagents`/`orca-*` 已清理 |
 | 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 6 个 Magpie 1M 模型，2026-12-29 调优为 `reserveTokens=720000`（触发线 280k）、`keepRecentTokens=12000`（缓解中文 `chars/4` 低估导致的 3–5 分钟高频压缩） | `SettingsManager` 解析 0 报错；`dcom2` 实测此前 180k 线触发 30 次压缩；按压缩后约 65k–90k tokens 的实测占用，180k→280k 触发线使单轮压缩间的净余量约从 90k–115k 增至 190k–215k |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
@@ -28,6 +28,20 @@
 ---
 
 ## 二、更新记录日志
+
+### 2026-12-30 · `context-trim` `/context-view` 与 O(1) 页脚 + `pi-bot` Phase 4 验收/自检/重派/预设编排（含 Codex `t1c` 五项联合评审修复）
+
+1. **`context-trim` O(1) 用量页脚与 `/context-view` 别名（`extensions/context-trim/{viewer,index}.ts`）**：
+   - 修复 `t1c` 指出的 P0 性能隐患：废弃 `agent_end` 中调用 `ctx.getContextUsage()` 与逆扫 `event.messages`；改为 `message_end` 仅缓存最新一条有效 assistant `usage`（`agent_start`/`session_start`/`session_shutdown`/`session_tree`/`session_compact` 清空），`agent_end` 仅读取该单条缓存与 `ctx.model.contextWindow` 更新 `USAGE_STATUS_KEY = "context-view"`（`ctx <used>/<trigger> · CH <pct>%`），并用 `Proxy` 零扫与 `getContextUsageCalls === 0` 单测锁定。
+   - 新增 `/context-view` 命令作为 `/context` 按需查看器别名。
+2. **共享整块多行脱敏（`extensions/_shared/core/diagnostics.ts`）**：
+   - 新增 `redactMultiline(text, maxLines, maxLineChars)`：先整块执行 `redactCore`（防止 `command: cat <<EOF\n...\nEOF` 多行 heredoc 跨行泄露），再截取尾部、剥离控制符/BEL `\x07` 与按行裁剪；`pi-bot` `readBotLogs`、Diff 与看板 `l` 日志弹窗统一复用。
+3. **`pi-bot` Phase 4 核心能力与竞态加固（`extensions/pi-bot/{store,manager,dashboard,index}.ts`）**：
+   - **只读验收与巡检**：新增 `inspectBotDiff`（`/bot diff <name> [--team <t>]`）、`summarizeTeam`（`/bot summary [team]`）与 `diagnoseTeam`（`/bot doctor [team]`），严格只读不触发 `reconcileTeamState` 或目录清理，`hc` 不可用时降级标 `hc_status: "unknown"`。
+   - **任务重派与既有缺陷修复**：新增 `retryTask`（`/bot retry <task_id> [--assignee <name>] [--team <t>]`），在 `DAG -> task` 锁内校验 `team_epoch`/`dispatch_version` 与可重试状态，依赖满足时强制目标属主 `live`（否则原样拒绝），仅重置相关 `pair_guard_reset_at`；同步修复 `restartBot` 使用合法 `MessageType: "task"` 且 `send` 失败时不误报 `resumed_task_id`、`dispatchTaskAssignment` 校验 version/instance、`blockTasksAndAlert` 锁内重验归属/状态。
+   - **团队预设编排**：`store.ts` 新增 `presetsDir`/`loadCustomPreset`/`listCustomPresets`（限定 `presets/` 子目录 `realpath`、<= 64 KB 普通文件、未传 `profile` 时强制显式 `mode`）；`manager.ts` 内置 `dev-pair` 与 `review-squad`，`applyPreset`（`/bot preset`）禁止自定义覆盖内置、拒绝自动复活 `closed` 团队，并在启动前预检权限、容量与同路径 `edit` 冲突，实现幂等启动。
+   - **看板增强（保持纯 Node）**：`dashboard.ts` 新增 `d`（Diff 弹窗）、`D`（Doctor 弹窗）、`x`（绑定 `team+epoch+version` 确认重试，只读/切团队拒绝或取消）、顶栏 `⚠ N alerts` 徽标与按团队记录的升高单次 `\x07` 响铃（首次加载、切团队及刷新失败不误响）；`governance.test.ts` 纯 Node 导入图与 `pi-bot/index.test.ts` 4 工具 / <= 4.5 KB 门控持续通过。
+4. **验证**：`npm test` **282/282 通过**（20 个文件）；本机 `~/.pi/agent/settings.json` 离线 `DefaultResourceLoader` 冷加载全部 **12 个扩展 0 报错**（含 `context-view` 与 `bot`）。
 
 ### 2026-12-30 · 新增 `file-outline`（P1）：单文件只读结构大纲定位（<= 3 KB UTF-8）
 

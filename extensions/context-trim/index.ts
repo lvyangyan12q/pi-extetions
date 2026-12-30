@@ -1,8 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ContextTrimmer, formatBytes, formatFreezeNotice, type ContextTrimStatus } from "./trimmer.ts";
-import { analyzeContext, createContextViewerComponent, formatContextReport, type ToolInfoLike } from "./viewer.ts";
+import { analyzeContext, createContextViewerComponent, extractAssistantUsage, formatContextReport, formatUsageStatus, type CacheStats, type ToolInfoLike } from "./viewer.ts";
 
 const STATUS_KEY = "context-trim";
+const USAGE_STATUS_KEY = "context-view";
 const USAGE = "Usage: /context-trim [status|view|on|off|now|reset]";
 
 export interface ContextTrimOptions {
@@ -75,8 +76,12 @@ export default function registerContextTrim(pi: ExtensionAPI, options: ContextTr
   let uiCtx: ExtensionContext | undefined;
   /** Re-sync the status bar on the next request after `/context-trim now` or `off -> on` (no per-turn churn). */
   let statusDirty = false;
+  let lastAssistantUsage: CacheStats | null = null;
   const setStatus = (text: string | undefined) => {
     if (uiCtx?.hasUI) uiCtx.ui.setStatus(STATUS_KEY, text);
+  };
+  const setUsageStatus = (text: string | undefined) => {
+    if (uiCtx?.hasUI) uiCtx.ui.setStatus(USAGE_STATUS_KEY, text);
   };
 
   const loadContextReport = (ctx: ExtensionContext) => {
@@ -129,39 +134,73 @@ export default function registerContextTrim(pi: ExtensionAPI, options: ContextTr
     return result.messages ? { messages: result.messages } : undefined;
   });
 
+  // Strictly O(1) footer cache: capture the latest valid assistant usage in `message_end` and render at `agent_end`.
+  // Never calls `ctx.getContextUsage()` or scans `event.messages` per turn.
+  pi.on("agent_start", () => {
+    lastAssistantUsage = null;
+  });
+
+  pi.on("message_end", (event) => {
+    const usage = extractAssistantUsage((event as { message?: unknown } | undefined)?.message);
+    if (usage) lastAssistantUsage = usage;
+  });
+
+  pi.on("agent_end", (_event, ctx) => {
+    uiCtx = ctx;
+    if (!ctx?.hasUI) return;
+    const contextWindow = (ctx.model as { contextWindow?: number } | undefined)?.contextWindow;
+    const label = formatUsageStatus(lastAssistantUsage, contextWindow, resolveReserveTokens(pi, ctx));
+    setUsageStatus(label);
+  });
+
   pi.on("session_start", (_event, ctx) => {
     uiCtx = ctx;
     statusDirty = false;
+    lastAssistantUsage = null;
     trimmer.clearSession();
     setStatus(undefined);
+    setUsageStatus(undefined);
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
     uiCtx = ctx;
     statusDirty = false;
+    lastAssistantUsage = null;
     trimmer.clearSession();
     setStatus(undefined);
+    setUsageStatus(undefined);
   });
 
   // `/tree` switched to another branch: its history is a different conversation, so nothing carries over.
   pi.on("session_tree", (_event, ctx) => {
     uiCtx = ctx;
     statusDirty = false;
+    lastAssistantUsage = null;
     trimmer.onBranchSwitch();
     setStatus(undefined);
+    setUsageStatus(undefined);
   });
 
   // The frozen placeholders pointed at history that compaction rewrote; start over and nudge when it keeps happening.
   pi.on("session_compact", (event, ctx) => {
     uiCtx = ctx;
     statusDirty = false;
+    lastAssistantUsage = null;
     const reminder = trimmer.onCompacted(event.reason === "manual");
     setStatus(undefined);
+    setUsageStatus(undefined);
     if (reminder && ctx?.hasUI) ctx.ui.notify(reminder, "warning");
   });
 
   pi.registerCommand("context", {
     description: "按需查看当前上下文真实占比、前缀缓存命中率与 Top-10 大工具输出（零每轮开销）",
+    async handler(_args, ctx) {
+      await openContextView(ctx);
+    },
+  });
+
+  pi.registerCommand("context-view", {
+    description: "按需查看当前上下文真实占比、前缀缓存命中率与 Top-10 大工具输出（/context 别名）",
     async handler(_args, ctx) {
       await openContextView(ctx);
     },

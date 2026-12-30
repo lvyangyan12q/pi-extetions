@@ -6,8 +6,10 @@ import type { BotMessage, BotRecord, EventFile, TaskFile, TeamFile } from "./sto
 import { createHcClient, HcClient } from "./hc-client.ts";
 import { createHerdrAppClient, HerdrAppClient } from "./herdr-app-client.ts";
 import { PiBotManager } from "./manager.ts";
-import { redact } from "../_shared/core/diagnostics.ts";
+import { redact, redactMultiline } from "../_shared/core/diagnostics.ts";
 import { clipDisplayWidth, displayWidth, stripControlSequences } from "../_shared/core/display.ts";
+import { resolveWorktreeRoot } from "../_shared/core/repo-scope.ts";
+import { inspectWorktree } from "../_shared/worktree.ts";
 export { clipDisplayWidth, displayWidth } from "../_shared/core/display.ts";
 
 export interface TeamHubSummary {
@@ -36,10 +38,17 @@ export interface DashboardData {
 }
 
 export interface DashboardModal {
-  type: "task" | "event" | "message" | "logs";
+  type: "task" | "event" | "message" | "logs" | "diff" | "doctor";
   id: string;
   title: string;
   lines: string[];
+}
+
+export interface RetryConfirmation {
+  team: string;
+  teamEpoch: number;
+  taskId: string;
+  dispatchVersion: number;
 }
 
 export interface DashboardRenderOptions {
@@ -50,6 +59,7 @@ export interface DashboardRenderOptions {
   modal?: DashboardModal | null;
   confirmStop?: string | null;
   confirmRestart?: string | null;
+  confirmRetry?: RetryConfirmation | null;
   readonly?: boolean;
   hubMode?: boolean;
   notice?: string;
@@ -251,9 +261,13 @@ export function renderDashboard(data: DashboardData, options: DashboardRenderOpt
           ? " [read-only]"
           : "";
   const titlePrefix = options.hubMode ? "pi-bot hub" : "pi-bot dashboard";
+  const alertCount =
+    data.bots.filter((bot) => bot.status === "crashed").length +
+    data.tasks.filter((task) => task.status === "blocked").length;
+  const alertSuffix = alertCount > 0 ? ` · ⚠ ${alertCount} alerts` : "";
   const headerLines = [
     fit(
-      `${titlePrefix} · team ${data.team || "(none)"}${teamStatusSuffix}${
+      `${titlePrefix} · team ${data.team || "(none)"}${teamStatusSuffix}${alertSuffix}${
         options.disconnected ? " · events: 3s poll fallback" : ""
       }`,
     ),
@@ -274,10 +288,10 @@ export function renderDashboard(data: DashboardData, options: DashboardRenderOpt
   headerLines.push(fit("═".repeat(Math.min(width, 80))));
   const footerLine = fit(
     options.hubMode
-      ? "Keys: [/] or 1-9 team · ↑/↓ select · Tab pane · f focus · l logs · k stop · R restart · t task · m message · r refresh · q quit"
+      ? "Keys: [/] or 1-9 team · ↑/↓ select · Tab pane · f focus · l logs · d diff · D doctor · k stop · R restart · x retry · t task · m message · r refresh · q quit"
       : isReadonly
-        ? "Keys: ↑/↓ select · Tab pane · l logs · t task · m message · r refresh · q quit (read-only)"
-        : "Keys: ↑/↓ select · Tab pane · f focus · l logs · k stop · R restart · t task · m message · r refresh · q quit",
+        ? "Keys: ↑/↓ select · Tab pane · l logs · d diff · D doctor · t task · m message · r refresh · q quit (read-only)"
+        : "Keys: ↑/↓ select · Tab pane · f focus · l logs · d diff · D doctor · k stop · R restart · x retry · t task · m message · r refresh · q quit",
   );
   const noticeLines = options.notice
     ? splitSanitizedLines(options.notice).map((line) => fit(`[notice] ${line}`))
@@ -294,7 +308,13 @@ export function renderDashboard(data: DashboardData, options: DashboardRenderOpt
             `Restart bot "${stripControlSequences(options.confirmRestart)}"? Press y to confirm, n or Esc to cancel.`,
           ),
         ]
-      : [];
+      : options.confirmRetry
+        ? [
+            fit(
+              `Retry task "${stripControlSequences(options.confirmRetry.taskId)}" on team "${stripControlSequences(options.confirmRetry.team)}"? Press y to confirm, n or Esc to cancel.`,
+            ),
+          ]
+        : [];
   let modalLines: string[] = [];
   if (options.modal) {
     modalLines.push(fit(`══ ${stripControlSequences(options.modal.title)} ══`));
@@ -401,11 +421,14 @@ export class DashboardApp {
   modal: DashboardModal | null;
   confirmStop: string | null;
   confirmRestart: string | null;
+  confirmRetry: RetryConfirmation | null;
   notice: string;
   running: boolean;
   pollingFallback: boolean;
   pollCount: number;
   lastFrame: string;
+  private viewGeneration: number;
+  private alertCountsByTeam: Map<string, number>;
   private streamHandle: { stop: () => void; done: Promise<void> } | null;
   private streamController: AbortController | null;
   private pollingTimer: ReturnType<typeof setInterval> | null;
@@ -456,11 +479,14 @@ export class DashboardApp {
     this.modal = null;
     this.confirmStop = null;
     this.confirmRestart = null;
+    this.confirmRetry = null;
     this.notice = "";
     this.running = false;
     this.pollingFallback = false;
     this.pollCount = 0;
     this.lastFrame = "";
+    this.viewGeneration = 0;
+    this.alertCountsByTeam = new Map();
     this.streamHandle = null;
     this.streamController = null;
     this.pollingTimer = null;
@@ -524,6 +550,16 @@ export class DashboardApp {
       }
       next.bot_hc_status = statuses;
       this.data = next;
+      if (this.team && next.teamFile) {
+        const alertCount =
+          next.bots.filter((bot) => bot.status === "crashed").length +
+          next.tasks.filter((task) => task.status === "blocked").length;
+        const prevAlertCount = this.alertCountsByTeam.get(this.team);
+        this.alertCountsByTeam.set(this.team, alertCount);
+        if (prevAlertCount !== undefined && alertCount > prevAlertCount && this.running && writeFrame) {
+          this.output?.write?.("\x07");
+        }
+      }
     } catch (err) {
       this.notice = `Refresh error: ${err instanceof Error ? err.message : String(err)}`;
     }
@@ -540,6 +576,7 @@ export class DashboardApp {
       modal: this.modal,
       confirmStop: this.confirmStop,
       confirmRestart: this.confirmRestart,
+      confirmRetry: this.confirmRetry,
       readonly: this.readonlyMode,
       hubMode: this.hubMode,
       notice: this.notice,
@@ -673,6 +710,11 @@ export class DashboardApp {
   stop(): void {
     if (this.stopping) return;
     this.stopping = true;
+    this.viewGeneration++;
+    this.confirmStop = null;
+    this.confirmRestart = null;
+    this.confirmRetry = null;
+    this.modal = null;
     const wasRunning = this.running;
     this.running = false;
     if (this.pollingTimer) {
@@ -798,6 +840,14 @@ export class DashboardApp {
     }
   }
 
+  private isCurrentTeamWritable(): boolean {
+    return (
+      !this.readonlyMode &&
+      this.data.teamFile?.status === "active" &&
+      this.manager.identity?.kind !== "worker"
+    );
+  }
+
   async handleKey(key: string): Promise<void> {
     if (key === "q" || key === "ctrl_c") {
       this.stop();
@@ -835,8 +885,25 @@ export class DashboardApp {
       }
       return;
     }
+    if (this.confirmRetry) {
+      if (key === "y" || key === "Y") {
+        const pending = this.confirmRetry;
+        this.confirmRetry = null;
+        await this.retryTaskConfirmed(pending);
+        this.writeFrame();
+        return;
+      }
+      if (key === "n" || key === "N" || key === "escape") {
+        this.confirmRetry = null;
+        this.notice = "Retry cancelled";
+        this.writeFrame();
+        return;
+      }
+      return;
+    }
     if (this.modal) {
       if (key === "escape") {
+        this.viewGeneration++;
         this.modal = null;
         this.writeFrame();
       }
@@ -849,6 +916,11 @@ export class DashboardApp {
         const delta = key === "]" ? 1 : -1;
         const nextIndex = (currentIndex + delta + this.data.teams.length) % this.data.teams.length;
         this.team = this.data.teams[nextIndex].team;
+        this.viewGeneration++;
+        this.confirmStop = null;
+        this.confirmRestart = null;
+        this.confirmRetry = null;
+        this.modal = null;
         this.selected = { bots: 0, tasks: 0, events: 0 };
         this.notice = `Switched to team ${this.team}`;
         await this.refresh(false);
@@ -859,6 +931,11 @@ export class DashboardApp {
         const idx = Number(key) - 1;
         if (idx < this.data.teams.length) {
           this.team = this.data.teams[idx].team;
+          this.viewGeneration++;
+          this.confirmStop = null;
+          this.confirmRestart = null;
+          this.confirmRetry = null;
+          this.modal = null;
           this.selected = { bots: 0, tasks: 0, events: 0 };
           this.notice = `Switched to team ${this.team}`;
           await this.refresh(false);
@@ -868,7 +945,7 @@ export class DashboardApp {
       }
     }
 
-    const isReadonlyTeam = this.readonlyMode || this.data.teamFile?.status === "closed";
+    const isReadonlyTeam = !this.isCurrentTeamWritable();
     const paneKey = this.paneKey();
     if (key === "tab") {
       this.paneIndex = (this.paneIndex + 1) % PANE_KEYS.length;
@@ -906,20 +983,130 @@ export class DashboardApp {
         this.writeFrame();
         return;
       }
+      const reqTeam = this.team;
+      const reqGen = ++this.viewGeneration;
       try {
         const read = await this.hc.read(bot.terminal_id, { lines: 40 });
-        const safeLines = String(read.output ?? "")
-          .split(/\r?\n/)
-          .map((line) => (line.trim() ? redact(line, 240) : ""));
+        if (!this.running || this.team !== reqTeam || this.viewGeneration !== reqGen) return;
+        const safeText = redactMultiline(String(read.output ?? ""), 40, 240);
+        const safeLines = safeText ? safeText.split("\n") : ["(no screen output)"];
         this.modal = {
           type: "logs",
           id: bot.name,
           title: `Logs ${bot.name} (${bot.terminal_id})`,
-          lines: safeLines.length > 0 ? safeLines : ["(no screen output)"],
+          lines: safeLines,
         };
       } catch (err) {
-        this.notice = `Read logs failed: ${err instanceof Error ? err.message : String(err)}`;
+        if (!this.running || this.team !== reqTeam || this.viewGeneration !== reqGen) return;
+        this.notice = `Read logs failed: ${redact(err instanceof Error ? err.message : String(err), 160)}`;
       }
+      this.writeFrame();
+      return;
+    }
+    if (key === "d") {
+      const bot = this.data.bots[this.selected.bots];
+      if (!bot) {
+        this.notice = "No bot selected";
+        this.writeFrame();
+        return;
+      }
+      const reqTeam = this.team;
+      const reqGen = ++this.viewGeneration;
+      const targetPath = bot.worktree_path ?? bot.cwd;
+      const lines: string[] = [
+        `bot: ${bot.name} [${bot.status}] isolation=${bot.isolation}`,
+        `path: ${redact(targetPath, 200)}`,
+        `recorded_base_head: ${bot.base_head ?? "-"}`,
+      ];
+      if (!fs.existsSync(targetPath)) {
+        lines.push(`state: ${bot.worktree_path ? "missing_worktree" : "missing_path"}`);
+      } else if (!resolveWorktreeRoot(targetPath)) {
+        lines.push("state: non_git");
+      } else {
+        try {
+          const info = await inspectWorktree(targetPath, bot.base_head ?? undefined);
+          if (!this.running || this.team !== reqTeam || this.viewGeneration !== reqGen) return;
+          const headMoved = Boolean(bot.base_head && info.head !== bot.base_head);
+          lines.push(
+            `head: ${info.head}${headMoved ? " (moved)" : ""}`,
+            `dirty: ${info.dirty} · clean: ${info.clean} · in_progress: ${info.in_progress} · locked: ${info.locked}`,
+          );
+          if (info.untracked_files.length > 0) {
+            lines.push(`untracked (${info.untracked_files.length}): ${info.untracked_files.map((f) => redact(f, 120)).join(", ")}`);
+          }
+          const stat = redactMultiline(info.diff_stat, 60, 220);
+          lines.push(stat ? `diff --stat:\n${stat}` : "diff --stat: (none)");
+        } catch (err) {
+          if (!this.running || this.team !== reqTeam || this.viewGeneration !== reqGen) return;
+          lines.push(`inspect_error: ${redact(err instanceof Error ? err.message : String(err), 200)}`);
+        }
+      }
+      if (!this.running || this.team !== reqTeam || this.viewGeneration !== reqGen) return;
+      this.modal = {
+        type: "diff",
+        id: bot.name,
+        title: `Diff ${bot.name} (${reqTeam})`,
+        lines,
+      };
+      this.writeFrame();
+      return;
+    }
+    if (key === "D") {
+      if (!this.team) {
+        this.notice = "No team selected";
+        this.writeFrame();
+        return;
+      }
+      const reqTeam = this.team;
+      const reqGen = ++this.viewGeneration;
+      try {
+        const diag = await this.manager.diagnoseTeam({ team: reqTeam });
+        if (!this.running || this.team !== reqTeam || this.viewGeneration !== reqGen) return;
+        const lines: string[] = [
+          `team: ${diag.team} [${diag.status}] · healthy=${diag.healthy} · hc=${diag.hc_status} · gui=${diag.gui_status}`,
+          `issues: ${diag.issues.length}`,
+          ...diag.issues.map(
+            (issue) => `[${issue.severity}] ${issue.code}: ${stripControlSequences(redact(issue.message, 180))} -> ${stripControlSequences(issue.fix)}`,
+          ),
+        ];
+        this.modal = {
+          type: "doctor",
+          id: diag.team,
+          title: `Doctor ${diag.team}`,
+          lines,
+        };
+      } catch (err) {
+        if (!this.running || this.team !== reqTeam || this.viewGeneration !== reqGen) return;
+        this.notice = `Doctor failed: ${redact(err instanceof Error ? err.message : String(err), 160)}`;
+      }
+      this.writeFrame();
+      return;
+    }
+    if (key === "x") {
+      if (isReadonlyTeam) {
+        this.notice = "Read-only view: cannot retry tasks on this team";
+        this.writeFrame();
+        return;
+      }
+      const task = this.data.tasks[this.selected.tasks];
+      if (!task) {
+        this.notice = "No task selected";
+        this.writeFrame();
+        return;
+      }
+      const owner = task.assignee ? this.data.bots.find((b) => b.name === task.assignee) : undefined;
+      const isOrphaned = task.status === "in_progress" && (!owner || owner.status !== "live");
+      if (task.status !== "blocked" && task.status !== "cancelled" && !isOrphaned) {
+        this.notice = `Task ${task.id} (${task.status}) is not retryable`;
+        this.writeFrame();
+        return;
+      }
+      this.confirmRetry = {
+        team: this.team,
+        teamEpoch: this.data.teamFile?.team_epoch ?? 1,
+        taskId: task.id,
+        dispatchVersion: task.dispatch_version ?? 0,
+      };
       this.writeFrame();
       return;
     }
@@ -1038,6 +1225,33 @@ export class DashboardApp {
         this.notice = `${err.code}: ${err.message}`;
       } else {
         this.notice = err instanceof Error ? err.message : String(err);
+      }
+    }
+    await this.refresh(false);
+  }
+  private async retryTaskConfirmed(pending: RetryConfirmation): Promise<void> {
+    if (
+      this.team !== pending.team ||
+      !this.isCurrentTeamWritable() ||
+      (this.data.teamFile?.team_epoch ?? 1) !== pending.teamEpoch
+    ) {
+      this.notice = "Retry cancelled: team or permission state changed";
+      return;
+    }
+    try {
+      const result = await this.manager.retryTask(pending.taskId, {
+        team: pending.team,
+        expectedEpoch: pending.teamEpoch,
+        expectedDispatchVersion: pending.dispatchVersion,
+      });
+      this.notice = result.dispatched
+        ? `Retried ${pending.taskId} (${result.delivery ?? "dispatched"})`
+        : `Retried ${pending.taskId} (pending dependencies)`;
+    } catch (err) {
+      if (isPiBotError(err)) {
+        this.notice = `${err.code}: ${redact(err.message, 160)}`;
+      } else {
+        this.notice = redact(err instanceof Error ? err.message : String(err), 160);
       }
     }
     await this.refresh(false);

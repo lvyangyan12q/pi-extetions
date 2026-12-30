@@ -647,7 +647,7 @@ export default function piBotExtension(
 
   pi.registerCommand("bot", {
     description:
-      "Manage pi-bot: /bot [status [team]|teams|use <team>|init [team]|start <name> [options]|restart <name> [--team <t>]|logs <name> [lines] [--team <t>]|tasks|send <name> <message>|inbox|focus <name|dashboard>|open-dashboard [team|--all]|stop <name|all> [--remove-worktree]|close-team [team]|prune-team <team>]",
+      "Manage pi-bot: /bot [status [team]|teams|use <team>|init [team]|start <name> [options]|preset [list|<name> [--team <t>]]|restart <name> [--team <t>]|logs <name> [lines] [--team <t>]|diff <name> [--team <t>]|summary [team]|doctor [team]|retry <task_id> [--assignee <name>] [--team <t>]|tasks|send <name> <message>|inbox|focus <name|dashboard>|open-dashboard [team|--all]|stop <name|all> [--remove-worktree]|close-team [team]|prune-team <team>]",
     async handler(args: unknown, ctx: ExtensionContext) {
       const instance = ensureManager(ctx);
       try {
@@ -805,6 +805,110 @@ export default function piBotExtension(
           );
           return;
         }
+        if (sub === "diff") {
+          if (tokens.length === 0) throw new Error("Usage: /bot diff <name> [--team <team>]");
+          const name = tokens[0];
+          let team: string | undefined;
+          for (let i = 1; i < tokens.length; i++) {
+            if (tokens[i] === "--team") {
+              if (!tokens[i + 1]) throw new Error("--team requires a value");
+              team = tokens[++i];
+            } else {
+              throw new Error(`Unknown diff option: ${tokens[i]}`);
+            }
+          }
+          const res = await instance.inspectBotDiff(name, { team });
+          const header = `Diff ${res.team}/${res.name} [${res.status}] (${res.inspect_state}) path=${res.path}`;
+          const detail =
+            res.inspect_state === "ok"
+              ? `head=${res.head ?? "-"} base=${res.base_head ?? "-"}${res.head_moved ? " (moved)" : ""} dirty=${String(res.dirty)} untracked=${res.untracked_files.length}\n${res.diff_stat || "(no diff)"}`
+              : res.error
+                ? `error: ${res.error}`
+                : "(no git diff)";
+          ctx.ui.notify(`${header}\n${detail}`, "info");
+          return;
+        }
+        if (sub === "summary") {
+          if (tokens.length > 1) throw new Error("Usage: /bot summary [team]");
+          const res = await instance.summarizeTeam(tokens[0] ? { team: tokens[0] } : {});
+          const botLines = res.bots.length
+            ? res.bots.map((b) => `${String(b.name)} [${String(b.status)}] task=${String(b.current_task_id ?? "-")}`).join(", ")
+            : "(none)";
+          const wtLines = res.worktrees.length
+            ? res.worktrees.map((w) => `${w.bot}:${w.inspect_state}(dirty=${String(w.dirty)},moved=${String(w.head_moved)})`).join(", ")
+            : "(none)";
+          const artLines = res.artifacts.length
+            ? res.artifacts.map((a) => `${a.task_id}: ${a.artifacts.join(", ")}`).join("\n")
+            : "(none)";
+          ctx.ui.notify(
+            `Summary ${res.team} [${res.status}]\nBOTS: ${botLines}\nTASKS: ${JSON.stringify(res.tasks_summary)}\nWORKTREES: ${wtLines}\nARTIFACTS:\n${artLines}`,
+            "info",
+          );
+          return;
+        }
+        if (sub === "doctor") {
+          if (tokens.length > 1) throw new Error("Usage: /bot doctor [team]");
+          const res = await instance.diagnoseTeam(tokens[0] ? { team: tokens[0] } : {});
+          const lines = res.issues.length
+            ? res.issues.map((i) => `[${i.severity}] ${i.code}: ${i.message} -> ${i.fix}`).join("\n")
+            : "(no issues)";
+          ctx.ui.notify(
+            `Doctor ${res.team} [${res.status}] healthy=${res.healthy} hc=${res.hc_status} gui=${res.gui_status}\n${lines}`,
+            res.healthy ? "info" : "warning",
+          );
+          return;
+        }
+        if (sub === "retry") {
+          if (tokens.length === 0) throw new Error("Usage: /bot retry <task_id> [--assignee <name>] [--team <team>]");
+          const taskId = tokens[0];
+          let assignee: string | undefined;
+          let team: string | undefined;
+          for (let i = 1; i < tokens.length; i++) {
+            if (tokens[i] === "--assignee") {
+              if (!tokens[i + 1]) throw new Error("--assignee requires a value");
+              assignee = tokens[++i];
+            } else if (tokens[i] === "--team") {
+              if (!tokens[i + 1]) throw new Error("--team requires a value");
+              team = tokens[++i];
+            } else {
+              throw new Error(`Unknown retry option: ${tokens[i]}`);
+            }
+          }
+          const res = await instance.retryTask(taskId, { assignee, team });
+          refreshStatusBar(ctx, res.team);
+          ctx.ui.notify(
+            `Retried ${res.team}/${taskId}${res.dispatched ? ` (${res.delivery ?? "dispatched"})` : " (pending deps)"}`,
+            "info",
+          );
+          return;
+        }
+        if (sub === "preset") {
+          const firstArg = tokens[0];
+          if (!firstArg || firstArg === "list") {
+            assertNoExtraArgs(tokens.slice(1), "preset list");
+            const presets = instance.listPresets();
+            const lines = presets.map((p) => `${p.name} [${p.source}] (${p.bots.map((b) => b.name).join(", ")}) - ${p.description}`).join("\n");
+            ctx.ui.notify(`Presets:\n${lines || "(none)"}`, "info");
+            return;
+          }
+          let team: string | undefined;
+          for (let i = 1; i < tokens.length; i++) {
+            if (tokens[i] === "--team") {
+              if (!tokens[i + 1]) throw new Error("--team requires a value");
+              team = tokens[++i];
+            } else {
+              throw new Error(`Unknown preset option: ${tokens[i]}`);
+            }
+          }
+          const res = await instance.applyPreset(firstArg, { team });
+          if (instance.identity?.kind !== "worker") setupCoordinatorWatcher(res.team);
+          refreshStatusBar(ctx, res.team);
+          ctx.ui.notify(
+            `Preset ${res.preset} on ${res.team}: started=[${res.started.join(",")}] skipped=[${res.skipped.join(",")}]${res.failed.length ? ` failed=[${res.failed.map((f) => `${f.name}:${f.error}`).join("; ")}]` : ""}`,
+            res.ok ? "info" : "warning",
+          );
+          return;
+        }
         if (sub === "init") {
           if (tokens.length > 1) {
             throw new Error(`Unexpected argument for /bot init: ${tokens[1]}`);
@@ -946,7 +1050,7 @@ export default function piBotExtension(
           return;
         }
         ctx.ui.notify(
-          "Usage: /bot [status [team]|teams|use <team>|init [team]|start <name> [options]|restart <name> [--team <t>]|logs <name> [lines] [--team <t>]|tasks|send <name> <message>|inbox|focus <name|dashboard>|open-dashboard [team|--all]|stop <name|all> [--remove-worktree]|close-team [team]|prune-team <team>]",
+          "Usage: /bot [status [team]|teams|use <team>|init [team]|start <name> [options]|preset [list|<name> [--team <t>]]|restart <name> [--team <t>]|logs <name> [lines] [--team <t>]|diff <name> [--team <t>]|summary [team]|doctor [team]|retry <task_id> [--assignee <name>] [--team <t>]|tasks|send <name> <message>|inbox|focus <name|dashboard>|open-dashboard [team|--all]|stop <name|all> [--remove-worktree]|close-team [team]|prune-team <team>]",
           "warning",
         );
       } catch (err) {

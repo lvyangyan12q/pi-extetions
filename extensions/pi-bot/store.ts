@@ -17,6 +17,7 @@ export const INBOX_BODY_BUDGET_BYTES = 8 * 1024;
 export const MAX_MAILBOX_FILES = 500;
 export const MAX_EVENTS = 2000;
 export const MAX_MEMORY_BYTES = 8 * 1024;
+export const MAX_PRESET_FILE_BYTES = 64 * 1024;
 export const DEFAULT_MAX_HOPS = 6;
 export const MAX_TASK_MESSAGES = 24;
 export const MAX_PAIR_ALTERNATIONS = 8;
@@ -35,6 +36,7 @@ export const TEAM_RE = /^[a-z][a-z0-9_-]{0,11}$/;
 export const BOT_NAME_RE = /^[a-z][a-z0-9_-]{0,19}$/;
 export const MEMBER_NAME_RE = /^[a-z][a-z0-9_-]{0,19}$/;
 export const PROFILE_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+export const PRESET_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 export const TASK_ID_RE = /^tsk_[0-9a-f]{8}$/;
 export const MESSAGE_ID_RE = /^msg_[0-9a-f-]{36}$/;
 export const SAFE_FILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -117,6 +119,36 @@ export const PROFILE_THINKING_LEVELS: ReadonlySet<string> = new Set([
   "high",
   "xhigh",
   "max",
+]);
+
+export interface PresetBotSpec {
+  name: string;
+  role: string;
+  mode?: "readonly" | "edit";
+  isolation?: "none" | "worktree";
+  profile?: string;
+  model?: string;
+  thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  can_spawn?: boolean;
+}
+
+export interface TeamPreset {
+  name: string;
+  description: string;
+  bots: PresetBotSpec[];
+  source: "builtin" | "custom";
+}
+
+export const PRESET_ALLOWED_KEYS: ReadonlySet<string> = new Set(["name", "description", "bots"]);
+export const PRESET_BOT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  "name",
+  "role",
+  "mode",
+  "isolation",
+  "profile",
+  "model",
+  "thinking",
+  "can_spawn",
 ]);
 
 export interface BotRecord {
@@ -411,6 +443,102 @@ export function validateBotName(name: unknown): string {
 
 export function validateProfileName(profile: unknown): string {
   return assertIdentifier(profile, PROFILE_RE, "profile name");
+}
+
+export function validatePresetName(preset: unknown): string {
+  return assertIdentifier(preset, PRESET_RE, "preset name");
+}
+
+export function validatePresetConfig(raw: unknown, expectedName?: string): TeamPreset {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PiBotError("Preset JSON must be an object", "invalid_input");
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!PRESET_ALLOWED_KEYS.has(key)) {
+      throw new PiBotError(`Unknown preset field: ${key}`, "invalid_input");
+    }
+  }
+  const name = validatePresetName(obj.name);
+  if (expectedName !== undefined && name !== expectedName) {
+    throw new PiBotError(
+      `Preset name mismatch: file ${expectedName}.json declares ${name}`,
+      "invalid_input",
+    );
+  }
+  const description = obj.description === undefined ? "" : obj.description;
+  if (typeof description !== "string") {
+    throw new PiBotError("Preset description must be a string", "invalid_input");
+  }
+  if (!Array.isArray(obj.bots) || obj.bots.length === 0) {
+    throw new PiBotError("Preset bots must be a non-empty array", "invalid_input");
+  }
+  if (obj.bots.length > 6) {
+    throw new PiBotError("Preset cannot define more than 6 bots", "invalid_input");
+  }
+  const seen = new Set<string>();
+  const bots: PresetBotSpec[] = [];
+  for (const entry of obj.bots) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new PiBotError("Preset bot entry must be an object", "invalid_input");
+    }
+    const botObj = entry as Record<string, unknown>;
+    for (const key of Object.keys(botObj)) {
+      if (!PRESET_BOT_ALLOWED_KEYS.has(key)) {
+        throw new PiBotError(`Unknown preset bot field: ${key}`, "invalid_input");
+      }
+    }
+    const botName = validateBotName(botObj.name);
+    if (seen.has(botName)) {
+      throw new PiBotError(`Duplicate bot name in preset ${name}: ${botName}`, "invalid_input");
+    }
+    seen.add(botName);
+    if (typeof botObj.role !== "string" || botObj.role.trim() === "") {
+      throw new PiBotError(`Preset bot ${botName} requires a non-empty role`, "invalid_input");
+    }
+    const spec: PresetBotSpec = { name: botName, role: botObj.role.trim() };
+    if (botObj.mode !== undefined) {
+      if (botObj.mode !== "readonly" && botObj.mode !== "edit") {
+        throw new PiBotError(`Invalid preset bot mode: ${String(botObj.mode)}`, "invalid_input");
+      }
+      spec.mode = botObj.mode;
+    }
+    if (botObj.isolation !== undefined) {
+      if (botObj.isolation !== "none" && botObj.isolation !== "worktree") {
+        throw new PiBotError(`Invalid preset bot isolation: ${String(botObj.isolation)}`, "invalid_input");
+      }
+      spec.isolation = botObj.isolation;
+    }
+    if (botObj.profile !== undefined) {
+      spec.profile = validateProfileName(botObj.profile);
+    }
+    if (spec.mode === undefined && spec.profile === undefined) {
+      throw new PiBotError(
+        `Preset bot ${botName} must explicitly specify mode ("readonly" | "edit") when profile is omitted`,
+        "invalid_input",
+      );
+    }
+    if (botObj.model !== undefined) {
+      if (typeof botObj.model !== "string" || !botObj.model.trim()) {
+        throw new PiBotError("Preset bot model must be a non-empty string", "invalid_input");
+      }
+      spec.model = botObj.model.trim();
+    }
+    if (botObj.thinking !== undefined) {
+      if (typeof botObj.thinking !== "string" || !PROFILE_THINKING_LEVELS.has(botObj.thinking)) {
+        throw new PiBotError(`Invalid preset bot thinking: ${String(botObj.thinking)}`, "invalid_input");
+      }
+      spec.thinking = botObj.thinking as PresetBotSpec["thinking"];
+    }
+    if (botObj.can_spawn !== undefined) {
+      if (typeof botObj.can_spawn !== "boolean") {
+        throw new PiBotError("Preset bot can_spawn must be a boolean", "invalid_input");
+      }
+      spec.can_spawn = botObj.can_spawn;
+    }
+    bots.push(spec);
+  }
+  return { name, description, bots, source: "custom" };
 }
 
 export function validateProfileConfig(raw: unknown, expectedName?: string): ProfileConfig {
@@ -908,6 +1036,10 @@ export class BotStore {
     return path.join(this.root, "profiles");
   }
 
+  presetsDir(): string {
+    return path.join(this.root, "presets");
+  }
+
   memoryDir(): string {
     return path.join(this.root, "memory");
   }
@@ -1057,6 +1189,115 @@ export class BotStore {
       throw new PiBotError(`Invalid JSON in profile ${valid}`, "invalid_input", { profile: valid });
     }
     return validateProfileConfig(parsed, valid);
+  }
+
+  presetPath(preset: string): string {
+    const valid = validatePresetName(preset);
+    const target = path.join(this.presetsDir(), `${valid}.json`);
+    if (!isInside(this.root, target)) {
+      throw new PiBotError(`Preset path escapes root: ${preset}`, "invalid_input");
+    }
+    return target;
+  }
+
+  loadCustomPreset(preset: string): TeamPreset {
+    const valid = validatePresetName(preset);
+    const file = this.presetPath(valid);
+    let realPresetsDir: string;
+    try {
+      realPresetsDir = fs.realpathSync.native(this.presetsDir());
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") {
+        throw new PiBotError(`Preset not found: ${valid}`, "not_found", { preset: valid });
+      }
+      throw new PiBotError(
+        `Failed to resolve presets directory: ${err instanceof Error ? err.message : String(err)}`,
+        "storage_error",
+        { preset: valid },
+      );
+    }
+    let realFile: string;
+    try {
+      realFile = fs.realpathSync.native(file);
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") {
+        throw new PiBotError(`Preset not found: ${valid}`, "not_found", { preset: valid });
+      }
+      throw new PiBotError(
+        `Failed to resolve preset ${valid}: ${err instanceof Error ? err.message : String(err)}`,
+        "storage_error",
+        { preset: valid },
+      );
+    }
+    if (!isInside(realPresetsDir, realFile)) {
+      throw new PiBotError(`Preset path escapes presets directory via symlink: ${valid}`, "invalid_input", {
+        preset: valid,
+      });
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(realFile);
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") {
+        throw new PiBotError(`Preset not found: ${valid}`, "not_found", { preset: valid });
+      }
+      throw new PiBotError(
+        `Failed to stat preset ${valid}: ${err instanceof Error ? err.message : String(err)}`,
+        "storage_error",
+        { preset: valid },
+      );
+    }
+    if (!stat.isFile()) {
+      throw new PiBotError(`Preset ${valid} must be a regular file`, "invalid_input", { preset: valid });
+    }
+    if (stat.size > MAX_PRESET_FILE_BYTES) {
+      throw new PiBotError(
+        `Preset ${valid} exceeds ${MAX_PRESET_FILE_BYTES} bytes (${stat.size}B)`,
+        "invalid_input",
+        { preset: valid, size: stat.size, limit: MAX_PRESET_FILE_BYTES },
+      );
+    }
+    let text: string;
+    try {
+      text = fs.readFileSync(realFile, "utf8");
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") {
+        throw new PiBotError(`Preset not found: ${valid}`, "not_found", { preset: valid });
+      }
+      throw new PiBotError(
+        `Failed to read preset ${valid}: ${err instanceof Error ? err.message : String(err)}`,
+        "storage_error",
+        { preset: valid },
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new PiBotError(`Invalid JSON in preset ${valid}`, "invalid_input", { preset: valid });
+    }
+    return validatePresetConfig(parsed, valid);
+  }
+
+  listCustomPresets(): TeamPreset[] {
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(this.presetsDir());
+    } catch (err) {
+      if (isErrno(err) && err.code === "ENOENT") return [];
+      throw err;
+    }
+    const presets: TeamPreset[] = [];
+    for (const entry of entries.sort()) {
+      if (isIgnoredDirEntry(entry) || !entry.endsWith(".json")) continue;
+      const name = entry.slice(0, -".json".length);
+      try {
+        presets.push(this.loadCustomPreset(name));
+      } catch {
+        // Skip invalid/corrupt custom presets during listing; explicit load still fails closed.
+      }
+    }
+    return presets;
   }
 
   memoryPath(team: string, name: string, profile?: string | null): string {

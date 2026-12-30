@@ -712,8 +712,12 @@ export interface BotInboxResult {
 - **Phase 2（`dashboard.ts` 看板 + 共享 `worktree.ts` 抽离 + Profile/`MEMORY.md` + 文档同步）**：
   - 交付：抽离 `extensions/_shared/worktree.ts` 并改造 `extensions/mini-subagent/worktree.ts` 为重导出层；实现 `dashboard.ts`、`worktree` 4 字段持久化与 `hc kill -> await finished -> hc rm -> cleanup` 链路、Profile 加载与 `MEMORY.md` 注入；补齐 `dashboard.test.ts` 与 `worktree-integration.test.ts`；同步更新 [README.md](../README.md) 与 [maintenance-log.md](maintenance-log.md)。
   - 检查点：`npm test`（`shell-guard` + `mini-subagent` + `pi-bot` 全部离线测试）0 失败 + 真实 `herdr-app` 看板与 `worktree` 脏树保留/干净树自动清理实机冒烟。
-- **Phase 3（远期可选，超出当前仓库写边界）**：
-  - 仅在 Phase 2 终端看板出现明显视觉或交互瓶颈时，再单独评估仓外 `herdr-app` 原生 JS Mod；异构 Bot（`codex --no-daemon`/`claude`）与跨机协作（`hc run --on <machine>`）需独立立项设计非 Pi 适配层与远程传输协议。
+- **Phase 4（验收、自检、任务重派、预设编排与看板运维增强 — 已实现）**：
+  - **`/bot diff <name> [--team <t>]` & `/bot summary [team]`**：严格只读（不触发 `reconcileTeamState` 与任何清理）；`inspectBotDiff` 区分 `ok`/`missing_worktree`/`missing_path`/`non_git`/`inspect_error`，输出 `head_moved`、`dirty` 与整块脱敏后的 `diff --stat`；`summarizeTeam` 聚合团队 Bot、任务统计、artifacts 与 worktree 摘要。
+  - **`/bot doctor [team]`**：严格只读巡检 `bot_crashed`、`bot_cleanup_pending`、`bot_terminal_missing`、`task_blocked`、`task_orphaned`、`unread_backlog`（>= 5）、`worktree_changes`、`gui_headless`/`gui_space_missing`、`hc_unavailable`（`hc_status: "unknown"`），每条均给出具体 `/bot` 修复命令。
+  - **`/bot retry <task_id> [--assignee <name>] [--team <t>]`**：仅 Coordinator 且 `active` 团队可用；在 `DAG -> task` 锁内原子校验 `team_epoch`、`dispatch_version` 与可重试状态（`blocked`/`cancelled`/属主非 live 的 `in_progress`）；依赖已满足时要求目标属主必须 `live`（否则原样拒绝并提示 `/bot restart` 或 `--assignee`），重置为 `pending`、写入新 `pending_dispatch` 与 `guard_reset_at` 并仅重置相关 `pair_guard_reset_at`；同步修复 `restartBot` 使用合法 `MessageType: "task"` 且发送失败时不误报 `resumed_task_id`，以及 `blockTasksAndAlert` 锁内重验归属/状态防覆盖重派。
+  - **`/bot preset [list | <name> [--team <t>]]`**：内置 `dev-pair` 与 `review-squad`，并支持 `~/.pi/bots/presets/<name>.json` 自定义预设（限 `presets/` 子目录 `realpath` 防穿越、<= 64 KB 普通文件、未传 `profile` 时强制显式 `mode`、禁止覆盖内置预设、跳过配置一致的活跃 Bot 实现幂等启动、冲突/超容/`closed` 团队预检拒绝）。
+  - **`dashboard.ts` Phase 4 增强（保持纯 Node）**：新增 `d`（只读 Diff 弹窗）、`D`（只读 Doctor 弹窗）、`x`（绑定 `team+epoch+dispatch_version` 的二次确认重试，只读/非 Coordinator/切团队自动拒绝或取消）、`l` 整块 `redactMultiline` 脱敏与跨团队异步防串态、顶栏 `⚠ N alerts` 徽标与按团队记录的升高单次 `\x07` 提示音（首次加载、切团队及刷新异常均不误响，外部文本控制符全剥离）。
 
 ### 6.5 具体测试矩阵（`node:test` + `node:assert/strict`）
 

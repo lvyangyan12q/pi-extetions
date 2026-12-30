@@ -810,3 +810,181 @@ test("DashboardApp --all hub mode switches active/closed teams, enforces read-on
   assert.equal(app.confirmRestart, null);
   assert.match(app.notice, /Read-only view/);
 });
+
+test("DashboardApp supports d diff modal, D doctor modal, x confirm-retry, header alert badge and one-shot bell", async (t) => {
+  const root = setupTempBotRoot(t, "pi-bot-dash-v4-");
+  const store = new BotStore({ root });
+  const nonGitCwd = path.join(root, "plain-cwd");
+  fs.mkdirSync(nonGitCwd, { recursive: true });
+
+  const now = new Date().toISOString();
+  store.writeTeam("alpha", {
+    schema_version: 1,
+    team: "alpha",
+    status: "active",
+    team_epoch: 2,
+    core_id: "core_1",
+    coordinator_terminal_id: "term_coord",
+    space_id: null,
+    control_tab_id: null,
+    control_terminal_id: null,
+    managed: true,
+    cwd: nonGitCwd,
+    bots: {
+      coder: {
+        name: "coder",
+        hc_name: "bot-alpha-coder",
+        terminal_id: "term_coder",
+        core_id: "core_1",
+        role: "coder",
+        mode: "edit",
+        profile: null,
+        model: null,
+        thinking: null,
+        can_spawn: false,
+        isolation: "none",
+        cwd: nonGitCwd,
+        worktree_path: null,
+        child_cwd: nonGitCwd,
+        base_head: null,
+        repo_root: null,
+        managed: true,
+        status: "live",
+        instance_id: "inst_1",
+        current_task_id: null,
+        last_active_at: now,
+        created_at: now,
+      },
+    },
+    pair_guard_reset_at: {},
+    created_at: now,
+    updated_at: now,
+  });
+
+  const taskId = "tsk_aaaa1111";
+  store.writeTask("alpha", taskId, {
+    schema_version: 1,
+    id: taskId,
+    team: "alpha",
+    title: "Fix retry",
+    description: "test",
+    assignee: "coder",
+    depends_on: [],
+    status: "blocked",
+    pending_notify: false,
+    dispatch_version: 3,
+    pending_dispatch: null,
+    guard_reset_at: null,
+    status_or_artifact_updated_at: now,
+    notes: [],
+    artifacts: [],
+    created_at: now,
+    updated_at: now,
+  });
+
+  const writes: string[] = [];
+  const output = new EventEmitter() as any;
+  output.columns = 120;
+  output.rows = 30;
+  output.write = (chunk: string) => writes.push(chunk);
+
+  const retried: Array<{ taskId: string; opts: any }> = [];
+  const fakeManager: any = {
+    identity: { kind: "coordinator", team: "alpha", member: "coordinator", can_spawn: true, terminal_id: "term_coord" },
+    async diagnoseTeam() {
+      return {
+        ok: true,
+        team: "alpha",
+        status: "active",
+        healthy: false,
+        hc_status: "ok",
+        gui_status: "headless",
+        issues: [{ severity: "error", code: "task_blocked", message: "Task tsk_aaaa1111\x07 is blocked", fix: "/bot retry tsk_aaaa1111" }],
+      };
+    },
+    async retryTask(id: string, opts: any) {
+      retried.push({ taskId: id, opts });
+      return { ok: true, team: "alpha", task: {}, dispatched: true, delivery: "woken_idle", pending_deps: false };
+    },
+  };
+
+  const hc: any = {
+    async get() { return { id: "term_coder", state: "live", status: "idle" }; },
+    async read() { return { output: "status ok\ncommand: cat <<EOF\nsecret_dash_999\nEOF\nsafe" }; },
+    spawnEvents() { return { stop() {}, done: new Promise(() => {}) }; },
+  };
+
+  const app = new DashboardApp({
+    team: "alpha",
+    store,
+    hc,
+    manager: fakeManager,
+    input: { setRawMode() {}, resume() {}, pause() {}, on() {}, off() {} },
+    output,
+    process: { on() {}, off() {} },
+  });
+  await app.start();
+  t.after(() => app.stop());
+
+  // Initial load has 1 blocked task -> badge shown, NO bell on initial load.
+  assert.match(app.lastFrame, /⚠ 1 alerts/);
+  assert.equal(writes.some((w) => w === "\x07"), false, "no bell on initial render");
+
+  // Refresh with increased alerts (add a crashed bot) -> one-shot bell fires once!
+  store.updateTeam("alpha", (cur) => ({
+    ...cur!,
+    bots: { ...cur!.bots, lost: { ...cur!.bots.coder, name: "lost", status: "crashed" } },
+  }));
+  await app.refresh(true);
+  assert.equal(writes.filter((w) => w === "\x07").length, 1);
+  assert.match(app.lastFrame, /⚠ 2 alerts/);
+
+  // Transient refresh error does NOT reset alertCountsByTeam or fire a spurious bell on recovery.
+  const realReadTeam = store.readTeam.bind(store);
+  let failRefresh = true;
+  (store as any).readTeam = (team: string) => {
+    if (failRefresh) throw new Error("transient io");
+    return realReadTeam(team);
+  };
+  await app.refresh(true);
+  assert.match(app.notice, /Refresh error: transient io/);
+  failRefresh = false;
+  await app.refresh(true);
+  assert.equal(writes.filter((w) => w === "\x07").length, 1, "transient error must not reset bell baseline");
+
+  // `l` redacts multi-line heredoc secrets as a whole block.
+  await app.handleKey("l");
+  assert.equal(app.modal?.type, "logs");
+  assert.doesNotMatch(app.modal!.lines.join("\n"), /secret_dash_999/);
+  assert.match(app.modal!.lines.join("\n"), /safe/);
+  await app.handleKey("escape");
+
+  // `d` opens diff modal (non_git for plain-cwd).
+  await app.handleKey("d");
+  assert.equal(app.modal?.type, "diff");
+  assert.match(app.modal!.lines.join("\n"), /state: non_git/);
+  await app.handleKey("escape");
+
+  // `D` opens doctor modal and strips control chars.
+  await app.handleKey("D");
+  assert.equal(app.modal?.type, "doctor");
+  assert.match(app.modal!.lines.join("\n"), /task_blocked/);
+  assert.doesNotMatch(app.modal!.lines.join("\n"), /\x07/);
+  await app.handleKey("escape");
+
+  // readonlyMode rejects `x` key.
+  app.readonlyMode = true;
+  await app.handleKey("x");
+  assert.equal(app.confirmRetry, null);
+  assert.match(app.notice, /Read-only view/);
+  app.readonlyMode = false;
+
+  // `x` prompts confirmRetry bound to team+epoch+dispatch_version, `y` calls manager.retryTask.
+  await app.handleKey("x");
+  assert.deepEqual(app.confirmRetry, { team: "alpha", teamEpoch: 2, taskId, dispatchVersion: 3 });
+  await app.handleKey("y");
+  assert.equal(retried.length, 1);
+  assert.equal(retried[0].taskId, taskId);
+  assert.equal(retried[0].opts.expectedEpoch, 2);
+  assert.equal(retried[0].opts.expectedDispatchVersion, 3);
+});

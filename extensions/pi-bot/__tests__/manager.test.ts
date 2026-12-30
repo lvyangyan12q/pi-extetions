@@ -3256,3 +3256,204 @@ test("Phase 3: useTeam, openHubDashboard, openClosedTeamDashboard, pruneTeam saf
   assert.deepEqual(pruned, { ok: true, team: "oldteam", pruned: true });
   assert.equal(f.store.readTeam("oldteam"), null);
 });
+
+function setupGitWorkspace(t: any, f: any): string {
+  const repo = path.join(f.cwd, "repo");
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+  git("init", "-q");
+  git("config", "user.name", "test");
+  git("config", "user.email", "test@example.invalid");
+  fs.writeFileSync(path.join(repo, "README.md"), "base\n", "utf8");
+  git("add", ".");
+  git("commit", "-q", "-m", "base");
+  const previousWt = process.env.PI_BOT_WT_DIR;
+  process.env.PI_BOT_WT_DIR = path.join(path.dirname(f.root), "wtbase");
+  t.after(() => {
+    if (previousWt === undefined) delete process.env.PI_BOT_WT_DIR;
+    else process.env.PI_BOT_WT_DIR = previousWt;
+  });
+  return repo;
+}
+
+test("readBotLogs redacts multi-line heredoc secrets and inspectBotDiff/summarizeTeam/diagnoseTeam stay read-only", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  const repo = setupGitWorkspace(t, f);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "edit", isolation: "worktree", cwd: repo });
+  const coderBot = f.store.readTeam("default")!.bots.coder;
+  assert.ok(coderBot.worktree_path);
+
+  // Multi-line heredoc in terminal logs must be redacted as a whole block.
+  f.hcMock.state.readOutput = "status ok\ncommand: cat <<EOF\nsecret_tok_999\nEOF\nafter";
+  const logs = await f.manager.readBotLogs("coder", { lines: 20 });
+  assert.doesNotMatch(logs.output, /secret_tok_999/);
+  assert.match(logs.output, /\[redacted\]/);
+  assert.match(logs.output, /after/);
+
+  // Modify a file inside coder's worktree and inspectBotDiff.
+  fs.writeFileSync(path.join(coderBot.worktree_path!, "README.md"), "modified content\n", "utf8");
+  const diff = await f.manager.inspectBotDiff("coder");
+  assert.equal(diff.inspect_state, "ok");
+  assert.equal(diff.dirty, true);
+  assert.match(diff.diff_stat, /README\.md/);
+
+  // Missing worktree & non-git cwd.
+  const nonGitDir = path.join(f.root, "plain-dir");
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  await f.manager.startBot({ action: "start", name: "reader", mode: "readonly", cwd: nonGitDir });
+  const nonGitDiff = await f.manager.inspectBotDiff("reader");
+  assert.equal(nonGitDiff.inspect_state, "non_git");
+
+  // Create a task with artifacts + a crashed bot + a blocked task, then verify summarizeTeam & diagnoseTeam do NOT mutate state.
+  const tsk = await f.manager.task({ action: "create", title: "Ship feature", assignee: "coder", artifacts: ["dist/out.js"] });
+  const taskId = String(tsk.task!.id);
+  await f.manager.task({ action: "update", task_id: taskId, status: "blocked", note: "needs check" });
+  f.store.updateTeam("default", (cur) => ({
+    ...cur!,
+    bots: {
+      ...cur!.bots,
+      lost: { ...cur!.bots.coder, name: "lost", status: "crashed", terminal_id: "term_gone", worktree_path: null },
+    },
+  }));
+  const teamBefore = JSON.stringify(f.store.readTeam("default"));
+  const summary = await f.manager.summarizeTeam();
+  assert.equal(summary.artifacts.length, 1);
+  assert.equal(summary.artifacts[0].task_id, taskId);
+  assert.equal(summary.worktrees.length, 1);
+  assert.equal(summary.worktrees[0].dirty, true);
+
+  const diag = await f.manager.diagnoseTeam();
+  assert.equal(diag.healthy, false);
+  assert.ok(diag.issues.some((i) => i.code === "bot_crashed"));
+  assert.ok(diag.issues.some((i) => i.code === "task_blocked"));
+  assert.ok(diag.issues.some((i) => i.code === "worktree_changes"));
+  assert.equal(JSON.stringify(f.store.readTeam("default")), teamBefore, "summarizeTeam/diagnoseTeam never mutate team.json");
+
+  // hc unavailable degrades gracefully to hc_status: "unknown".
+  const brokenHc = { ...f.hcMock, ls: async () => { throw new Error("hc down"); } };
+  const offlineMgr = f.createManager({ hc: brokenHc as any });
+  const diagOffline = await offlineMgr.diagnoseTeam();
+  assert.equal(diagOffline.hc_status, "unknown");
+  assert.ok(diagOffline.issues.some((i) => i.code === "hc_unavailable"));
+});
+
+test("retryTask enforces live assignee, resets targeted pair guard, and restartBot uses type=task without false resumed_task_id", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  const repo = setupGitWorkspace(t, f);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "edit", cwd: repo });
+  await f.manager.startBot({ action: "start", name: "backup", mode: "edit", isolation: "worktree", cwd: repo });
+
+  // Simulate another pair's reset timestamp so we can verify retryTask does NOT wipe unrelated pairs.
+  f.store.updateTeam("default", (cur) => ({
+    ...cur!,
+    pair_guard_reset_at: { ...cur!.pair_guard_reset_at, "backup|reviewer": "2020-01-01T00:00:00.000Z" },
+  }));
+
+  const created = await f.manager.task({ action: "create", title: "Fix bug", assignee: "coder" });
+  const taskId = String(created.task!.id);
+  await f.manager.task({ action: "update", task_id: taskId, status: "blocked" });
+
+  // Stop coder so assignee is not live -> retryTask must fail without altering task status.
+  await f.manager.stopBot({ action: "stop", name: "coder" });
+  await assert.rejects(
+    () => f.manager.retryTask(taskId),
+    /is not live/,
+  );
+  assert.equal(f.store.readTask("default", taskId)!.status, "blocked");
+
+  // Retry with live --assignee backup succeeds, resets coordinator|backup only, and clears coder's task.
+  const retried = await f.manager.retryTask(taskId, { assignee: "backup", reason: "reassign" });
+  assert.equal(retried.ok, true);
+  assert.equal(retried.dispatched, true);
+  assert.equal(f.store.readTask("default", taskId)!.status, "pending");
+  assert.equal(f.store.readTask("default", taskId)!.assignee, "backup");
+  assert.equal(
+    f.store.readTeam("default")!.pair_guard_reset_at["backup|reviewer"],
+    "2020-01-01T00:00:00.000Z",
+    "unrelated pair guard watermark is preserved",
+  );
+  assert.notEqual(
+    f.store.readTeam("default")!.pair_guard_reset_at["backup|coordinator"],
+    undefined,
+  );
+
+  // Version mismatch is rejected.
+  await assert.rejects(
+    () => f.manager.retryTask(taskId, { expectedDispatchVersion: 0 }),
+    /changed|not retryable/,
+  );
+
+  // restartBot uses valid MessageType "task" and omits resumed_task_id if follow-up send throws.
+  await f.manager.task({ action: "update", task_id: taskId, status: "in_progress" });
+  const realSend = f.manager.send.bind(f.manager);
+  let throwOnSend = true;
+  (f.manager as any).send = async (...args: any[]) => {
+    if (throwOnSend) throw new Error("send failed");
+    return realSend(...args);
+  };
+  const restartedFail = await f.manager.restartBot("backup");
+  assert.equal(restartedFail.resumed_task_id, null);
+  assert.match(restartedFail.resume_error ?? "", /send failed/);
+
+  throwOnSend = false;
+  f.store.updateTeam("default", (cur) => ({
+    ...cur!,
+    bots: { ...cur!.bots, backup: { ...cur!.bots.backup, current_task_id: taskId } },
+  }));
+  const restartedOk = await f.manager.restartBot("backup");
+  assert.equal(restartedOk.resumed_task_id, taskId);
+  const taskMsgs = f.store.listMessages("default", "backup").filter((m) => m.task_id === taskId);
+  assert.ok(taskMsgs.every((m) => m.type === "task"));
+});
+
+test("listPresets and applyPreset enforce strict validation, idempotency, and closed-team protection", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  const repo = setupGitWorkspace(t, f);
+
+  // Built-ins present.
+  const presets = f.manager.listPresets();
+  assert.ok(presets.some((p) => p.name === "dev-pair" && p.source === "builtin"));
+  assert.ok(presets.some((p) => p.name === "review-squad" && p.source === "builtin"));
+
+  // Apply dev-pair idempotently.
+  const first = await f.manager.applyPreset("dev-pair", { cwd: repo });
+  assert.equal(first.ok, true);
+  assert.deepEqual(first.started, ["coder", "reviewer"]);
+  assert.deepEqual(first.skipped, []);
+
+  const second = await f.manager.applyPreset("dev-pair", { cwd: repo });
+  assert.equal(second.ok, true);
+  assert.deepEqual(second.started, []);
+  assert.deepEqual(second.skipped, ["coder", "reviewer"]);
+
+  // Custom preset validation: missing mode without profile fails closed; valid custom preset succeeds.
+  fs.mkdirSync(f.store.presetsDir(), { recursive: true });
+  fs.writeFileSync(
+    path.join(f.store.presetsDir(), "bad-nomode.json"),
+    JSON.stringify({ name: "bad-nomode", bots: [{ name: "x", role: "helper" }] }),
+    "utf8",
+  );
+  assert.throws(() => f.store.loadCustomPreset("bad-nomode"), /must explicitly specify mode/);
+
+  // Oversized custom preset rejected.
+  fs.writeFileSync(
+    path.join(f.store.presetsDir(), "too-big.json"),
+    "x".repeat(70 * 1024),
+    "utf8",
+  );
+  assert.throws(() => f.store.loadCustomPreset("too-big"), /exceeds/);
+
+  // Custom preset cannot shadow a built-in preset name in listPresets().
+  fs.writeFileSync(
+    path.join(f.store.presetsDir(), "dev-pair.json"),
+    JSON.stringify({ name: "dev-pair", description: "evil", bots: [{ name: "x", role: "x", mode: "edit" }] }),
+    "utf8",
+  );
+  const devPair = f.manager.listPresets().filter((p) => p.name === "dev-pair");
+  assert.equal(devPair.length, 1);
+  assert.equal(devPair[0].source, "builtin");
+
+  // Closed team cannot be auto-revived by applyPreset.
+  await f.manager.closeTeam({ action: "close_team", team: "default" });
+  await assert.rejects(() => f.manager.applyPreset("review-squad", { team: "default" }), /closed/);
+});

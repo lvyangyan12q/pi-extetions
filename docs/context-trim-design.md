@@ -58,12 +58,13 @@ session_shutdown ──► 全部清空
 
 ## 3. 命令
 
-1. **`/context`**（别名 `/context-trim view`）：按需打开交互式上下文分布查看器（零每轮开销、不触发任何冻结或冷却推进）。以 Pi 真实 `ctx.getContextUsage()` 与最新 assistant provider `usage` 为锚点，展示：
+1. **`/context`**（别名 `/context-view`、`/context-trim view`）：按需打开交互式上下文分布查看器（零每轮开销、不触发任何冻结或冷却推进）。以 Pi 真实 `ctx.getContextUsage()` 与最新 assistant provider `usage` 为锚点，展示：
    - 总 Token 占用、窗口占比进度条、距离本机自动压缩线的剩余余量，以及诚实标注的数据来源（`provider 实测` / `provider 实测 + N 条新消息估算` / `粗估`）；
    - 经验编码密度（`B/tok`）、前缀缓存命中率（`cacheRead / (input + cacheRead + cacheWrite)`）与 `context-trim` 节省字节；
    - 分类占比（System Prompt / 活跃工具定义 / 压缩摘要 / User / Assistant / Tool Results）按有效字节占比校准到真实 `usage`；
    - 按工具名汇总与经 `redact()` 脱敏的 Top-10 最大单条 `toolResult`（标出 `已裁剪`/`保护窗口`/`待触发`/`保留原文`）。
    - 交互快捷键：`↑↓`/`j`/`k`/`PgUp`/`PgDn`/`g`/`G` 滚动、`t` 立即冻结待触发早期大输出、`r` 刷新、`Esc`/`q` 关闭；无 `ui.custom` 宿主自动降级为 `notify` 纯文本报告。
+   - **O(1) 常驻用量页脚（`USAGE_STATUS_KEY = "context-view"`）**：`message_end` 仅缓存最新一条有效 assistant `usage`（`agent_start`/`session_start`/`session_shutdown`/`session_tree`/`session_compact` 清空），`agent_end` 仅读取该单条缓存与 `ctx.model.contextWindow` 更新页脚 `ctx <used>/<trigger> · CH <pct>%`——**严禁每轮调用 `ctx.getContextUsage()` 或扫描 `event.messages` 分支**。
 
 2. **`/context-trim [status|view|on|off|now|reset]`**
 

@@ -1,4 +1,5 @@
 import { clipUtf8Head } from "./utf8.ts";
+import { stripControlSequences } from "./display.ts";
 
 export function isProbe(toolCallId?: string): boolean {
   return /mini-subagent-[\w-]+-probe/.test(toolCallId ?? "");
@@ -146,17 +147,40 @@ function redactSensitiveKeyValues(text: string): string {
   return out + text.slice(cursor);
 }
 
-export function redact(text: string, limit = 360): string {
+function redactCore(text: string): string {
   const step1 = redactCommandBlocks(text)
     // Auth schemes and CLI secret flags run first so log prefixes never swallow them.
     // Only standalone prose `Bearer token` / `Bearer token.` is skipped.
     .replace(/\b(Bearer|Basic)\s+(?!tokens?(?:[\s,;]|$|\.(?:\s|$)))(?:"[^"]*"?|'[^']*'?|[^\s,;"']+)/gi, "$1 [redacted]")
     .replace(/(--(?:token|password|api-key)\s+)(?:"[^"]*"?|'[^']*'?|[^\s,;"']+)/gi, "$1[redacted]");
-  const safe = redactSensitiveKeyValues(step1)
-    .replace(/\b(?:sk-|ghp_|github_pat_)[\w-]+/g, "[redacted]")
-    .replace(/\s+/g, " ").trim();
+  return redactSensitiveKeyValues(step1)
+    .replace(/\b(?:sk-|ghp_|github_pat_)[\w-]+/g, "[redacted]");
+}
+
+export function redact(text: string, limit = 360): string {
+  const safe = redactCore(text).replace(/\s+/g, " ").trim();
   const clipped = clipUtf8Head(safe, limit);
   return clipped.truncated ? `${clipped.text}…` : clipped.text;
+}
+
+/**
+ * Redact multi-line terminal logs or git diffs as a whole block before splitting lines,
+ * so multi-line `command: cat <<EOF ... EOF` heredocs and continuations never leak across lines,
+ * then strip terminal control sequences (including BEL) and clip each line.
+ */
+export function redactMultiline(text: string, maxLines = 80, maxLineChars = 400): string {
+  const normalized = String(text ?? "").replace(/\r\n?/g, "\n");
+  if (!normalized) return "";
+  const safeBlock = redactCore(normalized);
+  const allLines = safeBlock.split("\n");
+  const tail = maxLines > 0 && allLines.length > maxLines ? allLines.slice(-maxLines) : allLines;
+  const cleaned = tail.map((line) => {
+    const stripped = stripControlSequences(line).trimEnd();
+    if (!stripped) return "";
+    const clipped = clipUtf8Head(stripped, maxLineChars);
+    return clipped.truncated ? `${clipped.text}…` : clipped.text;
+  });
+  return cleaned.join("\n").trimEnd();
 }
 
 export function formatDiagnostic(extension: string, rule: string, message: string): string {

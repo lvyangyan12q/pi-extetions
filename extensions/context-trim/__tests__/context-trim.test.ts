@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { utf8ByteLength } from "../../_shared/core/utf8.ts";
 import { ContextTrimmer, CONTEXT_TRIM_LIMITS, buildPlaceholder, formatBytes } from "../trimmer.ts";
-import { analyzeContext, formatContextReport, createContextViewerComponent } from "../viewer.ts";
+import { analyzeContext, extractAssistantUsage, formatContextReport, formatUsageStatus, createContextViewerComponent } from "../viewer.ts";
 import { loadExtensionModule, piRoot } from "./test-utils.ts";
 
 type Message = Record<string, unknown>;
@@ -302,8 +302,8 @@ test("/context-trim subcommands drive the session toggle, immediate freeze, rese
     registerCommand(name: string, definition: any) { commands.set(name, definition); },
   };
   mod.default(pi);
-  assert.deepEqual([...handlers.keys()].sort(), ["context", "session_compact", "session_shutdown", "session_start", "session_tree"]);
-  assert.deepEqual([...commands.keys()].sort(), ["context", "context-trim"]);
+  assert.deepEqual([...handlers.keys()].sort(), ["agent_end", "agent_start", "context", "message_end", "session_compact", "session_shutdown", "session_start", "session_tree"]);
+  assert.deepEqual([...commands.keys()].sort(), ["context", "context-trim", "context-view"]);
   assert.equal(mod.default.length, 1, "no mandatory options");
   const ctx: any = {
     hasUI: true,
@@ -318,8 +318,8 @@ test("/context-trim subcommands drive the session toggle, immediate freeze, rese
     return results[0];
   };
   const command = async (args: string) => { await commands.get("context-trim").handler(args, ctx); return notices.at(-1)!; };
-  const lastStatus = () => statuses.at(-1)?.[1];
-  const labels = () => statuses.filter(([, text]) => text !== undefined);
+  const lastStatus = () => statuses.filter(([key]) => key === "context-trim").at(-1)?.[1];
+  const labels = () => statuses.filter(([key, text]) => key === "context-trim" && text !== undefined);
 
   await fire("session_start", { reason: "startup" });
   assert.equal(lastStatus(), undefined);
@@ -436,7 +436,7 @@ test("offline DefaultResourceLoader cold-loads context-trim together with shell-
   const realPaths = new Set<string>(result.extensions.map((ext: any) => fs.realpathSync(ext.resolvedPath ?? ext.path)));
   for (const entry of entries) assert.ok(realPaths.has(fs.realpathSync(entry)), entry);
   const commandsList = result.extensions.flatMap((ext: any) => [...ext.commands.keys()]);
-  for (const expected of ["context", "context-trim", "shell-guard", "agents", "bot"]) assert.ok(commandsList.includes(expected), expected);
+  for (const expected of ["context", "context-trim", "context-view", "shell-guard", "agents", "bot"]) assert.ok(commandsList.includes(expected), expected);
   const toolNames = result.extensions.flatMap((ext: any) => [...ext.tools.keys()]).sort();
   assert.deepEqual(toolNames, ["agent_close", "agent_send", "agent_spawn", "agent_status", "bash", "bot_inbox", "bot_manage", "bot_send", "bot_task", "powershell", "shell_task"], "context-trim adds no tools");
   fs.rmSync(agentDir, { recursive: true, force: true });
@@ -507,8 +507,9 @@ test("/context analyzes real provider usage, cache hit rate, compaction headroom
 test("/context command opens interactive overlay with t-key trim-now and falls back to notify when ui.custom is absent", async () => {
   const mod = await loadExtensionModule("../index.ts");
   const commands = new Map<string, any>();
+  const handlers = new Map<string, any>();
   const pi: any = {
-    on() { return () => {}; },
+    on(event: string, handler: any) { handlers.set(event, handler); return () => {}; },
     registerCommand(name: string, definition: any) { commands.set(name, definition); },
     getSettings: () => ({ compaction: { modelOverrides: { "magpie/zai/glm-5.4": { reserveTokens: 720_000 } } } }),
     getActiveTools: () => ["bash", "read"],
@@ -518,22 +519,78 @@ test("/context command opens interactive overlay with t-key trim-now and falls b
 
   const messages = transcript(14);
   const notices: Array<{ text: string; level: string }> = [];
+  const statusSlots = new Map<string, string | undefined>();
+  let getContextUsageCalls = 0;
   const baseCtx: any = {
     hasUI: true,
-    model: { provider: "magpie", id: "zai/glm-5.4" },
+    model: { provider: "magpie", id: "zai/glm-5.4", contextWindow: 1_000_000 },
     getSystemPrompt: () => "System prompt",
-    getContextUsage: () => ({ tokens: 120_000, contextWindow: 1_000_000, percent: 12 }),
+    getContextUsage: () => {
+      getContextUsageCalls++;
+      return { tokens: 120_000, contextWindow: 1_000_000, percent: 12 };
+    },
     sessionManager: { buildSessionContext: () => ({ messages }) },
     ui: {
       notify(text: string, level: string) { notices.push({ text, level }); },
-      setStatus() {},
+      setStatus(key: string, value: string | undefined) { statusSlots.set(key, value); },
     },
   };
 
-  // Fallback without ui.custom: notifies plain text report.
+  // Fallback without ui.custom: notifies plain text report via both /context and /context-view alias.
   await commands.get("context").handler("", baseCtx);
   assert.match(notices.at(-1)!.text, /Context View · magpie\/zai\/glm-5\.4/);
   assert.match(notices.at(-1)!.text, /Active Tool Schemas \(2\)/, "only active tools are counted");
+  await commands.get("context-view").handler("", baseCtx);
+  assert.match(notices.at(-1)!.text, /Context View · magpie\/zai\/glm-5\.4/);
+  assert.equal(getContextUsageCalls, 2);
+
+  // Strictly O(1) usage status bar formatter & message_end/agent_end lifecycle (zero getContextUsage & zero array scan).
+  const extracted = extractAssistantUsage({
+    role: "assistant",
+    stopReason: "stop",
+    usage: { input: 10_000, output: 500, cacheRead: 90_000, cacheWrite: 0, totalTokens: 100_500 },
+  });
+  assert.equal(formatUsageStatus(extracted, 1_000_000, 720_000), "ctx 100.5k/280.0k · CH 90%");
+  assert.equal(formatUsageStatus(null, 1_000_000, 720_000), undefined);
+
+  const throwingMessages = new Proxy([], {
+    get() {
+      throw new Error("agent_end must not scan event.messages");
+    },
+  });
+  handlers.get("agent_start")({}, baseCtx);
+  handlers.get("message_end")(
+    { message: { role: "assistant", stopReason: "stop", usage: { input: 10_000, output: 500, cacheRead: 90_000, cacheWrite: 0, totalTokens: 100_500 } } },
+    baseCtx,
+  );
+  handlers.get("agent_end")({ messages: throwingMessages }, baseCtx);
+  assert.equal(statusSlots.get("context-view"), "ctx 100.5k/280.0k · CH 90%");
+  assert.equal(getContextUsageCalls, 2, "agent_end must never call ctx.getContextUsage()");
+
+  // Next turn without valid usage (e.g. aborted) clears stale footer instead of showing previous turn's usage.
+  handlers.get("agent_start")({}, baseCtx);
+  handlers.get("message_end")({ message: { role: "assistant", stopReason: "aborted" } }, baseCtx);
+  handlers.get("agent_end")({ messages: throwingMessages }, baseCtx);
+  assert.equal(statusSlots.get("context-view"), undefined);
+
+  // Restore valid usage then verify session_tree and session_compact clear it.
+  handlers.get("message_end")(
+    { message: { role: "assistant", stopReason: "stop", usage: { input: 10_000, output: 500, cacheRead: 90_000, cacheWrite: 0, totalTokens: 100_500 } } },
+    baseCtx,
+  );
+  handlers.get("agent_end")({ messages: throwingMessages }, baseCtx);
+  assert.equal(statusSlots.get("context-view"), "ctx 100.5k/280.0k · CH 90%");
+  handlers.get("session_tree")({}, baseCtx);
+  assert.equal(statusSlots.get("context-view"), undefined);
+  handlers.get("message_end")(
+    { message: { role: "assistant", stopReason: "stop", usage: { input: 10_000, output: 500, cacheRead: 90_000, cacheWrite: 0, totalTokens: 100_500 } } },
+    baseCtx,
+  );
+  handlers.get("agent_end")({ messages: throwingMessages }, baseCtx);
+  assert.equal(statusSlots.get("context-view"), "ctx 100.5k/280.0k · CH 90%");
+  handlers.get("session_compact")({ fromExtension: false, preparation: {} }, baseCtx);
+  assert.equal(statusSlots.get("context-view"), undefined);
+  assert.equal(getContextUsageCalls, 2, "session_tree/session_compact/agent_end never call getContextUsage()");
 
   // With ui.custom: interactive overlay supports scrolling, t (trim now), and Esc/q close.
   let closed = false;
