@@ -880,5 +880,45 @@ describe("extension entry hooks (index.ts)", () => {
       isError: true,
     });
     assert.equal(missing, undefined);
+
+    // 2. Multi-module Maven reactor log: first COMPILATION ERROR appears ~120 KB into the log (past 64 KiB)
+    // and spans 15+ lines of javac symbol/location context — still captured by the 512 KiB scan window.
+    const reactorLog = join(dir, "mvn-reactor.log");
+    const reactorPrefix = Array.from({ length: 1800 }, (_, i) => `[INFO] Reactor progress line ${i} ${"m".repeat(45)}`).join("\n");
+    const javacBlock = [
+      "[ERROR] COMPILATION ERROR :",
+      "[INFO] -------------------------------------------------------------",
+      "[ERROR] /E:/dcom/dcom-service/OrderService.java:[88,12] cannot find symbol",
+      "  symbol:   class RequestUtil",
+      "  location: class com.example.OrderService",
+      "[ERROR] /E:/dcom/dcom-service/OrderService.java:[95,20] package com.external.util does not exist",
+      "[INFO] 2 errors",
+    ].join("\n");
+    writeFileSync(reactorLog, `${reactorPrefix}\n${javacBlock}\n${noise}\n[INFO] BUILD FAILURE\n`, "utf8");
+    const reactorEnhanced = await h.emit("tool_result", {
+      toolName: "bash",
+      toolCallId: "trunc-reactor",
+      content: [{ type: "text", text: tailOnly }],
+      details: { truncation: { truncated: true, totalBytes: 180000, outputBytes: 8100 }, fullOutputPath: reactorLog },
+      isError: true,
+    });
+    assert.ok(reactorEnhanced?.content?.[0]?.text);
+    assert.match(reactorEnhanced.content[0].text, /COMPILATION ERROR/);
+    assert.match(reactorEnhanced.content[0].text, /symbol:\s+class RequestUtil/);
+    assert.match(reactorEnhanced.content[0].text, /package com\.external\.util does not exist/);
+
+    // 3. Timed-out bash grep/find receives a search-timeout fast-path redirect hint.
+    const fffHarness = createHarness(undefined, ["fffind", "ffgrep"]);
+    await fffHarness.emitToolCall("bash", { command: "grep -rn OrderService dcom-service/" }, {}, "grep-to-1");
+    const toRes = await fffHarness.emit("tool_result", {
+      toolName: "bash",
+      toolCallId: "grep-to-1",
+      content: [{ type: "text", text: "Command timed out after 30 seconds" }],
+      details: {},
+      isError: true,
+    });
+    assert.ok(toRes?.content?.length === 2);
+    assert.match(toRes.content[1].text, /\[shell-guard:search-timeout\]/);
+    assert.match(toRes.content[1].text, /fffind.*ffgrep/);
   });
 });

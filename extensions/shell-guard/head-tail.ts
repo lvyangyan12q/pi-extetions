@@ -3,17 +3,19 @@ import { stripVTControlCharacters } from "node:util";
 import { clipUtf8Head, clipUtf8Tail, utf8ByteLength } from "../_shared/core/utf8.ts";
 
 export const HEAD_TAIL_LIMITS = {
-  /** Maximum bytes read from the beginning of fullOutputPath (bounds I/O even on huge logs). */
-  scanBytes: 64 * 1024,
+  /** Bytes read from the start for the head preview. */
+  headReadBytes: 16 * 1024,
+  /** Upper bound scanned from the start of fullOutputPath to locate the first compiler/test error anchor. */
+  scanBytes: 512 * 1024,
   /** Leading output kept from the start of the command output. */
   headBytes: 4096,
   /** Extra context around the first error line when it falls outside headBytes (within scanBytes). */
-  errorAnchorBytes: 2048,
+  errorAnchorBytes: 4096,
   /** Maximum bytes preserved from Pi's original tail so total output stays within Pi's ~50 KB budget. */
-  tailBudgetBytes: 42 * 1024,
+  tailBudgetBytes: 40 * 1024,
 } as const;
 
-const FIRST_ERROR_RE = /\[ERROR\]|\b(?:FATAL|ERROR|Exception|FAILED|FAILURE|AssertionError|SyntaxError|TypeError|ReferenceError|panic:|Traceback|npm ERR!|error TS\d+|BUILD FAILURE)\b/;
+const FIRST_ERROR_RE = /\[ERROR\]|COMPILATION ERROR|Tests in error:|cannot find symbol|package .+ does not exist|\b(?:FATAL|ERROR|Exception|FAILED|FAILURE|AssertionError|SyntaxError|TypeError|ReferenceError|panic:|Traceback|npm ERR!|error TS\d+|BUILD FAILURE)\b/;
 
 function isTextBlock(block: unknown): block is { type: "text"; text: string } {
   return !!block && typeof block === "object" && (block as { type?: unknown }).type === "text" && typeof (block as { text?: unknown }).text === "string";
@@ -68,7 +70,7 @@ function extractErrorAnchor(scanned: string, skipLines: number, maxBytes: number
   for (let index = skipLines; index < lines.length; index++) {
     if (!FIRST_ERROR_RE.test(lines[index])) continue;
     const start = Math.max(skipLines, index - 2);
-    const end = Math.min(lines.length, index + 9);
+    const end = Math.min(lines.length, index + 23);
     const snippet = clipUtf8Head(lines.slice(start, end).join("\n"), maxBytes).text.trimEnd();
     if (!snippet) return null;
     return { lineNumber: index + 1, text: snippet };

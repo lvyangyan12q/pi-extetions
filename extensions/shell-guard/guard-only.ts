@@ -13,8 +13,8 @@ const POLICY_SECTION_KEY = "shell_guard_policy";
 const PURE_FOREGROUND_POLICY = [
   "Shell execution guidelines:",
   "- Never run unbounded root/drive recursive scans (such as find /, rg --files /c, or du -sh /). Check project configuration first to locate and scope exact directories.",
-  "- Never run unbounded find or recursive grep (grep -r, grep -R) at a Git repository root, including after cd. Avoid scanning .worktrees. Scope shell searches to a module or use git grep or rg with a specific path.",
-  "- For filtering, counting, comparisons, and long logs, prefer shell-side filtering with concise output.",
+  "- Never run unbounded find or recursive grep (grep -r, grep -R) at a Git repository root, including after cd. Avoid scanning .worktrees. Prefer dedicated search tools or git grep / rg (which respect .gitignore and skip build/target directories) over GNU find or grep -r.",
+  "- Do not pipe build or test commands (such as mvn, npm test, pytest, cargo test) through head or tail—piping hides exit codes and drops the first compiler error; truncated shell outputs automatically keep the head preview, first error anchor, and tail. Use shell-side filtering only for read-only log inspection or data slicing.",
 ].join("\n");
 
 const INTERACTIVE_BACKGROUND_POLICY = [
@@ -50,6 +50,7 @@ function getShellKind(toolName: string): ShellKind | null {
 const MAX_IN_FLIGHT = 64;
 interface InFlightCall {
   commandKey: string;
+  command: string;
   startedAt: number;
 }
 
@@ -86,6 +87,7 @@ function resultText(content: unknown, details: unknown): string {
 }
 
 const TIMED_OUT_PATTERN = /\btimed?\s?out\b|\btimeout\b|\btime limit\b/i;
+const SHELL_SEARCH_CMD_PATTERN = /(?:^|[;&|]\s*)(?:find|grep|egrep|fgrep|Get-ChildItem|gci|Select-String)\b/i;
 
 export function registerShellGuard(
   pi: ExtensionAPI,
@@ -175,27 +177,36 @@ export function registerShellGuard(
         const oldest = inFlight.keys().next().value;
         if (oldest !== undefined) inFlight.delete(oldest);
       }
-      inFlight.set(event.toolCallId, { commandKey, startedAt: Date.now() });
+      inFlight.set(event.toolCallId, { commandKey, command: input.command, startedAt: Date.now() });
     }
   });
 
   pi.on("tool_result", (event, ctx) => {
     if (!getShellKind(event.toolName) || isProbe(event.toolCallId)) return;
-    const enhanced = enhanceTruncatedShellOutput(event.content, event.details);
+    let nextContent = enhanceTruncatedShellOutput(event.content, event.details);
     const call = inFlight.get(event.toolCallId);
     if (call) {
       inFlight.delete(event.toolCallId);
-      const text = resultText(enhanced ?? event.content, event.details);
+      const text = resultText(nextContent ?? event.content, event.details);
+      const timedOut = TIMED_OUT_PATTERN.test(text);
       if (event.isError) {
         governance(ctx).retries.recordFailure(call.commandKey, extractErrorSignature(text), {
           durationMs: Date.now() - call.startedAt,
-          timedOut: TIMED_OUT_PATTERN.test(text),
+          timedOut,
         });
+        // Redirect timed-out shell grep/find calls to indexed/gitignore-aware search tools before the model retries.
+        if (timedOut && SHELL_SEARCH_CMD_PATTERN.test(call.command) && Array.isArray(nextContent ?? event.content)) {
+          const base = [...(nextContent ?? event.content)];
+          const hint = formatDiagnostic("shell-guard", "search-timeout",
+            `Shell find/grep timed out (often caused by crawling build/target dirs on disk). ${hints().search} Or use git grep / rg with an explicit module path.`);
+          base.push({ type: "text", text: `\n${hint}` });
+          nextContent = base;
+        }
       } else {
         governance(ctx).retries.recordSuccess(call.commandKey);
       }
     }
-    return enhanced ? { content: enhanced as typeof event.content } : undefined;
+    return nextContent ? { content: nextContent as typeof event.content } : undefined;
   });
 
   pi.registerCommand("shell-guard", {

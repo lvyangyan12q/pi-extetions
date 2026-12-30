@@ -64,7 +64,7 @@ docs/
 - **无边界扫描保护**：默认阻断或确认高风险全盘/根目录扫描，以及仓库根目录无深度限制的 `find`/递归 `grep`（含 worktree 与同条命令 `cd` 后扫描），允许模块内或受限深度的搜索、`git grep` 与 `rg`。提示词随当前启用的查询工具切换，优先引导使用 `fffind`/`ffgrep`。
 - **同步长等待/轮询拦截**：阻断同步 `sleep`/`Start-Sleep`/`timeout /t` 长等待及循环轮询（单次或累计 ≥30 秒、纯等待累计 ≥15 秒、循环内单次 ≥5 秒或无限循环），放行短退避/预热与引号/heredoc 文本；提示改用 `shell_task` 或结束本轮等待异步唤醒。
 - **分层超时**：普通命令默认 60 秒，搜索命令 30 秒，构建/测试命令 600 秒，最大上限 900 秒；用户配置的 `maxSeconds` 作为硬上限。
-- **大输出 Head+Tail 截断保留**：当原生 `bash`/`powershell` 输出超限被 Pi 仅留尾部截断（`details.truncation.truncated` + `fullOutputPath`）时，自动只读扫描日志文件前 64 KiB，拼入首部 4 KiB 预览与首个错误锚点（`[ERROR]`/`FAILED`/`Exception` 等）+ 原始尾部，解决 Maven 等构建报错头部被尾部堆栈挤出；未截断短输出零改动。
+- **大输出 Head+Tail 截断保留**：当原生 `bash`/`powershell` 输出超限被 Pi 仅留尾部截断（`details.truncation.truncated` + `fullOutputPath`）时，自动只读扫描日志文件前 512 KiB，拼入首部 4 KiB 预览与首个错误锚点（4 KiB / ~25 行，覆盖 Maven `COMPILATION ERROR`、`javac` `cannot find symbol`/`package ... does not exist`、`[ERROR]`/`FAILED`/`Exception` 等）+ 原始尾部，解决多模块 Maven 等构建报错头部被尾部堆栈挤出；系统提示同步禁止对构建/测试命令手拼 `| head`/`| tail`，`find`/`grep` 超时自动附带 `[shell-guard:search-timeout]` 纠偏提示；未截断短输出零改动。
 - **后台 Bash / PowerShell 与严格进程树清理**：
   - `bash` 与 `powershell` 均支持显式 `background: true` 或 `yield_time_ms` 托管执行；普通同步调用仍 100% 委托 Pi 原生执行器。
   - `shell_task` 支持 `list`、`status`、`output`、`wait`、`stdin`、`kill`（同时管理 `bash` 与 `powershell` 后台任务）。
