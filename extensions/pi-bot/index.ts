@@ -877,8 +877,10 @@ export default function piBotExtension(
           const res = await instance.retryTask(taskId, { assignee, team });
           refreshStatusBar(ctx, res.team);
           ctx.ui.notify(
-            `Retried ${res.team}/${taskId}${res.dispatched ? ` (${res.delivery ?? "dispatched"})` : " (pending deps)"}`,
-            "info",
+            res.ok
+              ? `Retried ${res.team}/${taskId}${res.dispatched ? ` (${res.delivery ?? "dispatched"})` : " (pending deps)"}`
+              : `Retry delivery failed (${res.delivery ?? "unknown"}); task ${taskId} kept blocked`,
+            res.ok ? "info" : "warning",
           );
           return;
         }

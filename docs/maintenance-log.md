@@ -10,7 +10,7 @@
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2 增强）+ `extensions/mini-subagent`（4 工具 + `/agents` + Widget/`/agents view` + worktree）+ `extensions/context-trim`（微压缩 + `/context`/`/context-view` + O(1) 页脚）+ `extensions/file-outline`（只读单工具 `file_outline`，单文件行号大纲 <= 3 KB）+ `extensions/pi-bot`（Phase 1–4：4 工具 + `/bot` + `dashboard.ts` 单团队/`--all` 全局看板 + 验收/巡检/重派/预设） | `npm test` **282/282 通过**（20 个文件）；本机 12 扩展离线冷加载 0 报错 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2 增强）+ `extensions/mini-subagent`（4 工具 + `/agents` + Widget/`/agents view` + worktree）+ `extensions/context-trim`（微压缩 + `/context`/`/context-view` + O(1) 页脚）+ `extensions/file-outline`（只读单工具 `file_outline`，单文件行号大纲 <= 3 KB）+ `extensions/pi-bot`（Phase 1–4：4 工具 + `/bot` + `dashboard.ts` 单团队/`--all` 全局看板 + 验收/巡检/重派/预设） | `npm test` **284/284 通过**（20 个文件）；本机 12 扩展离线冷加载 0 报错 |
 | 启用插件 | `pi-web-access`、`pi-btw`、`cc-safety-net`、`@ff-labs/pi-fff`；5 个自研扩展（含 `file-outline`）均已挂载进本机 `settings.json` | 12 个扩展离线冷加载 0 报错；`pi-context-view`、`pi-deltabox`、`@plannotator/pi-extension` 已停用，`pi-subagents`/`orca-*` 已清理 |
 | 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 6 个 Magpie 1M 模型，2026-12-29 调优为 `reserveTokens=720000`（触发线 280k）、`keepRecentTokens=12000`（缓解中文 `chars/4` 低估导致的 3–5 分钟高频压缩） | `SettingsManager` 解析 0 报错；`dcom2` 实测此前 180k 线触发 30 次压缩；按压缩后约 65k–90k tokens 的实测占用，180k→280k 触发线使单轮压缩间的净余量约从 90k–115k 增至 190k–215k |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
@@ -28,6 +28,14 @@
 ---
 
 ## 二、更新记录日志
+
+### 2026-12-30 · Codex (`t1c`) 对 `319ca1e` 复核遗留 4 项问题收口
+
+1. **ANSI/BEL 前置剥离（`extensions/_shared/core/diagnostics.ts`）**：`redactCore()` 先调用 `stripAnsiAndBell()`（保留 `\n`/`\r`/`\t`）再执行 `redactCommandBlocks` 与 `redactSensitiveKeyValues`，消除 `token\x1b[0m=abc123` 等彩色日志转义绕过。
+2. **`retryTask` 无属主拒绝与派发失败回退（`extensions/pi-bot/{manager,index,dashboard}.ts`）**：`retryTask` 在有未完成依赖时同样要求有效 `assignee`（防止落入无属主 `pending` 死锁）；`dispatchTaskAssignment` 返回 `"target_finished"` 时在锁内将任务恢复为可重试 `blocked` 并附原因备注，`/bot retry` 与看板均如实回报 `ok: false` 失败状态。
+3. **看板并发 `refresh()` 防串团队（`extensions/pi-bot/dashboard.ts`）**：新增 `refreshGeneration` 并在 `hc.get` 循环前后校验 `reqGen === this.refreshGeneration && this.team === reqTeam`，切队或停用后丢弃过期刷新；`isCurrentTeamWritable()` 同步核对 `this.data.team === this.team`。
+4. **预设 `cwd` 校验（`extensions/pi-bot/manager.ts`）**：`applyPreset` 比对现有活跃 Bot 时纳入 `comparablePath(existingBot.cwd) === comparablePath(effectiveCwd)`，不同工作目录报 `status_mismatch`。
+5. **验证**：新增 4 项针对性回归测试，`npm test` **284/284 通过**（20 个文件），本机 12 扩展冷加载 0 报错。
 
 ### 2026-12-30 · `context-trim` `/context-view` 与 O(1) 页脚 + `pi-bot` Phase 4 验收/自检/重派/预设编排（含 Codex `t1c` 五项联合评审修复）
 

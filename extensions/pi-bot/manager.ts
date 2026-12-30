@@ -3047,7 +3047,7 @@ export class PiBotManager {
       expectedDispatchVersion?: number;
     } = {},
   ): Promise<{
-    ok: true;
+    ok: boolean;
     team: string;
     task: Record<string, unknown>;
     dispatched: boolean;
@@ -3116,18 +3116,22 @@ export class PiBotManager {
           (dep) => this.store.readTask(team, dep)?.status !== "done",
         );
 
+        if (!targetAssignee) {
+          throw new PiBotError(
+            `Cannot retry ${taskId}: target assignee is required (pass --assignee <bot>)`,
+            "invalid_input",
+          );
+        }
         if (!hasOpenDeps) {
-          const targetBot = targetAssignee ? teamFile.bots[targetAssignee] : undefined;
-          if (!targetAssignee || !targetBot || targetBot.status !== "live") {
-            const hint = targetAssignee
-              ? `Run /bot restart ${targetAssignee} --team ${team} or pass --assignee <live-bot>`
-              : `Pass --assignee <live-bot>`;
+          const targetBot = teamFile.bots[targetAssignee];
+          if (!targetBot || targetBot.status !== "live") {
+            const hint = `Run /bot restart ${targetAssignee} --team ${team} or pass --assignee <live-bot>`;
             throw new PiBotError(
-              `Cannot retry ${taskId}: target assignee ${targetAssignee ?? "(none)"} is not live (${targetBot?.status ?? "missing"}). ${hint}`,
+              `Cannot retry ${taskId}: target assignee ${targetAssignee} is not live (${targetBot?.status ?? "missing"}). ${hint}`,
               "invalid_input",
             );
           }
-        } else if (targetAssignee && !teamFile.bots[targetAssignee]) {
+        } else if (!teamFile.bots[targetAssignee]) {
           throw new PiBotError(`Bot not found in team: ${targetAssignee}`, "not_found");
         }
 
@@ -3193,6 +3197,69 @@ export class PiBotManager {
         expectedDispatchVersion,
         expectedMessageId,
       });
+      if (delivery === "target_finished") {
+        // Target exited or changed instance before delivery: revert to recoverable blocked state.
+        this.store.withTaskLock(team, taskId, () => {
+          const current = this.store.readTask(team, taskId);
+          if (
+            !current ||
+            current.status !== "pending" ||
+            (current.dispatch_version ?? 0) !== expectedDispatchVersion
+          ) {
+            return;
+          }
+          const ts = this.nowIso();
+          const reverted: TaskFile = {
+            ...current,
+            status: "blocked",
+            pending_notify: false,
+            pending_dispatch: null,
+            status_or_artifact_updated_at: ts,
+            notes: [
+              ...current.notes,
+              {
+                ts,
+                by: "coordinator",
+                text: "Retry dispatch failed (target_finished): target bot exited or changed instance",
+              },
+            ],
+            updated_at: ts,
+          };
+          this.store.writeJsonAtomic(this.store.taskPath(team, taskId), {
+            ...reverted,
+            schema_version: 1,
+            team,
+            id: taskId,
+          });
+        });
+        this.appendEventSafe(team, {
+          kind: "task",
+          actor: "coordinator",
+          target: taskId,
+          task_id: taskId,
+          summary: { action: "retry_failed", assignee: targetAssignee, delivery },
+        });
+        const finalTask = this.store.readTask(team, taskId) ?? updatedTask!;
+        return {
+          ok: false,
+          team,
+          task: finalTask as unknown as Record<string, unknown>,
+          dispatched: false,
+          delivery,
+          pending_deps: false,
+        };
+      }
+      if (delivery === "superseded") {
+        const finalTask = this.store.readTask(team, taskId) ?? updatedTask!;
+        return {
+          ok: false,
+          team,
+          task: finalTask as unknown as Record<string, unknown>,
+          dispatched: false,
+          delivery,
+          pending_deps: false,
+        };
+      }
     }
 
     this.appendEventSafe(team, {
@@ -3314,6 +3381,7 @@ export class PiBotManager {
             existingBot.mode === mode &&
             existingBot.isolation === isolation &&
             existingBot.role === role &&
+            comparablePath(existingBot.cwd) === comparablePath(effectiveCwd) &&
             (existingBot.profile ?? null) === profileName &&
             (existingBot.model ?? null) === model &&
             (existingBot.thinking ?? null) === thinking &&

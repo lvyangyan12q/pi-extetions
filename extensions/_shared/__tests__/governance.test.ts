@@ -601,14 +601,14 @@ test("each extension registers standalone, and all three share one governance le
   assert.equal(registry.sessions.has("shared-session"), false);
 });
 
-test("redactMultiline redacts multi-line heredocs before line splitting and strips BEL/control chars", async () => {
-  const { redactMultiline } = await jiti.import(pathToFileURL(path.join(sharedDir, "core/diagnostics.ts")).href) as any;
-  const input = "line0\r\ncommand: cat <<EOF\r\nabc123\r\nEOF\r\nsafe\x07line\x1b[31m!";
-  const out = redactMultiline(input, 20, 200);
-  assert.doesNotMatch(out, /abc123/);
-  assert.doesNotMatch(out, /\x07/);
-  assert.doesNotMatch(out, /\x1b/);
+test("redactMultiline strips ANSI/BEL before redacting so colored secrets and heredocs never leak", async () => {
+  const { redactMultiline, redact } = await jiti.import(pathToFileURL(path.join(sharedDir, "core/diagnostics.ts")).href) as any;
+  const colored = "token\x1b[0m=abc123\n\x1b[31mAuthorization:\x1b[0m Bearer sec.456\nline0\r\ncommand: cat <<EOF\r\n\x1b[32mheredoc_secret\x1b[0m\r\nEOF\r\nsafe\x07line\x1b[31m!";
+  const out = redactMultiline(colored, 20, 200);
+  assert.doesNotMatch(out, /abc123|sec\.456|heredoc_secret|\x07|\x1b/);
+  assert.match(out, /token=\[redacted\]/);
+  assert.match(out, /Authorization: Bearer \[redacted\]/);
   assert.match(out, /line0/);
-  assert.match(out, /\[redacted\]/);
   assert.match(out, /safeline!/);
+  assert.doesNotMatch(redact("token\x1b[0m=abc123"), /abc123/);
 });

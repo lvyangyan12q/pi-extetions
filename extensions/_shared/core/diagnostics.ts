@@ -147,8 +147,18 @@ function redactSensitiveKeyValues(text: string): string {
   return out + text.slice(cursor);
 }
 
+/** Remove ANSI/OSC escape sequences and C0/C1 control characters (including BEL) while preserving newlines and tabs. */
+function stripAnsiAndBell(text: string): string {
+  return String(text ?? "")
+    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-_]/g, "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+}
+
 function redactCore(text: string): string {
-  const step1 = redactCommandBlocks(text)
+  const clean = stripAnsiAndBell(text);
+  const step1 = redactCommandBlocks(clean)
     // Auth schemes and CLI secret flags run first so log prefixes never swallow them.
     // Only standalone prose `Bearer token` / `Bearer token.` is skipped.
     .replace(/\b(Bearer|Basic)\s+(?!tokens?(?:[\s,;]|$|\.(?:\s|$)))(?:"[^"]*"?|'[^']*'?|[^\s,;"']+)/gi, "$1 [redacted]")

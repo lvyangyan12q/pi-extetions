@@ -988,3 +988,94 @@ test("DashboardApp supports d diff modal, D doctor modal, x confirm-retry, heade
   assert.equal(retried[0].opts.expectedEpoch, 2);
   assert.equal(retried[0].opts.expectedDispatchVersion, 3);
 });
+
+test("DashboardApp drops stale Team A refresh when switching to Team B and rejects writes while data.team mismatches", async (t) => {
+  const root = setupTempBotRoot(t, "pi-bot-dash-race-");
+  const store = new BotStore({ root });
+  const now = new Date().toISOString();
+  const makeBot = (team: string, tid: string, status: "live" | "crashed" = "live"): BotRecord => ({
+    name: "coder",
+    hc_name: `bot-${team}-coder`,
+    terminal_id: tid,
+    core_id: "core_1",
+    role: "coder",
+    mode: "edit",
+    profile: null,
+    model: null,
+    thinking: null,
+    can_spawn: false,
+    isolation: "none",
+    cwd: root,
+    worktree_path: null,
+    child_cwd: root,
+    base_head: null,
+    repo_root: null,
+    managed: true,
+    status,
+    instance_id: `inst_${team}`,
+    current_task_id: null,
+    last_active_at: now,
+    created_at: now,
+  });
+  store.writeTeam("alpha", {
+    schema_version: 1, team: "alpha", status: "active", team_epoch: 1, core_id: "core_1",
+    coordinator_terminal_id: "t0", space_id: null, control_tab_id: null, control_terminal_id: null,
+    managed: true, cwd: root, bots: { coder: makeBot("alpha", "t_alpha", "live") },
+    pair_guard_reset_at: {}, created_at: now, updated_at: now,
+  });
+  store.writeTeam("beta", {
+    schema_version: 1, team: "beta", status: "active", team_epoch: 1, core_id: "core_1",
+    coordinator_terminal_id: "t0", space_id: null, control_tab_id: null, control_terminal_id: null,
+    managed: true, cwd: root, bots: { coder: makeBot("beta", "t_beta", "live") },
+    pair_guard_reset_at: {}, created_at: now, updated_at: now,
+  });
+  store.writeTask("alpha", "tsk_11111111", {
+    schema_version: 1, id: "tsk_11111111", team: "alpha", title: "A", description: "",
+    assignee: "coder", depends_on: [], status: "blocked", pending_notify: false,
+    dispatch_version: 1, pending_dispatch: null, guard_reset_at: null,
+    status_or_artifact_updated_at: now, notes: [], artifacts: [], created_at: now, updated_at: now,
+  });
+
+  let releaseAlpha!: () => void;
+  const alphaGate = new Promise<void>((resolve) => { releaseAlpha = resolve; });
+  let stallAlpha = false;
+  const writes: string[] = [];
+  const hc: any = {
+    async get(tid: string) {
+      if (tid === "t_alpha" && stallAlpha) await alphaGate;
+      return { id: tid, state: "live", status: "idle" };
+    },
+    spawnEvents() { return { stop() {}, done: new Promise(() => {}) }; },
+  };
+  const app = new DashboardApp({
+    all: true,
+    store,
+    hc,
+    manager: { identity: { kind: "coordinator", team: "alpha", member: "coordinator", can_spawn: true, terminal_id: "t0" } } as any,
+    input: { setRawMode() {}, resume() {}, pause() {}, on() {}, off() {} },
+    output: { columns: 100, rows: 25, write: (c: string) => writes.push(c), on() {}, off() {} },
+    process: { on() {}, off() {} },
+  });
+  await app.start();
+  t.after(() => app.stop());
+
+  // Start a slow refresh on alpha, then switch to beta via `2`.
+  stallAlpha = true;
+  const slowAlpha = app.refresh(true);
+  await app.handleKey("2");
+  assert.equal(app.team, "beta");
+  assert.equal(app.data.team, "beta");
+
+  // Unblock stale alpha refresh: must NOT overwrite beta data or fire bell on beta.
+  releaseAlpha();
+  await slowAlpha;
+  assert.equal(app.team, "beta");
+  assert.equal(app.data.team, "beta");
+  assert.equal(writes.some((w) => w === "\x07"), false);
+
+  // If data.team temporarily lags behind this.team, write keys (`k`) must reject.
+  app.data = { ...app.data, team: "alpha" };
+  await app.handleKey("k");
+  assert.equal(app.confirmStop, null);
+  assert.match(app.notice, /Read-only view/);
+});

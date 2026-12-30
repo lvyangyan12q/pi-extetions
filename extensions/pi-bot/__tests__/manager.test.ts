@@ -3453,7 +3453,60 @@ test("listPresets and applyPreset enforce strict validation, idempotency, and cl
   assert.equal(devPair.length, 1);
   assert.equal(devPair[0].source, "builtin");
 
+  // Applying preset with a different cwd against an existing live bot must raise status_mismatch (not silently skip).
+  const otherCwd = path.join(f.cwd, "other-cwd");
+  fs.mkdirSync(otherCwd, { recursive: true });
+  await assert.rejects(
+    () => f.manager.applyPreset("dev-pair", { cwd: otherCwd }),
+    (err: unknown) => err instanceof PiBotError && err.code === "status_mismatch",
+  );
+
   // Closed team cannot be auto-revived by applyPreset.
   await f.manager.closeTeam({ action: "close_team", team: "default" });
   await assert.rejects(() => f.manager.applyPreset("review-squad", { team: "default" }), /closed/);
+});
+
+test("retryTask rejects unassigned tasks even with open deps and reverts to blocked on target_finished", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "edit" });
+
+  // Unassigned blocked task with open dep must be rejected instead of stranded in pending.
+  const dep = await f.manager.task({ action: "create", title: "Dep" });
+  const child = await f.manager.task({
+    action: "create",
+    title: "Child",
+    depends_on: [String(dep.task!.id)],
+  });
+  const childId = String(child.task!.id);
+  await f.manager.task({ action: "update", task_id: childId, status: "blocked" });
+  await assert.rejects(() => f.manager.retryTask(childId), /target assignee is required/);
+  assert.equal(f.store.readTask("default", childId)!.status, "blocked");
+
+  // If target bot changes instance_id before dispatchTaskAssignment delivers, retryTask reverts to blocked and reports ok=false.
+  const mainTask = await f.manager.task({ action: "create", title: "Main", assignee: "coder" });
+  const mainId = String(mainTask.task!.id);
+  await f.manager.task({ action: "update", task_id: mainId, status: "blocked" });
+  const origSend = f.store.sendMessage.bind(f.store);
+  const realReadTeam = f.store.readTeam.bind(f.store);
+  let flipOnce = true;
+  (f.manager as any).dispatchTaskAssignment = async (team: string, task: any, target: string, opts: any) => {
+    if (flipOnce) {
+      flipOnce = false;
+      f.store.updateTeam(team, (cur) => ({
+        ...cur!,
+        bots: { ...cur!.bots, coder: { ...cur!.bots.coder, instance_id: "inst_replaced" } },
+      }));
+    }
+    return PiBotManager.prototype["dispatchTaskAssignment"].call(f.manager, team, task, target, opts);
+  };
+  void origSend;
+  void realReadTeam;
+
+  const res = await f.manager.retryTask(mainId);
+  assert.equal(res.ok, false);
+  assert.equal(res.dispatched, false);
+  assert.equal(res.delivery, "target_finished");
+  const after = f.store.readTask("default", mainId)!;
+  assert.equal(after.status, "blocked");
+  assert.equal(after.pending_dispatch ?? null, null);
 });

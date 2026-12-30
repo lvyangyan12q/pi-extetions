@@ -428,6 +428,7 @@ export class DashboardApp {
   pollCount: number;
   lastFrame: string;
   private viewGeneration: number;
+  private refreshGeneration: number;
   private alertCountsByTeam: Map<string, number>;
   private streamHandle: { stop: () => void; done: Promise<void> } | null;
   private streamController: AbortController | null;
@@ -486,6 +487,7 @@ export class DashboardApp {
     this.pollCount = 0;
     this.lastFrame = "";
     this.viewGeneration = 0;
+    this.refreshGeneration = 0;
     this.alertCountsByTeam = new Map();
     this.streamHandle = null;
     this.streamController = null;
@@ -522,16 +524,25 @@ export class DashboardApp {
   }
 
   async refresh(writeFrame = true): Promise<void> {
-    try {
-      let teams: TeamHubSummary[] | undefined;
-      if (this.hubMode) {
+    let teams: TeamHubSummary[] | undefined;
+    if (this.hubMode) {
+      try {
         teams = readAllTeamsSummary(this.store);
         if (!this.team || !teams.some((t) => t.team === this.team)) {
           this.team = teams[0]?.team ?? "";
         }
+      } catch (err) {
+        this.notice = `Refresh error: ${err instanceof Error ? err.message : String(err)}`;
+        this.clampSelection();
+        if (writeFrame && this.running) this.writeFrame();
+        return;
       }
-      const next: DashboardData = this.team
-        ? readDashboardData(this.store, this.team)
+    }
+    const reqTeam = this.team;
+    const reqGen = ++this.refreshGeneration;
+    try {
+      const next: DashboardData = reqTeam
+        ? readDashboardData(this.store, reqTeam)
         : { team: "", teamFile: null, bots: [], tasks: [], events: [], messages: [], team_missing: true };
       if (teams) next.teams = teams;
       const statuses: Record<string, string> = {};
@@ -548,19 +559,21 @@ export class DashboardApp {
           }
         }
       }
+      if (reqGen !== this.refreshGeneration || this.team !== reqTeam) return;
       next.bot_hc_status = statuses;
       this.data = next;
-      if (this.team && next.teamFile) {
+      if (reqTeam && next.teamFile) {
         const alertCount =
           next.bots.filter((bot) => bot.status === "crashed").length +
           next.tasks.filter((task) => task.status === "blocked").length;
-        const prevAlertCount = this.alertCountsByTeam.get(this.team);
-        this.alertCountsByTeam.set(this.team, alertCount);
+        const prevAlertCount = this.alertCountsByTeam.get(reqTeam);
+        this.alertCountsByTeam.set(reqTeam, alertCount);
         if (prevAlertCount !== undefined && alertCount > prevAlertCount && this.running && writeFrame) {
           this.output?.write?.("\x07");
         }
       }
     } catch (err) {
+      if (reqGen !== this.refreshGeneration || this.team !== reqTeam) return;
       this.notice = `Refresh error: ${err instanceof Error ? err.message : String(err)}`;
     }
     this.clampSelection();
@@ -711,6 +724,7 @@ export class DashboardApp {
     if (this.stopping) return;
     this.stopping = true;
     this.viewGeneration++;
+    this.refreshGeneration++;
     this.confirmStop = null;
     this.confirmRestart = null;
     this.confirmRetry = null;
@@ -843,6 +857,7 @@ export class DashboardApp {
   private isCurrentTeamWritable(): boolean {
     return (
       !this.readonlyMode &&
+      this.data.team === this.team &&
       this.data.teamFile?.status === "active" &&
       this.manager.identity?.kind !== "worker"
     );
@@ -917,6 +932,7 @@ export class DashboardApp {
         const nextIndex = (currentIndex + delta + this.data.teams.length) % this.data.teams.length;
         this.team = this.data.teams[nextIndex].team;
         this.viewGeneration++;
+        this.refreshGeneration++;
         this.confirmStop = null;
         this.confirmRestart = null;
         this.confirmRetry = null;
@@ -932,6 +948,7 @@ export class DashboardApp {
         if (idx < this.data.teams.length) {
           this.team = this.data.teams[idx].team;
           this.viewGeneration++;
+          this.refreshGeneration++;
           this.confirmStop = null;
           this.confirmRestart = null;
           this.confirmRetry = null;
@@ -1244,9 +1261,11 @@ export class DashboardApp {
         expectedEpoch: pending.teamEpoch,
         expectedDispatchVersion: pending.dispatchVersion,
       });
-      this.notice = result.dispatched
-        ? `Retried ${pending.taskId} (${result.delivery ?? "dispatched"})`
-        : `Retried ${pending.taskId} (pending dependencies)`;
+      this.notice = !result.ok
+        ? `Retry delivery failed (${result.delivery ?? "unknown"}); task ${pending.taskId} kept blocked`
+        : result.dispatched
+          ? `Retried ${pending.taskId} (${result.delivery ?? "dispatched"})`
+          : `Retried ${pending.taskId} (pending deps)`;
     } catch (err) {
       if (isPiBotError(err)) {
         this.notice = `${err.code}: ${redact(err.message, 160)}`;

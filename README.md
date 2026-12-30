@@ -205,7 +205,7 @@ npm test
 node --test extensions/pi-bot/__tests__/manager.test.ts
 ```
 
-当前共 **20 个测试文件、282 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
+当前共 **20 个测试文件、284 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
 
 | 扩展 | 测试文件 | 用例数 | 覆盖重点 |
 |---|---|---:|---|
@@ -225,9 +225,9 @@ node --test extensions/pi-bot/__tests__/manager.test.ts
 | `pi-bot` | [store.test.ts](extensions/pi-bot/__tests__/store.test.ts) | 30 | 分片存储、Windows 文件锁与 `.reclaim.lock`、`.send.lock`、防循环三重守卫、8 KB 分页、Profile/MEMORY、裁剪保护 |
 | `pi-bot` | [hc-client.test.ts](extensions/pi-bot/__tests__/hc-client.test.ts) | 14 | `hc` 门控、退出码映射、`status` 归一化、`--force` 禁令、`spawnEvents` NDJSON 流 |
 | `pi-bot` | [herdr-app-client.test.ts](extensions/pi-bot/__tests__/herdr-app-client.test.ts) | 6 | 版本门控、原始 argv 构造、窗口不可用降级与参数错误区分 |
-| `pi-bot` | [manager.test.ts](extensions/pi-bot/__tests__/manager.test.ts) | 49 | 生命周期状态机、实时身份复核与 `verified` 门控、6 Bot/写锁、受保护根目录拒绝、`waitForReply`、DAG 与幂等派单、广播/`wait_ms`、双重所有权；Phase 3 `useTeam` / `openHubDashboard` / `openClosedTeamDashboard` / `pruneTeam` 脏树保护 / `readBotLogs` 整块脱敏 / `restartBot` 恢复续接；Phase 4 `inspectBotDiff` / `summarizeTeam` / `diagnoseTeam` 只读验收自检、`retryTask` 门控与定向重置、`listPresets`/`applyPreset` 严格校验与幂等性 |
+| `pi-bot` | [manager.test.ts](extensions/pi-bot/__tests__/manager.test.ts) | 50 | 生命周期状态机、实时身份复核与 `verified` 门控、6 Bot/写锁、受保护根目录拒绝、`waitForReply`、DAG 与幂等派单、广播/`wait_ms`、双重所有权；Phase 3 `useTeam` / `openHubDashboard` / `openClosedTeamDashboard` / `pruneTeam` 脏树保护 / `readBotLogs` 整块脱敏 / `restartBot` 恢复续接；Phase 4 `inspectBotDiff` / `summarizeTeam` / `diagnoseTeam` 只读验收自检、`retryTask` 门控/回退与定向重置、`listPresets`/`applyPreset` 严格校验与 `cwd` 一致性幂等 |
 | `pi-bot` | [index.test.ts](extensions/pi-bot/__tests__/index.test.ts) | 14 | 4 工具 Schema 体积（<= 4.5 KB）、`/bot` 全子命令（含 Phase 3/4 `diff`/`summary`/`doctor`/`retry`/`preset` 参数校验）、Worker 巡检防重入、只读默认拒绝与身份未确认 `tool_call` 拦截、`PiBotError` 结构化失败关闭 |
-| `pi-bot` | [dashboard.test.ts](extensions/pi-bot/__tests__/dashboard.test.ts) | 14 | 三栏视口预算、CJK/ANSI 裁剪、弹窗与邮件正文查看、CSI/SS3 输入解析、错误恢复与流降级；Phase 3 `--all` 多团队总控切队、已关闭团队只读保护、`l` 整块脱敏日志弹窗与 `R` 确认重启；Phase 4 `d` Diff、`D` Doctor、`x` 绑定版本确认重试、`⚠ N alerts` 徽标与防误响单次 `\x07` 铃声 |
+| `pi-bot` | [dashboard.test.ts](extensions/pi-bot/__tests__/dashboard.test.ts) | 15 | 三栏视口预算、CJK/ANSI 裁剪、弹窗与邮件正文查看、CSI/SS3 输入解析、错误恢复与流降级；Phase 3 `--all` 多团队总控切队、已关闭团队只读保护、`l` 整块脱敏日志弹窗与 `R` 确认重启；Phase 4 `d` Diff、`D` Doctor、`x` 绑定版本确认重试、并发刷新序号防串团队、`⚠ N alerts` 徽标与防误响单次 `\x07` 铃声 |
 | `pi-bot` | [worktree-integration.test.ts](extensions/pi-bot/__tests__/worktree-integration.test.ts) | 10 | 共享 `_shared/worktree.ts` 兼容、启动回滚、失联对账、脏树保留与单 Bot 显式强删 |
 
 ## 新增扩展约定
