@@ -29,10 +29,10 @@ docs/
 
 | 扩展 | 状态 | 设计文档 | 说明 |
 |---|---|---|---|
-| [shell-guard](extensions/shell-guard/) | Phase 1 + Phase 2 已实现 | [shell-guard-design.md](docs/shell-guard-design.md) | 全盘扫描保护、分层超时、同步长等待与同类命令连续失败熔断、Bash 后台任务、状态查询、取消与 stdin 交互 |
+| [shell-guard](extensions/shell-guard/) | Phase 1 + Phase 2 已实现 | [shell-guard-design.md](docs/shell-guard-design.md) | 全盘扫描保护、分层超时、同步长等待与同类命令连续失败熔断、大输出 Head+Tail 首错锚点保留、Bash/PowerShell 后台任务、Windows 孤儿子进程树清扫、状态查询、取消与 stdin 交互 |
 | [mini-subagent](extensions/mini-subagent/) | 已实现 | [mini-subagent-design.md](docs/mini-subagent-design.md) | 进程内轻量异步子 Agent（4 工具 + `/agents` + 进度 Widget/`/agents view` 实时查看器 + `git worktree` 隔离、运行中静音与回执按次消费，替代 `pi-subagents`） |
-| [pi-bot](extensions/pi-bot/) | Phase 1 + Phase 2 已实现 | [pi-bot-design.md](docs/pi-bot-design.md) | 基于 `herdr-core` (`hc`) + `herdr-app` 独立 Space 的多 Bot 联动扩展（4 工具 + `/bot`、分片信箱与任务 DAG、6 Bot 护栏、Profile/MEMORY、`git worktree` 隔离与回收、`dashboard.ts` 终端看板） |
-| [context-trim](extensions/context-trim/) | 已实现 | [context-trim-design.md](docs/context-trim-design.md) | 早期大工具输出轻量微压缩（基于 Pi `context` 钩子按批替换早期超阈值 `toolResult` 为首尾占位，保护前缀缓存、不改磁盘日志；`/context-trim` 控制与压缩交接提醒） |
+| [pi-bot](extensions/pi-bot/) | Phase 1–3 已实现 | [pi-bot-design.md](docs/pi-bot-design.md) | 基于 `herdr-core` (`hc`) + `herdr-app` 独立 Space 的多 Bot 联动扩展（4 工具 + `/bot`、分片信箱与任务 DAG、6 Bot 护栏、Profile/MEMORY、`git worktree` 隔离与回收、`dashboard.ts` 单团队与 `--all` 全局 `bot:hub` 看板、历史团队只读查看/安全清理、Bot 脱敏日志与原地重启恢复） |
+| [context-trim](extensions/context-trim/) | 已实现 | [context-trim-design.md](docs/context-trim-design.md) | 早期大工具输出轻量微压缩 + `/context` 按需上下文分布查看器（以真实 provider `usage` 为锚点，零每轮开销、零新增模型工具、不改磁盘日志） |
 | `file-outline` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 单文件结构大纲定位（只读单工具、零 npm 依赖、单次输出 <= 3 KB） |
 | `pi-changes` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 本轮变更追踪、Diff、检查点与选择性恢复 |
 | `pi-permissions` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 统一权限模式与执行边界 |
@@ -64,16 +64,18 @@ docs/
 - **无边界扫描保护**：默认阻断或确认高风险全盘/根目录扫描，以及仓库根目录无深度限制的 `find`/递归 `grep`（含 worktree 与同条命令 `cd` 后扫描），允许模块内或受限深度的搜索、`git grep` 与 `rg`。提示词随当前启用的查询工具切换，优先引导使用 `fffind`/`ffgrep`。
 - **同步长等待/轮询拦截**：阻断同步 `sleep`/`Start-Sleep`/`timeout /t` 长等待及循环轮询（单次或累计 ≥30 秒、纯等待累计 ≥15 秒、循环内单次 ≥5 秒或无限循环），放行短退避/预热与引号/heredoc 文本；提示改用 `shell_task` 或结束本轮等待异步唤醒。
 - **分层超时**：普通命令默认 60 秒，搜索命令 30 秒，构建/测试命令 600 秒，最大上限 900 秒；用户配置的 `maxSeconds` 作为硬上限。
-- **后台 Bash**：
-  - 显式传入 `background: true` 或 `yield_time_ms` 后使用托管执行；普通同步 `bash` 仍委托 Pi 原生执行器。
-  - `shell_task` 支持 `list`、`status`、`output`、`wait`、`stdin`、`kill`。
+- **大输出 Head+Tail 截断保留**：当原生 `bash`/`powershell` 输出超限被 Pi 仅留尾部截断（`details.truncation.truncated` + `fullOutputPath`）时，自动只读扫描日志文件前 64 KiB，拼入首部 4 KiB 预览与首个错误锚点（`[ERROR]`/`FAILED`/`Exception` 等）+ 原始尾部，解决 Maven 等构建报错头部被尾部堆栈挤出；未截断短输出零改动。
+- **后台 Bash / PowerShell 与严格进程树清理**：
+  - `bash` 与 `powershell` 均支持显式 `background: true` 或 `yield_time_ms` 托管执行；普通同步调用仍 100% 委托 Pi 原生执行器。
+  - `shell_task` 支持 `list`、`status`、`output`、`wait`、`stdin`、`kill`（同时管理 `bash` 与 `powershell` 后台任务）。
   - `/bg` 支持 `list`、`status`、`logs`、`send`、`eof`、`kill`、`kill-all`。
+  - Windows 下除 `taskkill /F /T /PID` 快速路径外，父 Shell 提前退出导致 `taskkill /T` 无法追踪时，自动按 `Win32_Process` 不可变 `ParentProcessId` + `CreationDate` 防 PID 复用做 BFS 孤儿子孙进程清扫。
   - 默认最多 5 个运行中任务、20 个历史任务，每个任务日志最多 8 MiB。
-- **交互边界**：stdin 使用普通管道（无 PTY）；仅 `bash` 返回 `running` 后才允许 `notify_on_exit` 唤醒；拦截裸交互式 Shell。
+- **交互边界**：stdin 使用普通管道（无 PTY）；仅返回 `running` 后才允许 `notify_on_exit` 唤醒；拦截裸交互式 Shell（`bash`/`sh`/`pwsh`/`powershell`/`cmd`）。
 
 ### `shell-guard` 已知限制
 
-- Windows 下父进程 PID 已退出时，`taskkill /T` 无法追踪孤儿子孙进程。
+- Windows 下孤儿进程清扫依赖 `Win32_Process` 父链 + 创建时间窗口；若子进程在清扫前已自行再派生且父链断裂极端场景下仍可能需手动清理。
 - 不提供 PTY，需要完整终端能力的交互式程序暂不支持。
 - 托管命令超时由 Pi `tool_call` 钩子注入；绕过该钩子直接调用工具 SDK 时不会自动读取完整配置。
 - 后台任务为会话级；Windows 上若日志被外部进程占用，目录删除会容错跳过。
@@ -111,7 +113,8 @@ Pi 原生按 `contextWindow - reserveTokens` 触发全量摘要压缩（如本�
 - **不改磁盘日志**：只在内存中返回裁剪后的消息（绝不原地修改输入），`/context-trim reset` 后那批条目恢复完整原文并保持不裁剪（直到 `now`/压缩/切换分支）。
 - **压缩交接提醒**：`session_compact` 清空冻结集合并计数，自动压缩累计到第 3 次起提醒“建议完成当前阶段后 `/new` 开干净会话”（手动 `/compact` 单独计数、不提醒）；`/tree` 切换分支时清空全部会话态（`/fork` 由 `session_start` 全量重置）。
 - **安静的状态栏**：仅在新一批冻结或 `/context-trim now` / `off → on` 后的下一次请求显示短标 `✂ N 条 −X`，稳定后不刷屏。
-- `/context-trim [status|on|off|now|reset]`：查看启用状态/已裁剪条数/节省字节/待触发批量/压缩次数；当前会话开启或暂停（暂停时统计归零但持续刷新候选）；`now` 立即冻结全部待触发项；`reset` 清空冻结集合。
+- **按需上下文分布查看器（`/context` / `/context-trim view`）**：零每轮开销、纯按需计算。以 Pi 最新真实 provider `usage` 为锚点（诚实区分 `provider 实测` / `provider 实测 + 新消息估算` / `粗估`），展示总占用与自动压缩线余量、经验 `B/tok` 密度、前缀缓存命中率（`cacheRead / (input + cacheRead + cacheWrite)`）、各分类校准占比、按工具汇总与脱敏 Top-10 最大单条工具输出；支持 TUI 交互覆盖层（`↑↓`/PgUp/PgDn 滚动、`t` 立即冻结、`r` 刷新、Esc/q 退出），无 `ui.custom` 宿主自动降级为文本报告。
+- `/context-trim [status|view|on|off|now|reset]`：查看状态/打开分布视图/当前会话开关（暂停时统计归零但持续刷新候选）/`now` 立即冻结/`reset` 清空冻结集合。
 
 ### `context-trim` 已知限制
 
@@ -134,19 +137,24 @@ Pi 原生按 `contextWindow - reserveTokens` 触发全量摘要压缩（如本�
   - `bot_inbox`：<= 8 KB UTF-8 分页读信、`body_offset` 续读、按返回签收 `read/<member>.json`
 - **`/bot` 斜杠命令**：
   ```text
-  /bot teams                                            # 列出所有团队（active/closing/closed）、Bot 数、Space 与工作区
+  /bot teams                                            # 列出所有团队（active/closing/closed）、Bot/异常/任务/脏 worktree 汇总
+  /bot use <team>                                       # 切换当前 Coordinator 活跃团队并重建 watcher 与状态栏
   /bot init [team]                                      # 初始化/重建团队与独立 Space（默认 default）
-  /bot status                                           # 查看当前团队 Bot、任务与 worktree 状态
+  /bot status [team]                                    # 查看当前或指定团队（含历史已关闭团队）Bot、任务与 worktree 状态
   /bot start <name> [--profile <p>] [--role ...] [--readonly] [--worktree] [--model ...] [--thinking ...]
+  /bot restart <name> [--team <t>]                      # 安全收敛并原位重启 Bot（保留角色/模式/配置并自动续接未完成任务）
+  /bot logs <name> [lines] [--team <t>]                 # 脱敏只读查看指定 Bot 终端屏幕日志
   /bot tasks                                            # 查看任务看板与依赖
   /bot send <name> <message>                            # 发信唤醒指定 Bot（同时重置该 Bot 乒乓熔断）
   /bot inbox                                            # 查看并签收未读消息
   /bot focus <name|dashboard>                           # 聚焦指定 Bot 终端或独立 Space 看板
+  /bot open-dashboard [team|--all]                      # 打开指定团队看板（已关闭团队只读打开）或全局 bot:hub（--all）总控看板
   /bot stop <name|all> [--remove-worktree]              # 停用 Bot（--remove-worktree 仅限单个 Bot）
-  /bot close-team                                       # 停全部 Bot + 关闭独立 Space（别名 /bot destroy）
+  /bot close-team [team]                                # 停全部 Bot + 关闭独立 Space（别名 /bot destroy）
+  /bot prune-team <team>                                # 安全删除已关闭且无残留/脏 worktree 的团队目录
   ```
 - **独立看板（[`extensions/pi-bot/dashboard.ts`](extensions/pi-bot/dashboard.ts)）**：
-  - 纯 Node v24 原生 TS，零 `typebox` / Pi SDK 依赖；快捷键 `↑/↓` 选条目、`Tab` 切栏、`f` 聚焦、`k` 二次确认停用、`t` 任务详情、`m` 事件/邮件正文、`r` 刷新、`q` 退出。
+  - 纯 Node v24 原生 TS，零 `typebox` / Pi SDK 依赖；支持单团队（`--team <team>`，`--readonly`）与全局多团队总控（`--all`，`bot:hub` Space，顶部 Teams 栏支持 `[`/`]` 与 `1–9` 跨团队切换，已关闭团队自动只读保护）；快捷键 `↑/↓` 选条目、`Tab` 切栏、`f` 聚焦、`l` 脱敏日志弹窗、`k` 二次确认停用、`R` 二次确认原位重启、`t` 任务详情、`m` 事件/邮件正文、`r` 刷新、`q` 退出。
 - **工作区、状态目录、Profile 与长期记忆**：
   - **Bot 工作区**：默认与主 Pi 共用 `cwd`；开启 `--worktree` 时在同盘符仓外建独立副本（默认 `<盘符>:\.pi-wt\<6位ID>`，可用 `PI_BOT_WT_DIR` 覆盖）。
   - **状态目录**：默认 `~/.pi/bots/`（可用 `PI_BOT_ROOT` 覆盖，自动经 `pi_bot_root` 标签透传给 Worker），含 `teams/<team>/`、`profiles/<profile>.json`（严格 `snake_case`）与 `memory/`（`MEMORY.md` 启动自动注入，超 8 KB 按 UTF-8 截断）。
@@ -179,28 +187,28 @@ npm test
 node --test extensions/pi-bot/__tests__/manager.test.ts
 ```
 
-当前共 **19 个测试文件、263 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
+当前共 **19 个测试文件、270 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
 
 | 扩展 | 测试文件 | 用例数 | 覆盖重点 |
 |---|---|---:|---|
 | `_shared` | [governance.test.ts](extensions/_shared/__tests__/governance.test.ts) | 16 | 路径规范化与物理工作树写作用域、pi-bot 作用域无锁探测、UTF-8 分页、`PollGuard` 熔断/重置/键序规范化、`RetryGuard` 三振/慢失败两振/签名归一化（时间戳、PID、行列、地址、目录前缀）/引号内空白保留（含 PowerShell 反引号转义）的命令键/判别联合 `RetryCheck`/换错重置/上限淘汰与三处重置点、只读默认拒绝、诊断脱敏（`Bearer`/`Bearer token-*`/`Authorization: Bearer`/未闭合引号/O(n) 多行命令块与 `<<EOF`/`<<'EOF'` heredoc）与环形缓冲、提示词分区、能力探测、会话级共享注册表；静态固化两层依赖边界、“扩展互不 import”、`pi-bot/dashboard.ts` 传递导入图零 SDK/`typebox` 运行时依赖；三扩展同进程子集加载共享账本 |
-| `shell-guard` | [shell-guard.test.ts](extensions/shell-guard/__tests__/shell-guard.test.ts) | 33 | 无边界扫盘识别、仓库根限制、同步长等待/轮询拦截与跨回合累计、`[shell-guard:retry-break]` 同类命令连续失败熔断（三振/超时两振、换错与成功重置、`write`/`edit` 成功重置不误伤 TDD、confirm 询问、mode off 仍记账、探针不计、诊断计数、会话清理与 in-flight 上限）、分层超时上限、入口钩子、能力感知提示与诊断记录 |
+| `shell-guard` | [shell-guard.test.ts](extensions/shell-guard/__tests__/shell-guard.test.ts) | 34 | 无边界扫盘识别、仓库根限制、同步长等待/轮询拦截与跨回合累计、`[shell-guard:retry-break]` 同类命令连续失败熔断、大输出 Head+Tail 截断预览与首个错误锚点（短输出零改动）、分层超时上限、入口钩子、能力感知提示与诊断记录 |
 | `shell-guard` | [audit-regressions.test.ts](extensions/shell-guard/__tests__/audit-regressions.test.ts) | 6 | guard-only 纯护栏入口、深度/路径/超时回归 |
-| `shell-guard` | [shell-tasks.test.ts](extensions/shell-guard/__tests__/shell-tasks.test.ts) | 14 | 后台任务执行、stdin/EOF、超时与日志上限、进程树回收、熔断时自动布防唤醒 |
-| `shell-guard` | [background-hooks.test.ts](extensions/shell-guard/__tests__/background-hooks.test.ts) | 6 | 后台工具延迟初始化、`/bg` 命令、`notify_on_exit` 恰好唤醒一次与 `wait` 消费不重复投递 |
-| `shell-guard` | [background.test.ts](extensions/shell-guard/__tests__/background.test.ts) | 1 | Pi 集成加载 `bash`/`shell_task` 与重载清理 |
+| `shell-guard` | [shell-tasks.test.ts](extensions/shell-guard/__tests__/shell-tasks.test.ts) | 15 | 后台任务执行、stdin/EOF、超时与日志上限、进程树回收、Windows 父进程提前退出后的孤儿子孙进程清扫、熔断时自动布防唤醒 |
+| `shell-guard` | [background-hooks.test.ts](extensions/shell-guard/__tests__/background-hooks.test.ts) | 7 | 后台工具延迟初始化、`bash` 与 `powershell` 后台执行与裸交互式 Shell 拦截、`/bg` 命令、`notify_on_exit` 恰好唤醒一次与 `wait` 消费不重复投递 |
+| `shell-guard` | [background.test.ts](extensions/shell-guard/__tests__/background.test.ts) | 1 | Pi 集成加载 `bash`/`powershell`/`shell_task` 与重载清理 |
 | `mini-subagent` | [index.test.ts](extensions/mini-subagent/__tests__/index.test.ts) | 6 | 4 工具 + `/agents` 注册、回执按 `agent_id:run_token` 在父 Agent 流式期间暂存到 `agent_end` 再按消费/关闭/静音过滤投递（同 Agent 两轮互不覆盖）、状态栏清理与同步入参校验、工具描述去重（自动唤醒指引仅在系统提示分区）、`agent_status` 无 `wait_ms` 连查熔断（第 2 次 warn、第 3 次 break 且 `isError`，显式静音时如实措辞、不撤销静音且不建议 `end your turn`）与已完成分页不受影响、进度 Widget 节流刷新与会话结束清理、`/agents view` 覆盖层/别名/无覆盖层降级 |
 | `mini-subagent` | [viewer.test.ts](extensions/mini-subagent/__tests__/viewer.test.ts) | 6 | 工具参数摘要与转写脱敏/单行/上限、`currentActivity` 事件跟踪与订阅通知、会话销毁前冻结 `archivedTranscript`、Widget 显隐/CJK 裁剪、覆盖层切页/滚动/自动跟随/节流重绘/关闭确认绑定 `agent_id`（目标淘汰自动取消、`y` 不误关新首项）/`error` 行脱敏/释放、转写行宽度安全 |
 | `mini-subagent` | [manager.test.ts](extensions/mini-subagent/__tests__/manager.test.ts) | 22 | 并发槽、排队复用、超时/取消、`wait` 去重、`agent_send` 运行中静音/重新布防（显式静音不被熔断撤销）、先校验后提交零脏写与暂停中拒提额、按 `agent_id` 读取终态即消费回执（含 await 期间完成、切入新一轮时回滚预消费标记与暂停态续跑换新 token）、关闭即消费并静音、分页与历史淘汰、物理工作树写作用域与跨 pi-bot 编辑冲突、`max_turns` 实时调限、撞限保留会话原地续跑及关闭/淘汰/`shutdown` 时的销毁、普通失败不可续跑 |
 | `mini-subagent` | [runtime.test.ts](extensions/mini-subagent/__tests__/runtime.test.ts) | 10 | 护栏来源校验、白名单设置、隔离运行时、子会话 FFF 与离线冷加载、真实 `AgentSession` 撞 `max_turns` abort 后原地续跑与运行中调限（本地 OpenAI 兼容桩，无外部 API） |
 | `mini-subagent` | [worktree.test.ts](extensions/mini-subagent/__tests__/worktree.test.ts) | 4 | detached worktree 创建、子目录映射、干净自动回收与脏树保留 |
-| `context-trim` | [context-trim.test.ts](extensions/context-trim/__tests__/context-trim.test.ts) | 9 | 前缀缓存稳定性（阈值下零改动、触发后多轮字节级一致、绝不 mutate 输入）、保护窗口/最小字节/按字节与按条数双触发、最小批间隔冷却合并与 128 KiB 紧急通道、`reset` 保留原文不回冻与 `now`/压缩/`session_tree` 清态、节省字节扣除完整占位、`isError` 更大预算、中文/emoji UTF-8 安全、图片块保留、无 `toolCallId` 指纹（含 FNV-1a 内容哈希+序号防撞）、`session_compact` 清空与第 3 次自动压缩提醒、`/context-trim` 全子命令与状态栏（含 `off` 归零统计并刷新候选、`now`/`on` 重亮状态栏与分支切换）、四扩展离线冷加载 0 报错且零新增工具 |
+| `context-trim` | [context-trim.test.ts](extensions/context-trim/__tests__/context-trim.test.ts) | 11 | 前缀缓存稳定性、保护窗口/最小字节/双触发、最小批间隔冷却合并与 128 KiB 紧急通道、`reset` 保留原文不回冻、`session_tree` 清态、节省字节扣除完整占位、`isError` 更大预算、UTF-8/图片/无 ID 哈希指纹、`session_compact` 提醒、`/context-trim` 全子命令、`/context` 真实 provider usage 校准分布/缓存命中率/脱敏 Top-10/TUI 覆盖层与降级、四扩展离线冷加载 0 报错 |
 | `pi-bot` | [store.test.ts](extensions/pi-bot/__tests__/store.test.ts) | 30 | 分片存储、Windows 文件锁与 `.reclaim.lock`、`.send.lock`、防循环三重守卫、8 KB 分页、Profile/MEMORY、裁剪保护 |
 | `pi-bot` | [hc-client.test.ts](extensions/pi-bot/__tests__/hc-client.test.ts) | 14 | `hc` 门控、退出码映射、`status` 归一化、`--force` 禁令、`spawnEvents` NDJSON 流 |
 | `pi-bot` | [herdr-app-client.test.ts](extensions/pi-bot/__tests__/herdr-app-client.test.ts) | 6 | 版本门控、原始 argv 构造、窗口不可用降级与参数错误区分 |
-| `pi-bot` | [manager.test.ts](extensions/pi-bot/__tests__/manager.test.ts) | 45 | 生命周期状态机（`closing`/`cleanup_pending`/`instance_id`/`team_epoch`）、实时身份复核与 `verified` 门控（`instance_id` 双向严格匹配 fail-closed）、6 Bot/写锁、受保护根目录与嵌套仓库拒绝、`waitForReply` 监听降级、双保险唤醒、DAG 与 `pending_dispatch` 幂等派单、广播/`wait_ms`、双重所有权 |
-| `pi-bot` | [index.test.ts](extensions/pi-bot/__tests__/index.test.ts) | 13 | 4 工具 Schema 体积（<= 4.5 KB）、`/bot` 全子命令（含 `/bot teams`）、Worker 巡检防重入、只读默认拒绝与身份未确认 `tool_call` 拦截、`PiBotError` 结构化失败关闭 |
-| `pi-bot` | [dashboard.test.ts](extensions/pi-bot/__tests__/dashboard.test.ts) | 12 | 三栏视口预算、CJK/ANSI 裁剪、弹窗与邮件正文查看、CSI/SS3 输入解析、错误恢复与流降级 |
+| `pi-bot` | [manager.test.ts](extensions/pi-bot/__tests__/manager.test.ts) | 46 | 生命周期状态机、实时身份复核与 `verified` 门控、6 Bot/写锁、受保护根目录拒绝、`waitForReply`、DAG 与幂等派单、广播/`wait_ms`、双重所有权；Phase 3 `useTeam` / `openHubDashboard` / `openClosedTeamDashboard` / `pruneTeam` 脏树保护 / `readBotLogs` 脱敏 / `restartBot` 恢复续接 |
+| `pi-bot` | [index.test.ts](extensions/pi-bot/__tests__/index.test.ts) | 13 | 4 工具 Schema 体积（<= 4.5 KB）、`/bot` 全子命令（含 Phase 3 参数校验）、Worker 巡检防重入、只读默认拒绝与身份未确认 `tool_call` 拦截、`PiBotError` 结构化失败关闭 |
+| `pi-bot` | [dashboard.test.ts](extensions/pi-bot/__tests__/dashboard.test.ts) | 13 | 三栏视口预算、CJK/ANSI 裁剪、弹窗与邮件正文查看、CSI/SS3 输入解析、错误恢复与流降级；Phase 3 `--all` 多团队总控切队、已关闭团队只读保护、`l` 脱敏日志弹窗与 `R` 确认重启 |
 | `pi-bot` | [worktree-integration.test.ts](extensions/pi-bot/__tests__/worktree-integration.test.ts) | 10 | 共享 `_shared/worktree.ts` 兼容、启动回滚、失联对账、脏树保留与单 Bot 显式强删 |
 
 ## 新增扩展约定

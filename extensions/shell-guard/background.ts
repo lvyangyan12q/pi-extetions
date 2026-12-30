@@ -3,7 +3,9 @@ import { access } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import {
   createBashToolDefinition,
+  createPowerShellToolDefinition,
   getAgentDir,
+  getPowerShellConfig,
   getShellConfig,
   SHELL_COMMAND_ENV_VAR,
   type ExtensionAPI,
@@ -20,6 +22,7 @@ type Result = ReturnType<ShellTasks["status"]>;
 type Summary = ReturnType<ShellTasks["list"]>[number];
 const summaryFields = {
   task_id: Type.String(),
+  shell: Type.Optional(Type.String({ enum: ["bash", "powershell"] })),
   pid: Type.Number(),
   status: Type.String(),
   exit_code: Type.Union([Type.Number(), Type.Null()]),
@@ -51,7 +54,13 @@ const MAX_FORMAT_BYTES = 3700;
 const SHELL_NAMES = new Set(["bash", "sh", "pwsh", "powershell", "cmd"]);
 
 function line(s: Summary) {
-  return `${s.task_id} ${s.status} (${s.wall_time_seconds}s${s.exit_code === null ? "" : `, exit ${s.exit_code}`}${s.stdin_open ? ", stdin open" : ""})`;
+  const details = [
+    s.shell === "powershell" ? "powershell" : "",
+    `${s.wall_time_seconds}s`,
+    s.exit_code === null ? "" : `exit ${s.exit_code}`,
+    s.stdin_open ? "stdin open" : "",
+  ].filter(Boolean).join(", ");
+  return `${s.task_id} ${s.status} (${details})`;
 }
 
 function format(s: Result) {
@@ -194,10 +203,10 @@ function shellArgsAreBare(name: string, shellArgs: string[]): boolean {
  * Detect a shell used only as an interactive stdin wrapper. Commands sent through
  * shell_task stdin are not visible to shell-guard or command-level tool_call guards, so reject these.
  */
-export function isBareInteractiveShell(command: string): boolean {
-  const segments = splitShellSegments(command, "bash");
+export function isBareInteractiveShell(command: string, shell: "bash" | "powershell" = "bash"): boolean {
+  const segments = splitShellSegments(command, shell);
   for (const rawSegment of segments) {
-    const tokens = unwrapCommandTokens(rawSegment, "bash").map((token) => token.text);
+    const tokens = unwrapCommandTokens(rawSegment, shell).map((token) => token.text);
     if (tokens.length === 0) continue;
     let index = 0;
     while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index])) index++;
@@ -243,6 +252,7 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
   const governance = registerGovernance(pi);
   let tasks: ShellTasks | undefined;
   const syncTools = new Map<string, ReturnType<typeof createBashToolDefinition>>();
+  const syncPowerShellTools = new Map<string, ReturnType<typeof createPowerShellToolDefinition>>();
   const getTasks = (ctx: ExtensionContext) => {
     if (!tasks) tasks = sessionTasks(pi, ctx);
     return tasks;
@@ -251,6 +261,7 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
     const current = tasks;
     tasks = undefined;
     syncTools.clear();
+    syncPowerShellTools.clear();
     if (current) {
       try {
         await current.shutdown();
@@ -265,6 +276,7 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
     const previous = tasks;
     tasks = sessionTasks(pi, ctx);
     syncTools.clear();
+    syncPowerShellTools.clear();
     if (ctx.hasUI) ctx.ui.setStatus("shell-guard", undefined);
     if (previous) {
       try {
@@ -290,12 +302,21 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
   });
 
   const native = createBashToolDefinition(process.cwd());
+  const nativePs = createPowerShellToolDefinition(process.cwd());
   const getSyncBashTool = (cwd: string, shellPath: string | undefined, commandPrefix: string | undefined) => {
     const key = `${cwd}\0${shellPath ?? ""}\0${commandPrefix ?? ""}`;
     let tool = syncTools.get(key);
     if (!tool) {
       tool = createBashToolDefinition(cwd, { shellPath, commandPrefix });
       syncTools.set(key, tool);
+    }
+    return tool;
+  };
+  const getSyncPowerShellTool = (cwd: string) => {
+    let tool = syncPowerShellTools.get(cwd);
+    if (!tool) {
+      tool = createPowerShellToolDefinition(cwd);
+      syncPowerShellTools.set(cwd, tool);
     }
     return tool;
   };
@@ -345,6 +366,7 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
       const session = getTasks(ctx);
       const id = await session.start({
         shell: shell.shell,
+        shellKind: "bash",
         args: argv,
         env,
         cwd: ctx.cwd,
@@ -365,10 +387,70 @@ export function registerBackgroundShell(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
+    name: "powershell",
+    label: nativePs.label,
+    description: nativePs.description +
+      " For long commands set background: true to return a task_id immediately, or yield_time_ms to wait briefly then return a task. Background tasks expire on session shutdown or reload. Background stdin is a plain pipe for the command you pass; do not launch a bare interactive shell (bash/sh/pwsh/powershell/cmd) with interactive: true, because stdin sent through shell_task is not inspected by shell-guard or command-level tool_call guards. Pass the actual command directly.",
+    promptSnippet: nativePs.promptSnippet,
+    promptGuidelines: [
+      ...(nativePs.promptGuidelines ?? []),
+      "Use shell_task to monitor background powershell tasks. A running task has no exit code; verify completion before relying on its results.",
+    ],
+    parameters: Type.Object({
+      command: nativePs.parameters.properties.command,
+      timeout: Type.Optional(Type.Number({ description: "Hard deadline in seconds, defaults to 600 for managed background tasks" })),
+      background: Type.Optional(Type.Boolean()),
+      yield_time_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 60000, description: "Opt into managed execution, returning a task after this many ms" })),
+      interactive: Type.Optional(Type.Boolean({ description: "Keep background stdin open for shell_task stdin (pipe, no PTY)" })),
+      notify_on_exit: Type.Optional(Type.Boolean({ description: "Wake the agent on completion or timeout after returning a running task. Default false." })),
+    }),
+    outputSchema: Type.Union([nativePs.outputSchema!, taskSchema]),
+    async execute(callId, args, signal, onUpdate, ctx) {
+      if (!args.background && args.yield_time_ms == null) {
+        if (args.interactive || args.notify_on_exit) {
+          throw new Error("Use background: true or yield_time_ms for interaction or notifications");
+        }
+        return getSyncPowerShellTool(ctx.cwd).execute(callId, args, signal, onUpdate, ctx);
+      }
+      signal?.throwIfAborted();
+      if (args.interactive && isBareInteractiveShell(args.command, "powershell")) {
+        const message = "Cannot start a bare interactive shell in the background. Pass the actual command directly so shell-guard and command-level tool_call guards can inspect it. shell_task stdin is not inspected.";
+        governance(ctx).diagnostics.record("shell-guard", "interactive-shell", message, callId);
+        throw new Error(formatDiagnostic("shell-guard", "interactive-shell", message));
+      }
+      await assertWorkingDirectory(ctx.cwd);
+      const psConfig = getPowerShellConfig();
+      const env = managedEnv(ctx);
+      if (env.POWERSHELL_TELEMETRY_OPTOUT === undefined) env.POWERSHELL_TELEMETRY_OPTOUT = "1";
+      const argv = [...psConfig.args, args.command];
+
+      const session = getTasks(ctx);
+      const id = await session.start({
+        shell: psConfig.shell,
+        shellKind: "powershell",
+        args: argv,
+        env,
+        cwd: ctx.cwd,
+        timeout: args.timeout ?? 600,
+        interactive: args.interactive,
+      });
+      try {
+        if (args.notify_on_exit) session.armNotify(id);
+        const result = await session.wait(id, args.yield_time_ms ?? 0, signal);
+        return reply(result);
+      } catch (err) {
+        if (args.notify_on_exit) session.disarmNotify(id);
+        await session.kill(id).catch(() => undefined);
+        throw err;
+      }
+    },
+  });
+
+  pi.registerTool({
     name: "shell_task",
     label: "Shell task",
-    description: "Manage background bash tasks in this session. list, status, output (tail), wait, stdin (data and/or eof), kill. Terminal states: completed, failed, cancelled, timed_out. Logs retain the first 8 MiB until eviction or session end. stdin is not inspected by shell-guard or command-level tool_call guards.",
-    promptSnippet: "Inspect and control background bash tasks: list, status, output, wait, stdin, kill.",
+    description: "Manage background bash/powershell tasks in this session. list, status, output (tail), wait, stdin (data and/or eof), kill. Terminal states: completed, failed, cancelled, timed_out. Logs retain the first 8 MiB until eviction or session end. stdin is not inspected by shell-guard or command-level tool_call guards.",
+    promptSnippet: "Inspect and control background bash/powershell tasks: list, status, output, wait, stdin, kill.",
     parameters: taskParams,
     outputSchema: Type.Union([taskSchema, Type.Object({ tasks: Type.Array(Type.Object(summaryFields)) })]),
     async execute(callId, params, signal, _onUpdate, ctx) {

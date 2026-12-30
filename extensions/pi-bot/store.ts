@@ -1294,6 +1294,19 @@ export class BotStore {
     });
   }
 
+  /** Remove a closed team directory after verifying it sits strictly inside teamsDir. */
+  pruneTeamDir(team: string): boolean {
+    validateTeamName(team);
+    const teamsRoot = path.resolve(this.teamsDir());
+    const target = path.resolve(this.teamDir(team));
+    if (target === teamsRoot || !target.startsWith(`${teamsRoot}${path.sep}`)) {
+      throw new PiBotError(`Refusing to prune path outside teams dir: ${team}`, "invalid_input");
+    }
+    if (!fs.existsSync(target)) return false;
+    fs.rmSync(target, { recursive: true, force: true });
+    return true;
+  }
+
   // ---- tasks ----
 
   readTask(team: string, taskId: string): TaskFile | null {

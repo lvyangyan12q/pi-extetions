@@ -51,6 +51,41 @@ export function clipDisplayWidth(text: string, maxWidth: number, ellipsis = "…
   return out;
 }
 
+export const TERMINAL_KEYS = {
+  tab: "\t",
+  shiftTab: "\x1b[Z",
+  left: "\x1b[D",
+  right: "\x1b[C",
+  up: "\x1b[A",
+  down: "\x1b[B",
+  pageUp: "\x1b[5~",
+  pageDown: "\x1b[6~",
+  escape: "\x1b",
+} as const;
+
+/** Normalize legacy VT/SS3 and Ghostty/Kitty keyboard protocol sequences into canonical keys. */
+export function normalizeTerminalKey(data: string): string {
+  if (!data) return "";
+  // Ignore Kitty key-release events (event type 3) so releasing a key never double-fires.
+  if (/^\x1b\[[^a-zA-Z~]*:3[u~ABCD]$/.test(data)) return "";
+  if (data === "\x1b" || /^\x1b\[27(?:;[\d:]*)?u$/.test(data)) return TERMINAL_KEYS.escape;
+  if (data === "\t" || /^\x1b\[9(?:;1(?::\d+)?)?u$/.test(data)) return TERMINAL_KEYS.tab;
+  if (data === "\x1b[Z" || /^\x1b\[9;2(?::\d+)?u$/.test(data)) return TERMINAL_KEYS.shiftTab;
+  if (data === "\x03" || /^\x1b\[99;5(?::\d+)?u$/.test(data)) return "\x03";
+  if (data === "\x1bOA" || /^\x1b\[1;1(?::\d+)?A$/.test(data)) return TERMINAL_KEYS.up;
+  if (data === "\x1bOB" || /^\x1b\[1;1(?::\d+)?B$/.test(data)) return TERMINAL_KEYS.down;
+  if (data === "\x1bOC" || /^\x1b\[1;1(?::\d+)?C$/.test(data)) return TERMINAL_KEYS.right;
+  if (data === "\x1bOD" || /^\x1b\[1;1(?::\d+)?D$/.test(data)) return TERMINAL_KEYS.left;
+  if (/^\x1b\[5;1(?::\d+)?~$/.test(data)) return TERMINAL_KEYS.pageUp;
+  if (/^\x1b\[6;1(?::\d+)?~$/.test(data)) return TERMINAL_KEYS.pageDown;
+  const plainKitty = /^\x1b\[(\d+)(?:;1(?::\d+)?)?u$/.exec(data);
+  if (plainKitty) {
+    const code = Number(plainKitty[1]);
+    if (code >= 32 && code <= 126) return String.fromCharCode(code);
+  }
+  return data;
+}
+
 /** Remove ANSI/OSC escape sequences, tabs, carriage returns and other control characters. */
 export function stripControlSequences(text: string): string {
   return text

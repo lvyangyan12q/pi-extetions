@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { utf8ByteLength } from "../../_shared/core/utf8.ts";
 import { ContextTrimmer, CONTEXT_TRIM_LIMITS, buildPlaceholder, formatBytes } from "../trimmer.ts";
+import { analyzeContext, formatContextReport, createContextViewerComponent } from "../viewer.ts";
 import { loadExtensionModule, piRoot } from "./test-utils.ts";
 
 type Message = Record<string, unknown>;
@@ -302,7 +303,7 @@ test("/context-trim subcommands drive the session toggle, immediate freeze, rese
   };
   mod.default(pi);
   assert.deepEqual([...handlers.keys()].sort(), ["context", "session_compact", "session_shutdown", "session_start", "session_tree"]);
-  assert.deepEqual([...commands.keys()], ["context-trim"]);
+  assert.deepEqual([...commands.keys()].sort(), ["context", "context-trim"]);
   assert.equal(mod.default.length, 1, "no mandatory options");
   const ctx: any = {
     hasUI: true,
@@ -356,13 +357,14 @@ test("/context-trim subcommands drive the session toggle, immediate freeze, rese
   assert.equal(textOf((await fire("context", { messages: structuredClone(grown) })).messages[7]), placeholder(6), "the 7th early output joins via now");
   assert.equal(lastStatus(), `✂ 7 条 −${formatBytes(7 * SAVED_PER_ENTRY)}`, "`now` updates the status bar on the next request");
   assert.match((await command("status")).text, /已裁剪 7 条/);
-  assert.match((await command("now")).text, /^context-trim: 当前没有保护窗口外的达标早期大输出$/);
+  assert.match((await command("now")).text, /^context-trim: 当前没有可新增冻结的早期大输出$/);
 
-  // While paused, a newer early message still refreshes candidates so `now` sees it instead of stale history.
+  // While paused, a newer early message still refreshes candidates so `now` sees it instead of stale history,
+  // and `now` honestly warns that trimming is currently paused until `/context-trim on`.
   const grownAgain = [...grown.slice(0, -1), result(big(5000, 88)), assistant()];
   await command("off");
   assert.equal(await fire("context", { messages: structuredClone(grownAgain) }), undefined);
-  assert.match((await command("now")).text, /^context-trim: 已立即冻结 1 条早期大输出，下一次 LLM 请求生效$/);
+  assert.match((await command("now")).text, /^context-trim: 已冻结 1 条早期大输出（当前已暂停，\/context-trim on 恢复后在下一次 LLM 请求生效）$/);
   await command("on");
   assert.equal(textOf((await fire("context", { messages: structuredClone(grownAgain) })).messages[8]), placeholder(7), "candidate discovered while paused freezes via now");
   assert.equal(lastStatus(), `✂ 8 条 −${formatBytes(8 * SAVED_PER_ENTRY)}`);
@@ -382,7 +384,7 @@ test("/context-trim subcommands drive the session toggle, immediate freeze, rese
   await fire("session_tree", { newLeafId: "leaf-2", oldLeafId: "leaf-1" });
   assert.match((await command("status")).text, /^context-trim: 已启用 · 已裁剪 0 条（本请求节省 0 B） · 待触发 0 条 \/ 0 B · 本会话自动压缩 0 次$/);
   assert.ok((await fire("context", { messages: structuredClone(grown) })).messages, "the ignore list is gone: the same transcript is trimmed as a fresh first batch");
-  assert.match((await command("bogus")).text, /^Usage: \/context-trim \[status\|on\|off\|now\|reset\]$/);
+  assert.match((await command("bogus")).text, /^Usage: \/context-trim \[status\|view\|on\|off\|now\|reset\]$/);
   assert.equal(notices.at(-1)!.level, "warning");
 
   // Compaction: frozen set cleared, status bar cleared, reminder from the third automatic compaction only.
@@ -434,8 +436,151 @@ test("offline DefaultResourceLoader cold-loads context-trim together with shell-
   const realPaths = new Set<string>(result.extensions.map((ext: any) => fs.realpathSync(ext.resolvedPath ?? ext.path)));
   for (const entry of entries) assert.ok(realPaths.has(fs.realpathSync(entry)), entry);
   const commandsList = result.extensions.flatMap((ext: any) => [...ext.commands.keys()]);
-  for (const expected of ["context-trim", "shell-guard", "agents", "bot"]) assert.ok(commandsList.includes(expected), expected);
+  for (const expected of ["context", "context-trim", "shell-guard", "agents", "bot"]) assert.ok(commandsList.includes(expected), expected);
   const toolNames = result.extensions.flatMap((ext: any) => [...ext.tools.keys()]).sort();
-  assert.deepEqual(toolNames, ["agent_close", "agent_send", "agent_spawn", "agent_status", "bash", "bot_inbox", "bot_manage", "bot_send", "bot_task", "shell_task"], "context-trim adds no tools");
+  assert.deepEqual(toolNames, ["agent_close", "agent_send", "agent_spawn", "agent_status", "bash", "bot_inbox", "bot_manage", "bot_send", "bot_task", "powershell", "shell_task"], "context-trim adds no tools");
   fs.rmSync(agentDir, { recursive: true, force: true });
+});
+
+test("/context analyzes real provider usage, cache hit rate, compaction headroom and top tool outputs without side effects", () => {
+  const trimmer = new ContextTrimmer();
+  const messages: unknown[] = [
+    { role: "user", content: "Inspect logs" },
+    ...Array.from({ length: 6 }, (_, index) =>
+      result(`Authorization: Bearer secret-tok-${index}\n${big(6000, index)}`, { toolCallId: `early-${index}`, toolName: index % 2 === 0 ? "bash" : "read" }),
+    ),
+    ...Array.from({ length: 8 }, (_, index) =>
+      result(big(5000, 100 + index), { toolCallId: `recent-${index}`, toolName: "grep" }),
+    ),
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "Done." }],
+      stopReason: "stop",
+      usage: { input: 20_000, output: 1_000, cacheRead: 180_000, cacheWrite: 0, totalTokens: 201_000 },
+    },
+  ];
+
+  // Read-only before any trim: inspectEntries/analyzeContext must NOT freeze or advance cooldown.
+  const before = analyzeContext({
+    messages,
+    systemPrompt: "S".repeat(8000),
+    tools: [{ name: "bash", description: "run", parameters: { type: "object" } }],
+    contextUsage: { tokens: 201_000, contextWindow: 1_000_000, percent: 20.1 },
+    modelLabel: "magpie/zai/glm-5.4",
+    reserveTokens: 720_000,
+    trimmer,
+  });
+  assert.equal(trimmer.status().frozenCount, 0, "analyzeContext is strictly read-only");
+  assert.equal(before.usageSource, "provider");
+  assert.equal(before.anchorTokens, 201_000);
+  assert.equal(before.compactionTriggerTokens, 280_000);
+  assert.equal(before.headroomToCompaction, 79_000);
+  assert.ok(before.cache && Math.abs(before.cache.cacheHitPercent! - 90) < 0.1, "180k / 200k = 90% cache hit");
+  assert.equal(before.totalSavedBytes, 0);
+  assert.equal(before.toolGroups.length, 3);
+  assert.equal(before.topToolResults.length, 10);
+
+  const reportBefore = formatContextReport(before);
+  assert.match(reportBefore, /magpie\/zai\/glm-5\.4 · 201\.0k \/ 1\.00M \(20\.1%\) \[provider 实测\]/);
+  assert.match(reportBefore, /自动压缩线 280\.0k \(余量 79\.0k\)/);
+  assert.match(reportBefore, /前缀缓存命中 90\.0%/);
+  assert.doesNotMatch(reportBefore, /secret-tok-/, "secrets in Top-10 previews are redacted");
+  assert.match(reportBefore, /Bearer \[redacted\]/);
+
+  // After a batch trims the 6 early entries, effective bytes drop and savedBytes reflect it.
+  const trimmed = trimmer.trim(messages);
+  assert.equal(trimmed.newlyFrozen, 6);
+  const after = analyzeContext({
+    messages,
+    systemPrompt: "S".repeat(8000),
+    tools: [{ name: "bash", description: "run", parameters: { type: "object" } }],
+    contextUsage: { tokens: 185_000, contextWindow: 1_000_000, percent: 18.5 },
+    modelLabel: "magpie/zai/glm-5.4",
+    reserveTokens: 720_000,
+    trimmer,
+  });
+  assert.ok(after.totalSavedBytes > 30_000, "saved bytes reflected in breakdown");
+  assert.equal(after.toolGroups.find((g) => g.toolName === "bash")?.frozenCount, 3);
+  assert.equal(after.toolGroups.find((g) => g.toolName === "read")?.frozenCount, 3);
+});
+
+test("/context command opens interactive overlay with t-key trim-now and falls back to notify when ui.custom is absent", async () => {
+  const mod = await loadExtensionModule("../index.ts");
+  const commands = new Map<string, any>();
+  const pi: any = {
+    on() { return () => {}; },
+    registerCommand(name: string, definition: any) { commands.set(name, definition); },
+    getSettings: () => ({ compaction: { modelOverrides: { "magpie/zai/glm-5.4": { reserveTokens: 720_000 } } } }),
+    getActiveTools: () => ["bash", "read"],
+    getAllTools: () => [{ name: "bash", description: "run" }, { name: "read", description: "read" }, { name: "unused", description: "skip" }],
+  };
+  mod.default(pi);
+
+  const messages = transcript(14);
+  const notices: Array<{ text: string; level: string }> = [];
+  const baseCtx: any = {
+    hasUI: true,
+    model: { provider: "magpie", id: "zai/glm-5.4" },
+    getSystemPrompt: () => "System prompt",
+    getContextUsage: () => ({ tokens: 120_000, contextWindow: 1_000_000, percent: 12 }),
+    sessionManager: { buildSessionContext: () => ({ messages }) },
+    ui: {
+      notify(text: string, level: string) { notices.push({ text, level }); },
+      setStatus() {},
+    },
+  };
+
+  // Fallback without ui.custom: notifies plain text report.
+  await commands.get("context").handler("", baseCtx);
+  assert.match(notices.at(-1)!.text, /Context View · magpie\/zai\/glm-5\.4/);
+  assert.match(notices.at(-1)!.text, /Active Tool Schemas \(2\)/, "only active tools are counted");
+
+  // With ui.custom: interactive overlay supports scrolling, t (trim now), and Esc/q close.
+  let closed = false;
+  let rendered: string[] = [];
+  const customCtx = {
+    ...baseCtx,
+    ui: {
+      ...baseCtx.ui,
+      async custom(factory: any) {
+        const comp = factory(
+          { requestRender() {}, terminal: { rows: 16 } },
+          { fg(_kind: string, text: string) { return text; } },
+          undefined,
+          () => { closed = true; },
+        );
+        rendered = comp.render(90);
+        assert.equal(rendered.length, 14);
+        assert.match(rendered[0], /Context View · magpie\/zai\/glm-5\.4/);
+        comp.handleInput("j");
+        comp.handleInput("g");
+        comp.handleInput("t");
+        const afterTrim = comp.render(90).join("\n");
+        assert.match(afterTrim, /已立即冻结 6 条早期大输出/);
+        comp.handleInput("\x1b[27u"); // Kitty Escape
+        comp.dispose();
+      },
+    },
+  };
+  await commands.get("context-trim").handler("view", customCtx);
+  assert.equal(closed, true);
+
+  // Paused `t` key inside `/context` overlay uses the same honest paused notice as `/context-trim now`.
+  const pausedTrimmer = new ContextTrimmer();
+  pausedTrimmer.setEnabled(false);
+  const pausedComp = createContextViewerComponent({
+    loadReport: () => analyzeContext({ messages, trimmer: pausedTrimmer }),
+    onTrimNow: () => pausedTrimmer.freezePending(messages),
+    height: 14,
+  });
+  pausedComp.handleInput("t");
+  assert.match(pausedComp.render(100).join("\n"), /当前已暂停，\/context-trim on 恢复后在下一次 LLM 请求生效/);
+  pausedComp.handleInput("t");
+  assert.match(pausedComp.render(100).join("\n"), /当前没有可新增冻结的早期大输出/);
+  pausedComp.dispose();
+
+  // Direct component test for clean width clipping.
+  const comp = createContextViewerComponent({ loadReport: () => analyzeContext({ messages, trimmer: new ContextTrimmer() }), height: 12 });
+  assert.equal(comp.render(40).length, 12);
+  comp.dispose();
 });

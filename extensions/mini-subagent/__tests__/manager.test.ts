@@ -1196,6 +1196,96 @@ test("an explicit mute survives the breaker's re-arm, status marks the receipt i
   assert.equal(view2.status, "running", "snapshot belongs to run 2");
   assert.equal(replaced.manager.receiptConsumed(wt2.agent_id, 1), false, "run 1 receipt was NOT consumed because run 1 snapshot was not returned");
 
+  // Race A: wait_ms wakes on run #1 (notify_on_exit: true), queued run #2 (notify_on_exit: false) starts during
+  // worktree refresh -> status() returns running #2, run #1's deferred notification IS still delivered (ignoring
+  // run #2's mute), and receiptConsumed(1) stays false.
+  let gateA: Promise<void> | undefined;
+  const raceA = createHarness({
+    inspectWorktree: async (wtPath: string) => {
+      if (gateA) await gateA;
+      return createFakeWorktree(wtPath);
+    },
+  });
+  t.after(() => raceA.manager.shutdown());
+  const wtA = raceA.manager.spawn({ role: "raceA", prompt: "run1", mode: "edit", isolation: "worktree", notify_on_exit: true }, raceA.parent);
+  await waitFor(() => raceA.sessions[0]?.prompts.length === 1, 2000, "raceA run 1 prompt");
+  await settled(raceA.manager, wtA.agent_id, "running");
+  await raceA.manager.send({ agent_id: wtA.agent_id, message: "run2" });
+  let openA!: () => void;
+  gateA = new Promise<void>((resolve) => { openA = resolve; });
+  const waitingA = raceA.manager.status({ agent_id: wtA.agent_id, wait_ms: 2000 });
+  raceA.sessions[0].complete("run1 done");
+  await waitFor(() => raceA.sessions[0].prompts.length === 2, 2000, "raceA run 2 started while status awaits worktree");
+  // Mute run #2 live while status() is still parked on run #1's reservation: run #1's deferred notify must still fire!
+  await raceA.manager.send({ agent_id: wtA.agent_id, notify_on_exit: false });
+  assert.equal(raceA.notifications.length, 0, "notification #1 is deferred while status() holds reservation");
+  openA();
+  gateA = undefined;
+  const viewA = await waitingA;
+  assert.equal(viewA.status, "running", "returned snapshot belongs to run #2");
+  assert.equal(raceA.manager.receiptConsumed(wtA.agent_id, 1), false, "run #1 was not delivered to caller");
+  assert.deepEqual(raceA.notifications.map((n) => n.run_token), [1], "run #1 deferred notification flushed despite run #2 mute");
+
+  // Race B: concurrent readers A and B both inspect completed #1; B returns completed #1 first (confirming
+  // consumption), then run #2 starts before A finishes its worktree await -> A returns running #2 and MUST NOT
+  // undo B's confirmed consumption.
+  const gatesB: Array<() => void> = [];
+  let interceptB = false;
+  const raceB = createHarness({
+    inspectWorktree: async (wtPath: string) => {
+      if (interceptB) {
+        await new Promise<void>((resolve) => { gatesB.push(resolve); });
+      }
+      return createFakeWorktree(wtPath);
+    },
+  });
+  t.after(() => raceB.manager.shutdown());
+  const wtB = raceB.manager.spawn({ role: "raceB", prompt: "run1", mode: "edit", isolation: "worktree", notify_on_exit: true }, raceB.parent);
+  await waitFor(() => raceB.sessions[0]?.prompts.length === 1, 2000, "raceB run 1 prompt");
+  await settled(raceB.manager, wtB.agent_id, "running");
+  raceB.sessions[0].complete("run1 done");
+  await waitFor(() => raceB.notifications.length === 1, 2000, "raceB run 1 settled");
+  interceptB = true;
+  const readerA = raceB.manager.status({ agent_id: wtB.agent_id });
+  const readerB = raceB.manager.status({ agent_id: wtB.agent_id });
+  await waitFor(() => gatesB.length === 2, 2000, "both readers entered worktree refresh");
+  gatesB[1]();
+  const viewB = await readerB;
+  assert.equal(viewB.status, "completed");
+  assert.equal(raceB.manager.receiptConsumed(wtB.agent_id, 1), true);
+  interceptB = false;
+  await raceB.manager.send({ agent_id: wtB.agent_id, message: "run2" });
+  await waitFor(() => raceB.sessions[0].prompts.length === 2, 2000, "raceB run 2 started");
+  gatesB[0]();
+  const viewAB = await readerA;
+  assert.equal(viewAB.status, "running");
+  assert.equal(raceB.manager.receiptConsumed(wtB.agent_id, 1), true, "B's confirmed consumption is preserved");
+  assert.equal(raceB.notifications.length, 1, "no duplicate notification");
+
+  // Close during await suppresses deferred notification cleanly.
+  let gateC: Promise<void> | undefined;
+  const raceC = createHarness({
+    inspectWorktree: async (wtPath: string) => {
+      if (gateC) await gateC;
+      return createFakeWorktree(wtPath);
+    },
+  });
+  t.after(() => raceC.manager.shutdown());
+  const wtC = raceC.manager.spawn({ role: "raceC", prompt: "run1", mode: "edit", isolation: "worktree", notify_on_exit: true }, raceC.parent);
+  await waitFor(() => raceC.sessions[0]?.prompts.length === 1, 2000, "raceC run 1 prompt");
+  await settled(raceC.manager, wtC.agent_id, "running");
+  let openC!: () => void;
+  gateC = new Promise<void>((resolve) => { openC = resolve; });
+  const waitingC = raceC.manager.status({ agent_id: wtC.agent_id, wait_ms: 2000 });
+  raceC.sessions[0].complete("run1 done");
+  await waitFor(() => raceC.calls.inspect.length >= 2, 2000, "raceC entered worktree await");
+  const closingC = raceC.manager.close({ agent_id: wtC.agent_id });
+  openC();
+  gateC = undefined;
+  await waitingC;
+  await closingC;
+  assert.equal(raceC.notifications.length, 0, "closing during await discards deferred notification");
+
   // send() validates every precondition before committing any of notify/mute/budget/queue.
   const atomic = createHarness();
   t.after(() => atomic.manager.shutdown());

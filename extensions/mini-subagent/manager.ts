@@ -267,6 +267,10 @@ interface AgentRecord {
   queue: QueuedMessage[];
   consumedRunTokens: Set<number>;
   notifiedRunTokens: Set<number>;
+  /** Refcount of in-flight status() calls awaiting worktree refresh for a given run token (separate from confirmed consumption). */
+  pendingStatusReads: Map<number, number>;
+  /** Run notifications eligible for delivery that arrived while a status() read was reserved; emitted if no reader delivers that run. */
+  deferredNotifies: Map<number, AgentStatus>;
   waiters: Set<() => void>;
   startPromise?: Promise<void>;
   closePromise?: Promise<void>;
@@ -515,6 +519,8 @@ export class MiniSubagentManager {
       queue: [],
       consumedRunTokens: new Set(),
       notifiedRunTokens: new Set(),
+      pendingStatusReads: new Map(),
+      deferredNotifies: new Map(),
       waiters: new Set(),
       closeRequested: false,
       removeWorktreeRequested: false,
@@ -898,13 +904,25 @@ export class MiniSubagentManager {
     void this.completeTerminalCleanup(record, run, "timed_out", record.error);
   }
 
+  private emitNotify(record: AgentRecord, token: number, status: AgentStatus) {
+    if (this.closed || record.evicted || record.closeRequested) return;
+    if (record.consumedRunTokens.has(token) || record.notifiedRunTokens.has(token)) return;
+    record.notifiedRunTokens.add(token);
+    this.deps.sendFollowUp?.({ agent_id: record.id, role: record.role, status, run_token: token });
+  }
+
   private scheduleNotify(record: AgentRecord, token: number, status: AgentStatus) {
     if (!record.notifyOnExit) return;
     queueMicrotask(() => {
       if (this.closed || record.evicted || record.closeRequested) return;
       if (record.consumedRunTokens.has(token) || record.notifiedRunTokens.has(token)) return;
-      record.notifiedRunTokens.add(token);
-      this.deps.sendFollowUp?.({ agent_id: record.id, role: record.role, status, run_token: token });
+      if ((record.pendingStatusReads.get(token) ?? 0) > 0) {
+        // Defer while an active status() read is refreshing worktree info; preserves this run's notify eligibility
+        // even if a later queued run starts with notify_on_exit: false.
+        record.deferredNotifies.set(token, status);
+        return;
+      }
+      this.emitNotify(record, token, status);
     });
   }
 
@@ -967,21 +985,33 @@ export class MiniSubagentManager {
     const record = this.getRecord(params.agent_id);
     const waitMs = params.wait_ms ?? 0;
     if (waitMs > 0) await this.waitForRecord(record, waitMs, signal, untilProgress);
-    // Reading a finished run by id counts as consuming it: a receipt still in flight must not wake the parent again.
-    // Marked synchronously when the wait returns (ahead of the queued receipt) so a waiting caller suppresses the
-    // duplicate wake-up; if a newer run starts during the worktree await, undo the speculative mark so consumption
-    // strictly matches the snapshot actually returned below.
-    const preTerminal = isTerminal(record.status)
-      ? { token: record.lastRunToken, alreadyConsumed: record.consumedRunTokens.has(record.lastRunToken) }
-      : undefined;
-    if (preTerminal) record.consumedRunTokens.add(preTerminal.token);
-    if (record.status !== "starting") await this.refreshWorktreeInfoOnce(record);
-    if (preTerminal && !preTerminal.alreadyConsumed && (record.lastRunToken !== preTerminal.token || !isTerminal(record.status))) {
-      record.consumedRunTokens.delete(preTerminal.token);
+    // Reserve the current run token (including token 0 and running runs that may finish during the worktree await)
+    // without touching consumedRunTokens. Confirmed consumption only happens after building the actual returned
+    // terminal view; releasing the last reservation flushes any deferred notification if no reader delivered it.
+    const reservedToken = record.lastRunToken;
+    record.pendingStatusReads.set(reservedToken, (record.pendingStatusReads.get(reservedToken) ?? 0) + 1);
+    try {
+      if (record.status !== "starting") await this.refreshWorktreeInfoOnce(record);
+      const view = this.fullStatusView(record, params);
+      if (isTerminal(record.status)) {
+        const deliveredToken = record.lastRunToken;
+        record.consumedRunTokens.add(deliveredToken);
+        record.deferredNotifies.delete(deliveredToken);
+      }
+      return view;
+    } finally {
+      const remaining = (record.pendingStatusReads.get(reservedToken) ?? 1) - 1;
+      if (remaining > 0) {
+        record.pendingStatusReads.set(reservedToken, remaining);
+      } else {
+        record.pendingStatusReads.delete(reservedToken);
+        const deferredStatus = record.deferredNotifies.get(reservedToken);
+        record.deferredNotifies.delete(reservedToken);
+        if (deferredStatus !== undefined) {
+          this.emitNotify(record, reservedToken, deferredStatus);
+        }
+      }
     }
-    const view = this.fullStatusView(record, params);
-    if (isTerminal(record.status)) record.consumedRunTokens.add(record.lastRunToken);
-    return view;
   }
 
   private async refreshWorktreeInfoOnce(record: AgentRecord) {
@@ -1119,6 +1149,7 @@ export class MiniSubagentManager {
     // A closed or taken-over agent must never wake the parent afterwards, not even with a receipt already in flight.
     record.notifyOnExit = false;
     record.consumedRunTokens.add(record.lastRunToken);
+    record.deferredNotifies.clear();
     if (record.status === "closed") {
       if (removeWorktree && record.worktree && !record.worktree.removed) {
         await this.cleanupWorktree(record, true);

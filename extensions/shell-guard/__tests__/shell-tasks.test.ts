@@ -241,3 +241,42 @@ test("stdin writes reject on timeout or abort instead of hanging on a full pipe"
   await assert.rejects(tasks.input(id, "x".repeat(1024 * 1024), false, { timeoutMs: 100 }), /timed out/i);
   await tasks.kill(id);
 });
+
+test("Windows orphan descendant sweep kills detached grandchildren whose parent shell already exited", { skip: process.platform !== "win32" }, async (t) => {
+  const tasks = new ShellTasks();
+  t.after(() => tasks.shutdown());
+  // Spawn a parent node process that spawns a detached sleeping grandchild (inheriting stdout so pipes stay open) and exits immediately.
+  const script = [
+    "const { spawn } = require('node:child_process');",
+    "const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: ['ignore', process.stdout, process.stderr] });",
+    "console.log('ORPHAN_PID=' + c.pid);",
+    "c.unref();",
+  ].join(" ");
+  const id = await tasks.start({
+    shell: process.execPath,
+    shellKind: "bash",
+    args: ["-e", script],
+    cwd: process.cwd(),
+    env: process.env,
+    timeout: 15,
+  });
+  await new Promise((r) => setTimeout(r, 400));
+  const mid = tasks.status(id);
+  const match = /ORPHAN_PID=(\d+)/.exec(mid.output);
+  assert.ok(match, `expected orphan pid in output, got: ${mid.output}`);
+  const orphanPid = Number(match[1]);
+  // Kill via tasks.kill: even though parent exited, Windows orphan sweep finds and terminates the grandchild.
+  const killed = await tasks.kill(id);
+  assert.ok(["cancelled", "completed", "failed"].includes(killed.status));
+  let stillAlive = true;
+  for (let i = 0; i < 10; i++) {
+    try {
+      process.kill(orphanPid, 0);
+      await new Promise((r) => setTimeout(r, 150));
+    } catch {
+      stillAlive = false;
+      break;
+    }
+  }
+  assert.equal(stillAlive, false, `orphan grandchild pid ${orphanPid} should be terminated`);
+});

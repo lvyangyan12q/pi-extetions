@@ -22,6 +22,7 @@ import {
   resolveWorktreeRoot,
   workScopesOverlap,
 } from "../_shared/core/repo-scope.ts";
+import { redact } from "../_shared/core/diagnostics.ts";
 import { KNOWN_MUTATING_TOOLS } from "../_shared/core/tool-policy.ts";
 import { sliceUtf8ByBytes, utf8ByteLength } from "../_shared/core/utf8.ts";
 import type {
@@ -677,9 +678,14 @@ export class PiBotManager {
     return { coreId: status.core.id, terminalId };
   }
 
-  dashboardArgv(team: string): string[] {
+  dashboardArgv(team?: string, options?: { all?: boolean; readonly?: boolean }): string[] {
     const dashboardPath = fileURLToPath(new URL("./dashboard.ts", import.meta.url));
-    return ["node", dashboardPath, "--team", team, "--root", this.store.root];
+    if (options?.all) {
+      return ["node", dashboardPath, "--all", "--root", this.store.root];
+    }
+    const args = ["node", dashboardPath, "--team", team ?? "default", "--root", this.store.root];
+    if (options?.readonly) args.push("--readonly");
+    return args;
   }
 
   private async labelControlTerminal(terminalId: string | null | undefined, team: string): Promise<void> {
@@ -2317,6 +2323,275 @@ export class PiBotManager {
       };
     }
     return { ok: true, action: "focus", team, bot: this.botView(team, bot) };
+  }
+
+  /** Open or focus the global multi-team `bot:hub` Space (`dashboard.ts --all`). */
+  async openHubDashboard(): Promise<BotManageResult> {
+    await this.requireCoordinator("open_dashboard");
+    await this.hc.assertGate();
+    const fail = (detail?: string): BotManageResult => ({
+      ok: false,
+      action: "open_dashboard",
+      team: "hub",
+      available: false,
+      reason: "herdr_app_unavailable",
+      ...(detail ? { message: detail } : {}),
+    });
+    try {
+      const availability = await this.herdrApp.checkAvailability();
+      if (!availability.available) {
+        return fail(String(availability.detail ?? availability.reason ?? "herdr_app_unavailable"));
+      }
+      const status = await this.herdrApp.status();
+      if (!status.available) {
+        return fail(String(status.detail ?? status.reason ?? "herdr_app_unavailable"));
+      }
+      const ls = await this.herdrApp.ls();
+      if (ls.available) {
+        const existing = ls.spaces.find((space) => space && typeof space === "object" && (space as { name?: unknown }).name === "bot:hub");
+        const existingId = extractId(existing);
+        if (existingId) {
+          await this.herdrApp.spaceSelect(existingId);
+          return {
+            ok: true,
+            action: "open_dashboard",
+            team: "hub",
+            gui_mode: "herdr_app",
+            space_id: existingId,
+            message: "Global hub dashboard focused",
+          };
+        }
+      }
+      const res = await this.herdrApp.spaceNew({
+        name: "bot:hub",
+        folder: this.cwd,
+        tab: "hub",
+        argv: this.dashboardArgv(undefined, { all: true }),
+        focus: true,
+      });
+      if (!res.available || res.ok === false) {
+        return fail(String(res.detail ?? res.reason ?? "herdr_app_unavailable"));
+      }
+      const spaceId = extractId(res.space) ?? extractId(res.space_id);
+      return {
+        ok: true,
+        action: "open_dashboard",
+        team: "hub",
+        gui_mode: "herdr_app",
+        space_id: spaceId,
+        message: "Global hub dashboard created",
+      };
+    } catch (err) {
+      if (isPiBotError(err) && err.code === "invalid_input") throw err;
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Open a read-only dashboard Space for inspecting a closed historical team without mutating its status. */
+  async openClosedTeamDashboard(team: string): Promise<BotManageResult> {
+    await this.requireCoordinator("open_dashboard");
+    await this.hc.assertGate();
+    validateTeamName(team);
+    const teamFile = this.store.readTeam(team);
+    if (!teamFile) throw new PiBotError(`Team not found: ${team}`, "not_found");
+    if (teamFile.status === "active") return this.openDashboard({ action: "open_dashboard", team });
+    const fail = (detail?: string): BotManageResult => ({
+      ok: false,
+      action: "open_dashboard",
+      team,
+      available: false,
+      reason: "herdr_app_unavailable",
+      ...(detail ? { message: detail } : {}),
+    });
+    try {
+      const availability = await this.herdrApp.checkAvailability();
+      if (!availability.available) {
+        return fail(String(availability.detail ?? availability.reason ?? "herdr_app_unavailable"));
+      }
+      const status = await this.herdrApp.status();
+      if (!status.available) {
+        return fail(String(status.detail ?? status.reason ?? "herdr_app_unavailable"));
+      }
+      const res = await this.herdrApp.spaceNew({
+        name: `bot:${team}`,
+        folder: fs.existsSync(teamFile.cwd) ? teamFile.cwd : this.cwd,
+        tab: "control",
+        argv: this.dashboardArgv(team, { readonly: true }),
+        focus: true,
+      });
+      if (!res.available || res.ok === false) {
+        return fail(String(res.detail ?? res.reason ?? "herdr_app_unavailable"));
+      }
+      const spaceId = extractId(res.space) ?? extractId(res.space_id);
+      return {
+        ok: true,
+        action: "open_dashboard",
+        team,
+        gui_mode: "herdr_app",
+        space_id: spaceId,
+        bots: this.botsList(team, teamFile),
+        tasks_summary: this.tasksSummary(team),
+        message: `Read-only dashboard opened for ${teamFile.status} team ${team}`,
+      };
+    } catch (err) {
+      if (isPiBotError(err) && err.code === "invalid_input") throw err;
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Switch the coordinator's active team binding to an existing team. */
+  async useTeam(team: string): Promise<{ team: string; status: TeamFile["status"]; cwd: string }> {
+    const caller = await this.requireCoordinator("use_team");
+    validateTeamName(team);
+    const teamFile = this.store.readTeam(team);
+    if (!teamFile) throw new PiBotError(`Team not found: ${team}`, "not_found");
+    this.lastTeam = team;
+    if (caller.terminal_id) {
+      try {
+        this.store.writeSession({
+          coordinator_terminal_id: caller.terminal_id,
+          active_team: team,
+          updated_at: this.nowIso(),
+        });
+      } catch {
+        // Best-effort session persistence.
+      }
+    }
+    return { team, status: teamFile.status, cwd: teamFile.cwd };
+  }
+
+  /** Safely delete a closed team's directory only when no live bots and no existing worktree directories remain. */
+  async pruneTeam(team: string): Promise<{ ok: true; team: string; pruned: boolean }> {
+    await this.requireCoordinator("prune_team");
+    validateTeamName(team);
+    const teamFile = this.store.readTeam(team);
+    if (!teamFile) throw new PiBotError(`Team not found: ${team}`, "not_found");
+    if (teamFile.status !== "closed") {
+      throw new PiBotError(
+        `Cannot prune team ${team} while status is ${teamFile.status}. Close the team first.`,
+        "invalid_input",
+      );
+    }
+    const blockingBots: string[] = [];
+    const retainedWorktrees: string[] = [];
+    for (const bot of Object.values(teamFile.bots ?? {})) {
+      if (bot.status === "live" || bot.status === "starting" || bot.status === "cleanup_pending") {
+        blockingBots.push(`${bot.name}(${bot.status})`);
+      }
+      if (bot.worktree_path && fs.existsSync(bot.worktree_path)) {
+        retainedWorktrees.push(`${bot.name}:${bot.worktree_path}`);
+      }
+    }
+    if (blockingBots.length > 0) {
+      throw new PiBotError(
+        `Cannot prune team ${team}: active/pending bots remain (${blockingBots.join(", ")})`,
+        "invalid_input",
+      );
+    }
+    if (retainedWorktrees.length > 0) {
+      throw new PiBotError(
+        `Cannot prune team ${team}: retained/dirty worktrees still exist on disk (${retainedWorktrees.join(", ")})`,
+        "invalid_input",
+      );
+    }
+    const pruned = this.store.pruneTeamDir(team);
+    if (this.lastTeam === team) this.lastTeam = "";
+    return { ok: true, team, pruned };
+  }
+
+  /** Read and redact recent terminal screen output for a bot. */
+  async readBotLogs(
+    name: string,
+    options: { team?: string; lines?: number } = {},
+  ): Promise<{ team: string; name: string; status: string; terminal_id: string; output: string }> {
+    await this.getIdentity();
+    await this.hc.assertGate();
+    validateBotName(name);
+    const team = await this.resolveTeam(options.team);
+    const teamFile = this.store.readTeam(team);
+    if (!teamFile) throw new PiBotError(`Team not found: ${team}`, "not_found");
+    const bot = teamFile.bots[name];
+    if (!bot) throw new PiBotError(`Bot not found: ${name}`, "not_found");
+    if (!bot.terminal_id) {
+      throw new PiBotError(`Bot ${name} has no attached terminal (status: ${bot.status})`, "invalid_input");
+    }
+    const lines = Math.max(1, Math.min(200, options.lines ?? 60));
+    const read = await this.hc.read(bot.terminal_id, { lines });
+    const safeOutput = String(read.output ?? "")
+      .split(/\r?\n/)
+      .map((line) => (line.trim() ? redact(line, 400) : ""))
+      .join("\n")
+      .trimEnd();
+    return {
+      team,
+      name,
+      status: bot.status,
+      terminal_id: bot.terminal_id,
+      output: safeOutput,
+    };
+  }
+
+  /**
+   * Recover/restart a bot in place: converges any old live/cleanup_pending terminal safely (never deleting
+   * dirty worktrees), re-launches with the bot's saved role/mode/profile/model/thinking/isolation/cwd,
+   * and notifies it if it still owns an unfinished task.
+   */
+  async restartBot(
+    name: string,
+    options: { team?: string } = {},
+  ): Promise<BotManageResult & { resumed_task_id?: string | null }> {
+    await this.requireCoordinator("restart");
+    await this.hc.assertGate();
+    validateBotName(name);
+    const team = await this.resolveTeam(options.team);
+    const teamFile = this.store.readTeam(team);
+    if (!teamFile) throw new PiBotError(`Team not found: ${team}`, "not_found");
+    if (teamFile.status !== "active") {
+      throw new PiBotError(`Team ${team} is not active (status: ${teamFile.status})`, "invalid_input");
+    }
+    const prev = teamFile.bots[name];
+    if (!prev) throw new PiBotError(`Bot not found: ${name}`, "not_found");
+
+    const prevTaskId = prev.current_task_id ?? null;
+    if (prev.status === "live" || prev.status === "starting" || prev.status === "cleanup_pending") {
+      await this.stopBot({ action: "stop", team, name, remove_worktree: false });
+    }
+    const started = await this.startBot({
+      action: "start",
+      team,
+      name,
+      role: prev.role,
+      mode: prev.mode,
+      profile: prev.profile ?? undefined,
+      model: prev.model ?? undefined,
+      thinking: prev.thinking ?? undefined,
+      can_spawn: prev.can_spawn,
+      isolation: prev.isolation,
+      cwd: prev.cwd,
+    });
+
+    let resumedTaskId: string | null = null;
+    if (prevTaskId) {
+      const task = this.store.readTask(team, prevTaskId);
+      if (task && task.assignee === name && (task.status === "in_progress" || task.status === "blocked")) {
+        resumedTaskId = task.id;
+        try {
+          await this.send(
+            {
+              team,
+              to: name,
+              task_id: task.id,
+              type: "task_assign",
+              body: `Bot restarted. Continue unfinished task ${task.id}: ${task.title}`,
+            },
+            { resetPairGuard: true, human: true },
+          );
+        } catch {
+          // Restart itself succeeded even if follow-up nudge fails.
+        }
+      }
+    }
+    return { ...started, resumed_task_id: resumedTaskId };
   }
 
   async openDashboard(input: BotManageInput): Promise<BotManageResult> {
@@ -4003,6 +4278,11 @@ export class PiBotManager {
     status: TeamFile["status"];
     active_bots: number;
     total_bots: number;
+    crashed_bots: number;
+    open_tasks: number;
+    blocked_tasks: number;
+    total_tasks: number;
+    dirty_worktrees: number;
     space_id: string | null;
     cwd: string;
     is_current: boolean;
@@ -4023,11 +4303,25 @@ export class PiBotManager {
             bot.status === "starting" ||
             bot.status === "cleanup_pending",
         ).length;
+        const crashedBots = bots.filter((bot) => bot.status === "crashed").length;
+        const dirtyWorktrees = bots.filter(
+          (bot) => Boolean(bot.worktree_path) && fs.existsSync(bot.worktree_path!),
+        ).length;
+        const tasks = this.store.listTasks(teamFile.team);
+        const openTasks = tasks.filter(
+          (task) => task.status === "pending" || task.status === "in_progress" || task.status === "blocked",
+        ).length;
+        const blockedTasks = tasks.filter((task) => task.status === "blocked").length;
         return {
           team: teamFile.team,
           status: teamFile.status,
           active_bots: activeBots,
           total_bots: bots.length,
+          crashed_bots: crashedBots,
+          open_tasks: openTasks,
+          blocked_tasks: blockedTasks,
+          total_tasks: tasks.length,
+          dirty_worktrees: dirtyWorktrees,
           space_id: teamFile.space_id ?? null,
           cwd: teamFile.cwd,
           is_current: current !== "" && teamFile.team === current,

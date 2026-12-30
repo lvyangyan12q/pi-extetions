@@ -647,7 +647,7 @@ export default function piBotExtension(
 
   pi.registerCommand("bot", {
     description:
-      "Manage pi-bot: /bot [status|teams|init [team]|start <name> [--profile <p>] [--role ...] [--readonly] [--worktree] [--model ...] [--thinking ...]|tasks|send <name> <message>|inbox|focus <name|dashboard>|stop <name|all> [--remove-worktree]|close-team|destroy]",
+      "Manage pi-bot: /bot [status [team]|teams|use <team>|init [team]|start <name> [options]|restart <name> [--team <t>]|logs <name> [lines] [--team <t>]|tasks|send <name> <message>|inbox|focus <name|dashboard>|open-dashboard [team|--all]|stop <name|all> [--remove-worktree]|close-team [team]|prune-team <team>]",
     async handler(args: unknown, ctx: ExtensionContext) {
       const instance = ensureManager(ctx);
       try {
@@ -673,19 +673,41 @@ export default function piBotExtension(
           const teams = instance.listTeams();
           const lines = teams.length
             ? teams
-                .map(
-                  (entry) =>
-                    `${entry.is_current ? "*" : " "} ${entry.team} [${entry.status}] bots=${entry.active_bots}/${entry.total_bots} space=${entry.space_id ?? "-"} cwd=${entry.cwd}`,
-                )
+                .map((entry) => {
+                  const flags = [
+                    `bots=${entry.active_bots}/${entry.total_bots}`,
+                    entry.crashed_bots > 0 ? `crashed=${entry.crashed_bots}` : "",
+                    entry.total_tasks > 0 ? `tasks=${entry.open_tasks}/${entry.total_tasks}` : "",
+                    entry.blocked_tasks > 0 ? `blocked=${entry.blocked_tasks}` : "",
+                    entry.dirty_worktrees > 0 ? `dirty_wt=${entry.dirty_worktrees}` : "",
+                    `space=${entry.space_id ?? "-"}`,
+                    `cwd=${entry.cwd}`,
+                  ].filter(Boolean).join(" ");
+                  return `${entry.is_current ? "*" : " "} ${entry.team} [${entry.status}] ${flags}`;
+                })
                 .join("\n")
             : "(no teams)";
           ctx.ui.notify(lines, "info");
           return;
         }
+        if (sub === "use") {
+          if (tokens.length !== 1) throw new Error("Usage: /bot use <team>");
+          const switched = await instance.useTeam(tokens[0]);
+          if (instance.identity?.kind !== "worker") {
+            if (switched.status === "active") setupCoordinatorWatcher(switched.team);
+            else clearCoordinatorRuntime();
+          }
+          refreshStatusBar(ctx, switched.team);
+          ctx.ui.notify(`Active team switched to ${switched.team} [${switched.status}] (${switched.cwd})`, "info");
+          return;
+        }
         if (sub === "status") {
-          assertNoExtraArgs(tokens, "status");
-          const result = await instance.manage({ action: "status" });
-          if (instance.identity?.kind !== "worker") setupCoordinatorWatcher(result.team);
+          if (tokens.length > 1) {
+            throw new Error(`Unexpected argument for /bot status: ${tokens[1]}`);
+          }
+          const targetTeam = tokens[0];
+          const result = await instance.manage({ action: "status", ...(targetTeam ? { team: targetTeam } : {}) });
+          if (!targetTeam && instance.identity?.kind !== "worker") setupCoordinatorWatcher(result.team);
           const bots = (result.bots ?? []) as Array<Record<string, unknown>>;
           const botLines = bots.length
             ? bots
@@ -708,7 +730,79 @@ export default function piBotExtension(
             `🤖 ${result.team} (${result.gui_mode ?? "headless"})\nBOTS\n${botLines}\nTASKS ${JSON.stringify(summary)}\n${governance(ctx).diagnostics.summary()}`,
             "info",
           );
-          refreshStatusBar(ctx, result.team);
+          if (!targetTeam) refreshStatusBar(ctx, result.team);
+          return;
+        }
+        if (sub === "open-dashboard") {
+          if (tokens.length > 1) {
+            throw new Error(`Unexpected argument for /bot open-dashboard: ${tokens[1]}`);
+          }
+          const arg = tokens[0];
+          let result: Awaited<ReturnType<PiBotManager["openDashboard"]>>;
+          if (arg === "--all") {
+            result = await instance.openHubDashboard();
+          } else if (arg) {
+            const tf = instance.store.readTeam(arg);
+            result = tf && tf.status !== "active"
+              ? await instance.openClosedTeamDashboard(arg)
+              : await instance.manage({ action: "open_dashboard", team: arg });
+          } else {
+            result = await instance.manage({ action: "open_dashboard" });
+          }
+          ctx.ui.notify(
+            result.ok
+              ? String(result.message ?? `Dashboard opened for ${result.team}`)
+              : `Dashboard unavailable: ${String(result.reason ?? "herdr_app_unavailable")}`,
+            result.ok ? "info" : "warning",
+          );
+          return;
+        }
+        if (sub === "prune-team") {
+          if (tokens.length !== 1) throw new Error("Usage: /bot prune-team <team>");
+          const pruned = await instance.pruneTeam(tokens[0]);
+          ctx.ui.notify(`Pruned closed team ${pruned.team}`, "info");
+          return;
+        }
+        if (sub === "logs") {
+          if (tokens.length === 0) throw new Error("Usage: /bot logs <name> [lines] [--team <team>]");
+          const name = tokens[0];
+          let lines: number | undefined;
+          let team: string | undefined;
+          for (let i = 1; i < tokens.length; i++) {
+            if (tokens[i] === "--team") {
+              if (!tokens[i + 1]) throw new Error("--team requires a value");
+              team = tokens[++i];
+            } else if (/^\d+$/.test(tokens[i]) && lines === undefined) {
+              lines = Number(tokens[i]);
+            } else {
+              throw new Error(`Unknown logs option: ${tokens[i]}`);
+            }
+          }
+          const res = await instance.readBotLogs(name, { team, lines });
+          ctx.ui.notify(
+            `Logs ${res.team}/${res.name} (${res.terminal_id}, ${res.status}):\n${res.output || "(empty)"}`,
+            "info",
+          );
+          return;
+        }
+        if (sub === "restart") {
+          if (tokens.length === 0) throw new Error("Usage: /bot restart <name> [--team <team>]");
+          const name = tokens[0];
+          let team: string | undefined;
+          for (let i = 1; i < tokens.length; i++) {
+            if (tokens[i] === "--team") {
+              if (!tokens[i + 1]) throw new Error("--team requires a value");
+              team = tokens[++i];
+            } else {
+              throw new Error(`Unknown restart option: ${tokens[i]}`);
+            }
+          }
+          const res = await instance.restartBot(name, { team });
+          refreshStatusBar(ctx, res.team);
+          ctx.ui.notify(
+            `Restarted ${res.team}/${name}${res.resumed_task_id ? ` (resumed ${res.resumed_task_id})` : ""}`,
+            "info",
+          );
           return;
         }
         if (sub === "init") {
@@ -836,10 +930,15 @@ export default function piBotExtension(
           return;
         }
         if (sub === "close-team" || sub === "destroy") {
-          assertNoExtraArgs(tokens, sub);
-          const result = await instance.manage({ action: "close_team" });
-          clearCoordinatorRuntime();
-          refreshStatusBar(ctx, result.team, true);
+          if (tokens.length > 1) {
+            throw new Error(`Unexpected argument for /bot ${sub}: ${tokens[1]}`);
+          }
+          const targetTeam = tokens[0];
+          const result = await instance.manage({ action: "close_team", ...(targetTeam ? { team: targetTeam } : {}) });
+          if (!targetTeam || result.team === instance.activeTeam) {
+            clearCoordinatorRuntime();
+            refreshStatusBar(ctx, result.team, true);
+          }
           ctx.ui.notify(
             `Team ${result.team} closed${formatRetainedWorktrees(result as any)}`,
             "info",
@@ -847,7 +946,7 @@ export default function piBotExtension(
           return;
         }
         ctx.ui.notify(
-          "Usage: /bot [status|teams|init [team]|start <name> [options]|tasks|send <name> <message>|inbox|focus <name|dashboard>|stop <name|all> [--remove-worktree]|close-team|destroy]",
+          "Usage: /bot [status [team]|teams|use <team>|init [team]|start <name> [options]|restart <name> [--team <t>]|logs <name> [lines] [--team <t>]|tasks|send <name> <message>|inbox|focus <name|dashboard>|open-dashboard [team|--all]|stop <name|all> [--remove-worktree]|close-team [team]|prune-team <team>]",
           "warning",
         );
       } catch (err) {

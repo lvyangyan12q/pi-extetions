@@ -1122,8 +1122,13 @@ test("/bot rejects unknown flags/extra args and formats PiBotError with its code
   const handler = mock.commands.get("bot").handler;
 
   const invalidCases: Array<[string, RegExp]> = [
-    ["status extra", /Unexpected argument for \/bot status: extra/],
+    ["status team1 extra", /Unexpected argument for \/bot status: extra/],
     ["init team extra", /Unexpected argument for \/bot init: extra/],
+    ["use", /Usage: \/bot use/],
+    ["prune-team", /Usage: \/bot prune-team/],
+    ["open-dashboard a b", /Unexpected argument for \/bot open-dashboard: b/],
+    ["logs", /Usage: \/bot logs/],
+    ["restart", /Usage: \/bot restart/],
     ["start coder --bogus", /Unknown start option: --bogus/],
     ["start coder --profile", /--profile requires a value/],
     ["start", /Usage: \/bot start/],
@@ -1133,8 +1138,8 @@ test("/bot rejects unknown flags/extra args and formats PiBotError with its code
     ["focus coder extra", /Unexpected argument for \/bot focus: extra/],
     ["stop", /Usage: \/bot stop/],
     ["stop coder --bogus", /Unknown stop option: --bogus/],
-    ["close-team extra", /Unexpected argument for \/bot close-team: extra/],
-    ["destroy extra", /Unexpected argument for \/bot destroy: extra/],
+    ["close-team team1 extra", /Unexpected argument for \/bot close-team: extra/],
+    ["destroy team1 extra", /Unexpected argument for \/bot destroy: extra/],
   ];
   for (const [command, pattern] of invalidCases) {
     const before = calls.length;

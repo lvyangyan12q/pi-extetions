@@ -324,23 +324,40 @@ test("diagnostics redact Bearer tokens after any auth scheme and whole multi-lin
   assert.equal(diagnostics.redact("authorization=Basic dXNlcjpwYXNz"), "authorization=Basic [redacted]");
   assert.equal(diagnostics.redact("Bearer eyJhbGciOi.abc.def-ghi"), "Bearer [redacted]");
   assert.equal(diagnostics.redact("Bearer token-abc123"), "Bearer [redacted]", "token-prefixed values are still secrets");
+  assert.equal(diagnostics.redact("Bearer token.abc.def"), "Bearer [redacted]", "dotted token.* values are still secrets");
+  assert.equal(diagnostics.redact("send a Bearer token."), "send a Bearer token.", "sentence-ending prose survives");
   assert.equal(diagnostics.redact("password='abc123"), "password=[redacted]", "unclosed single-quoted secret is redacted");
   assert.equal(diagnostics.redact('password="abc123'), "password=[redacted]", "unclosed double-quoted secret is redacted");
   assert.equal(diagnostics.redact("use a Bearer token in the header"), "use a Bearer token in the header", "prose survives");
   assert.equal(diagnostics.redact("-H \"X-Api-Key: abc\" -H \"Authorization: Bearer a.b.c\""), "-H \"X-Api-Key: [redacted]\" -H \"Authorization: Bearer [redacted]\"");
 
-  // Command blocks swallow their continuation lines (indented, after \\ | && ||, open quote, or heredoc); later prose survives.
+  // Command blocks swallow their continuation lines (indented, after \\ ` | && ||, open quote, or one/many heredocs); later prose survives.
   assert.equal(diagnostics.redact("command: npm install\nSECRET=abc second line\nthird line"), "[redacted] SECRET=[redacted] second line third line");
   assert.equal(diagnostics.redact("command: npm test\nExit code 1"), "[redacted] Exit code 1");
   assert.equal(diagnostics.redact("argv: --verbose\n  --secret=abc\nnext: yaml"), "[redacted] next: yaml");
   assert.equal(diagnostics.redact("cmd: echo a &&\n  echo b\ndone"), "[redacted] done");
+  assert.equal(diagnostics.redact("command: Write-Host `\nsecret_arg\nsurvives"), "[redacted] survives", "PowerShell backtick continuation");
   assert.equal(diagnostics.redact("cmd: bash -c 'echo a\necho b'\nexit 1"), "[redacted] exit 1");
   assert.equal(diagnostics.redact("cmd: echo \"a\nb\"\nexit 2"), "[redacted] exit 2");
   assert.equal(diagnostics.redact("command: echo \"don't fail\"\nnext line survives"), "[redacted] next line survives", "apostrophe inside double quotes does not leave the block open");
   assert.equal(diagnostics.redact("command: cat <<EOF\nabc123\nEOF\nafter heredoc"), "[redacted] after heredoc", "heredoc body is redacted");
   assert.equal(diagnostics.redact("command: cat <<'EOF'\nabc123\nEOF\nafter quoted heredoc"), "[redacted] after quoted heredoc", "quoted heredoc body is redacted");
+  assert.equal(diagnostics.redact("command: cat <<EOF\n  EOF\nabc123\nEOF\nafter"), "[redacted] after", "plain <<EOF ignores indented EOF delimiter");
+  assert.equal(diagnostics.redact("command: cat <<-EOF\n\tabc123\n\tEOF\nafter"), "[redacted] after", "<<-EOF strips leading tabs on delimiter");
+  assert.equal(diagnostics.redact("command: cat <<A <<B\nx\nA\nsecret\nB\nafter"), "[redacted] after", "multi-heredoc consumes all bodies in order");
+  assert.equal(diagnostics.redact("command: cat <<'END.DATA'\nsecret\nEND.DATA\nafter"), "[redacted] after", "quoted dotted heredoc delimiter is supported");
+  assert.equal(diagnostics.redact("command: cat <<< 'hi'\nafter"), "[redacted] after", "here-string <<< does not swallow following lines");
+  assert.equal(diagnostics.redact('ERROR: token="abc123"'), "ERROR: token=[redacted]", "uppercase ERROR: prefix never swallows inner quoted token");
+  assert.equal(diagnostics.redact("ERROR: --password abc123"), "ERROR: --password [redacted]", "uppercase ERROR: prefix never swallows inner CLI secret flag");
   assert.equal(diagnostics.redact("command: ls\n\nnot indented after blank"), "[redacted] not indented after blank");
   assert.equal(diagnostics.redact("before\r\ncommand: dir /s\r\nafter"), "before [redacted] after");
+
+  // Linear-time guard against catastrophic regex backtracking on long repetitive runs.
+  const t0 = performance.now();
+  diagnostics.redact("a".repeat(8000));
+  diagnostics.redact("key".repeat(3000));
+  diagnostics.redact("A".repeat(8000));
+  assert.ok(performance.now() - t0 < 50, "redact stays linear on 8k-char repetitive inputs");
 });
 
 // ---------------------------------------------------------- prompt-section
@@ -566,7 +583,7 @@ test("each extension registers standalone, and all three share one governance le
   registerBackgroundShell(pi);
   (await jiti.import(pathToFileURL(path.join(extensionsDir, "mini-subagent/index.ts")).href) as any).default(pi);
   (await jiti.import(pathToFileURL(path.join(extensionsDir, "pi-bot/index.ts")).href) as any).default(pi, { enableWatchers: false });
-  assert.deepEqual([...tools.keys()].sort(), ["agent_close", "agent_send", "agent_spawn", "agent_status", "bash", "bot_inbox", "bot_manage", "bot_send", "bot_task", "shell_task"]);
+  assert.deepEqual([...tools.keys()].sort(), ["agent_close", "agent_send", "agent_spawn", "agent_status", "bash", "bot_inbox", "bot_manage", "bot_send", "bot_task", "powershell", "shell_task"]);
   await fire("session_start", { reason: "startup" });
 
   const blocked = (await fire("tool_call", { toolName: "bash", toolCallId: "call-1", input: { command: "sleep 45" } })).find(result => (result as any)?.block) as any;

@@ -5,6 +5,7 @@ import { detectActiveCapabilities } from "../_shared/pi/capabilities.ts";
 import { registerGovernance } from "../_shared/pi/governance.ts";
 import { applyPromptSection } from "../_shared/pi/prompt-section.ts";
 import { loadConfig, type ScopeGuardMode, type ShellGuardConfig } from "./config.ts";
+import { enhanceTruncatedShellOutput } from "./head-tail.ts";
 import { buildSyncSleepBlock, inspectShellCommand, resolveDefaultTimeout, type ScopeGuardDecision, type ShellKind } from "./scope-guard.ts";
 
 const POLICY_SECTION_KEY = "shell_guard_policy";
@@ -164,7 +165,7 @@ export function registerShellGuard(
       Number.isFinite(input.timeout) &&
       input.timeout > 0;
     if (!hasValidTimeout) {
-      const managed = shell === "bash" && (input.background || input.yield_time_ms != null);
+      const managed = (shell === "bash" || shell === "powershell") && (input.background || input.yield_time_ms != null);
       input.timeout = managed ? config.timeouts.buildSeconds : resolveDefaultTimeout(shell, input.command, config).timeoutSeconds;
     } else if ((input.timeout as number) > config.timeouts.maxSeconds) {
       input.timeout = config.timeouts.maxSeconds;
@@ -180,18 +181,21 @@ export function registerShellGuard(
 
   pi.on("tool_result", (event, ctx) => {
     if (!getShellKind(event.toolName) || isProbe(event.toolCallId)) return;
+    const enhanced = enhanceTruncatedShellOutput(event.content, event.details);
     const call = inFlight.get(event.toolCallId);
-    if (!call) return;
-    inFlight.delete(event.toolCallId);
-    const text = resultText(event.content, event.details);
-    if (event.isError) {
-      governance(ctx).retries.recordFailure(call.commandKey, extractErrorSignature(text), {
-        durationMs: Date.now() - call.startedAt,
-        timedOut: TIMED_OUT_PATTERN.test(text),
-      });
-    } else {
-      governance(ctx).retries.recordSuccess(call.commandKey);
+    if (call) {
+      inFlight.delete(event.toolCallId);
+      const text = resultText(enhanced ?? event.content, event.details);
+      if (event.isError) {
+        governance(ctx).retries.recordFailure(call.commandKey, extractErrorSignature(text), {
+          durationMs: Date.now() - call.startedAt,
+          timedOut: TIMED_OUT_PATTERN.test(text),
+        });
+      } else {
+        governance(ctx).retries.recordSuccess(call.commandKey);
+      }
     }
+    return enhanced ? { content: enhanced as typeof event.content } : undefined;
   });
 
   pi.registerCommand("shell-guard", {

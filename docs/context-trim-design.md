@@ -58,11 +58,19 @@ session_shutdown ──► 全部清空
 
 ## 3. 命令
 
-`/context-trim [status|on|off|now|reset]`
+1. **`/context`**（别名 `/context-trim view`）：按需打开交互式上下文分布查看器（零每轮开销、不触发任何冻结或冷却推进）。以 Pi 真实 `ctx.getContextUsage()` 与最新 assistant provider `usage` 为锚点，展示：
+   - 总 Token 占用、窗口占比进度条、距离本机自动压缩线的剩余余量，以及诚实标注的数据来源（`provider 实测` / `provider 实测 + N 条新消息估算` / `粗估`）；
+   - 经验编码密度（`B/tok`）、前缀缓存命中率（`cacheRead / (input + cacheRead + cacheWrite)`）与 `context-trim` 节省字节；
+   - 分类占比（System Prompt / 活跃工具定义 / 压缩摘要 / User / Assistant / Tool Results）按有效字节占比校准到真实 `usage`；
+   - 按工具名汇总与经 `redact()` 脱敏的 Top-10 最大单条 `toolResult`（标出 `已裁剪`/`保护窗口`/`待触发`/`保留原文`）。
+   - 交互快捷键：`↑↓`/`j`/`k`/`PgUp`/`PgDn`/`g`/`G` 滚动、`t` 立即冻结待触发早期大输出、`r` 刷新、`Esc`/`q` 关闭；无 `ui.custom` 宿主自动降级为 `notify` 纯文本报告。
+
+2. **`/context-trim [status|view|on|off|now|reset]`**
 
 | 子命令 | 行为 |
 |---|---|
 | `status`（默认） | 启用状态 · 已裁剪条数（本请求节省字节）· 待触发条数/字节 · 已保留原文条数（reset 后）· 本会话自动压缩次数（手动次数） |
+| `view` | 打开 `/context` 按需上下文分布查看器 |
 | `on` / `off` | 当前会话开启/暂停；暂停时下一次请求恢复完整原文（占用回涨），冻结集合保留 |
 | `now` | 立即冻结全部待触发项与被忽略项（跳过冷却，下一次请求生效）；无候选时明确提示 |
 | `reset` | 冻结集合与待触发条目恢复完整原文并**保持不裁剪**，直到 `now`、压缩或切换分支；会话日志从未被改写 |
@@ -71,10 +79,11 @@ session_shutdown ──► 全部清空
 
 ```text
 extensions/context-trim/
-├── index.ts             # Pi 入口：context / session_start / session_shutdown / session_compact / session_tree 钩子与 /context-trim 命令（SDK 仅类型引用）
-├── trimmer.ts           # 纯 Node：CONTEXT_TRIM_LIMITS、占位构造、ContextTrimmer 状态机（仅依赖 _shared/core/utf8.ts）
+├── index.ts             # Pi 入口：context / session_start / session_shutdown / session_compact / session_tree 钩子，/context 与 /context-trim 命令（SDK 仅类型引用）
+├── trimmer.ts           # 纯 Node：CONTEXT_TRIM_LIMITS、占位构造、ContextTrimmer 状态机与只读 inspectEntries（仅依赖 _shared/core/utf8.ts）
+├── viewer.ts            # 纯 Node：/context 分布分析器（真实 provider usage 校准、缓存命中率、脱敏 Top-10）与交互式覆盖层组件
 └── __tests__/
-    ├── context-trim.test.ts   # 9 项：前缀缓存稳定性与零 mutate、保护窗口/最小字节/双触发、冷却合并与紧急通道、isError 预算/UTF-8/图片、无 toolCallId 指纹、reset 保留原文与分支切换、压缩清空与提醒、全子命令、四扩展冷加载 0 报错
+    ├── context-trim.test.ts   # 11 项：前缀缓存稳定性与零 mutate、保护窗口/最小字节/双触发、冷却合并与紧急通道、isError 预算/UTF-8/图片、无 toolCallId 哈希指纹、reset 保留原文与分支切换、压缩清空与提醒、全子命令、/context 分布与覆盖层、四扩展冷加载 0 报错
     └── test-utils.ts          # jiti 加载与 Pi 路径
 ```
 

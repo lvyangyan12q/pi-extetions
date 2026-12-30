@@ -321,7 +321,11 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
       if (poll.progressed) return toolResult(instance.pollSnapshot(target).status);
       if (decision !== "break") {
         const result = await instance.status(params, signal, poll.fingerprint);
-        if (decision === "ok") return toolResult(result);
+        // Never discard a terminal snapshot that status() already delivered and consumed.
+        const st = String((result as Record<string, unknown>).status ?? "");
+        if (decision === "ok" || st === "completed" || st === "failed" || st === "timed_out" || st === "closed") {
+          return toolResult(result);
+        }
       }
       // Recheck after a brief wait. The breaker trips on no progress even for a muted run; the guidance must not
       // promise a wake-up the parent explicitly turned off.

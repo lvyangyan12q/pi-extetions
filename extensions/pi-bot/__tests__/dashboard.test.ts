@@ -667,4 +667,146 @@ test("parseDashboardArgs rejects unknown flags, duplicate flags, and extra posit
     team: "team1",
     root: "/r",
   });
+  assert.deepEqual(parseDashboardArgs(["--all", "--root", "/r"]), {
+    team: "",
+    all: true,
+    root: "/r",
+  });
+  assert.throws(() => parseDashboardArgs(["--all", "--team", "team1"]), /cannot be used together/);
+});
+
+test("DashboardApp --all hub mode switches active/closed teams, enforces read-only on closed teams, reads redacted logs (l), and confirms restart (R)", async (t) => {
+  const { root: dir } = setupTempBotRoot(t);
+  const store = new BotStore({ root: dir });
+  const now = "2026-12-30T01:00:00.000Z";
+  store.writeTeam("alpha", {
+    schema_version: 1,
+    team: "alpha",
+    status: "active",
+    cwd: dir,
+    space_id: "sp_alpha",
+    control_tab_id: null,
+    control_terminal_id: null,
+    managed: true,
+    created_at: now,
+    updated_at: now,
+    pair_guard_reset_at: {},
+    bots: {
+      coder: {
+        name: "coder",
+        role: "coder",
+        mode: "edit",
+        isolation: "none",
+        cwd: dir,
+        worktree_path: null,
+        base_head: null,
+        profile: null,
+        model: null,
+        thinking: null,
+        can_spawn: false,
+        terminal_id: "t_coder",
+        core_id: "core_1",
+        instance_id: "inst_1",
+        status: "live",
+        current_task_id: "tsk_1",
+        created_at: now,
+        last_active_at: now,
+        updated_at: now,
+      },
+    },
+  });
+  store.writeTeam("beta", {
+    schema_version: 1,
+    team: "beta",
+    status: "closed",
+    cwd: dir,
+    space_id: null,
+    control_tab_id: null,
+    control_terminal_id: null,
+    managed: true,
+    created_at: now,
+    updated_at: now,
+    pair_guard_reset_at: {},
+    bots: {
+      oldbot: {
+        name: "oldbot",
+        role: "reviewer",
+        mode: "readonly",
+        isolation: "none",
+        cwd: dir,
+        worktree_path: null,
+        base_head: null,
+        profile: null,
+        model: null,
+        thinking: null,
+        can_spawn: false,
+        terminal_id: "t_old",
+        core_id: "core_1",
+        instance_id: "inst_2",
+        status: "stopped",
+        current_task_id: null,
+        created_at: now,
+        last_active_at: now,
+        updated_at: now,
+      },
+    },
+  });
+
+  const restarted: Array<{ name: string; team?: string }> = [];
+  const fakeHc: any = {
+    get: async () => ({ status: "idle" }),
+    read: async () => ({ output: "step 1\nAuthorization: Bearer secret-xyz\ndone", raw: {} }),
+    spawnEvents: () => ({ stop() {}, done: Promise.resolve() }),
+  };
+  const fakeManager: any = {
+    stopBot: async () => ({ ok: true }),
+    restartBot: async (name: string, opts?: { team?: string }) => {
+      restarted.push({ name, team: opts?.team });
+      return { ok: true, resumed_task_id: "tsk_1" };
+    },
+  };
+  const output = { columns: 100, rows: 28, write() {}, on() {}, off() {} };
+  const input = { setRawMode() {}, resume() {}, pause() {}, on() {}, off() {} };
+  const proc = { on() {}, off() {} };
+  const app = new DashboardApp({
+    all: true,
+    store,
+    hc: fakeHc,
+    manager: fakeManager,
+    input,
+    output,
+    process: proc,
+  });
+  await app.start();
+  t.after(() => app.stop());
+
+  assert.equal(app.team, "alpha");
+  assert.match(app.lastFrame, /pi-bot hub · team alpha/);
+  assert.match(app.lastFrame, /Teams: \[1\* alpha\(active 1\/1b\)\] \[2 beta\(closed 0\/1b\)\]/);
+
+  // `l` opens redacted logs modal.
+  await app.handleKey("l");
+  assert.equal(app.modal?.type, "logs");
+  assert.match(app.modal!.lines.join("\n"), /Authorization: Bearer \[redacted\]/);
+  assert.doesNotMatch(app.modal!.lines.join("\n"), /secret-xyz/);
+  await app.handleKey("escape");
+  assert.equal(app.modal, null);
+
+  // `R` confirms and restarts selected bot on active team.
+  await app.handleKey("R");
+  assert.equal(app.confirmRestart, "coder");
+  await app.handleKey("y");
+  assert.deepEqual(restarted, [{ name: "coder", team: "alpha" }]);
+  assert.match(app.notice, /Restarted coder \(resumed tsk_1\)/);
+
+  // Switch to closed team `beta` via `2`: read-only blocks `k` and `R`.
+  await app.handleKey("2");
+  assert.equal(app.team, "beta");
+  assert.match(app.lastFrame, /team beta \(closed\) \[read-only\]/);
+  await app.handleKey("k");
+  assert.equal(app.confirmStop, null);
+  assert.match(app.notice, /Read-only view/);
+  await app.handleKey("R");
+  assert.equal(app.confirmRestart, null);
+  assert.match(app.notice, /Read-only view/);
 });

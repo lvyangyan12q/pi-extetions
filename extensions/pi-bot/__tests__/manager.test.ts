@@ -3155,3 +3155,104 @@ test("readonly worker cannot start an edit child and loses cached spawn privileg
   );
   assert.equal(f.hcMock.state.runCalls.length, runsAfterDemotion);
 });
+
+test("Phase 3: useTeam, openHubDashboard, openClosedTeamDashboard, pruneTeam safety, readBotLogs redaction, and restartBot recovery", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({
+    action: "start",
+    name: "coder",
+    role: "backend",
+    mode: "edit",
+  });
+  const createdTask = await f.manager.task({
+    action: "create",
+    title: "Implement feature X",
+    description: "Details",
+    assignee: "coder",
+  });
+  assert.equal(createdTask.task?.id !== undefined, true);
+  // Mark task in_progress owned by coder so restartBot resumes it.
+  await f.manager.task({
+    action: "update",
+    task_id: createdTask.task!.id,
+    status: "in_progress",
+  });
+
+  // readBotLogs reads via hc.read and redacts secrets.
+  const origRead = f.hc.read.bind(f.hc);
+  (f.hc as any).read = async () => ({
+    output: "Compiling...\nAuthorization: Bearer top-secret-999\nReady",
+    raw: {},
+  });
+  const logs = await f.manager.readBotLogs("coder", { lines: 20 });
+  assert.equal(logs.name, "coder");
+  assert.match(logs.output, /Authorization: Bearer \[redacted\]/);
+  assert.doesNotMatch(logs.output, /top-secret-999/);
+  (f.hc as any).read = origRead;
+
+  // restartBot converges old terminal, re-starts preserving role/mode, and nudges unfinished task.
+  const prevTermId = f.store.readTeam("default")!.bots.coder.terminal_id;
+  const restarted = await f.manager.restartBot("coder");
+  assert.equal(restarted.ok, true);
+  assert.equal(restarted.bot?.role, "backend");
+  assert.equal(restarted.bot?.mode, "edit");
+  assert.notEqual(restarted.bot?.terminal_id, prevTermId);
+  assert.equal(restarted.resumed_task_id, createdTask.task!.id);
+
+  // openHubDashboard creates global bot:hub Space with --all argv.
+  const hub = await f.manager.openHubDashboard();
+  assert.equal(hub.ok, true);
+  assert.equal(hub.team, "hub");
+  assert.ok(f.herdrMock.state.spaceNewPayloads.some((c: any) => c.name === "bot:hub" && c.argv.includes("--all")));
+
+  // Create a second team, switch to it via useTeam, close it, inspect read-only, then test pruneTeam safety.
+  await f.manager.initTeam({ action: "init_team", team: "oldteam" });
+  const switched = await f.manager.useTeam("oldteam");
+  assert.equal(switched.team, "oldteam");
+  // Cannot prune while active.
+  await assert.rejects(() => f.manager.pruneTeam("oldteam"), /status is active/);
+  await f.manager.closeTeam({ action: "close_team", team: "oldteam" });
+
+  // Read-only dashboard works for closed team without reopening it.
+  const roDash = await f.manager.openClosedTeamDashboard("oldteam");
+  assert.equal(roDash.ok, true);
+  assert.equal(f.store.readTeam("oldteam")?.status, "closed");
+  assert.ok(f.herdrMock.state.spaceNewPayloads.some((c: any) => c.name === "bot:oldteam" && c.argv.includes("--readonly")));
+
+  // Simulate a retained dirty worktree on disk: pruneTeam must refuse!
+  const fakeWt = path.join(f.root, "retained-wt");
+  fs.mkdirSync(fakeWt, { recursive: true });
+  f.store.updateTeam("oldteam", (cur) => ({
+    ...cur!,
+    bots: {
+      dirty: {
+        name: "dirty",
+        role: "coder",
+        mode: "edit",
+        isolation: "worktree",
+        cwd: f.cwd,
+        worktree_path: fakeWt,
+        base_head: null,
+        profile: null,
+        model: null,
+        thinking: null,
+        can_spawn: false,
+        terminal_id: null,
+        core_id: "core_1",
+        instance_id: "inst_d",
+        status: "stopped",
+        current_task_id: null,
+        created_at: new Date().toISOString(),
+        last_active_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    },
+  }));
+  await assert.rejects(() => f.manager.pruneTeam("oldteam"), /retained\/dirty worktrees still exist/);
+
+  // Once the dirty worktree is removed from disk, pruneTeam deletes the closed team cleanly.
+  fs.rmSync(fakeWt, { recursive: true, force: true });
+  const pruned = await f.manager.pruneTeam("oldteam");
+  assert.deepEqual(pruned, { ok: true, team: "oldteam", pruned: true });
+  assert.equal(f.store.readTeam("oldteam"), null);
+});

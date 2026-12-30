@@ -438,7 +438,12 @@ describe("extension entry hooks (index.ts)", () => {
 
     return {
       async emit(event: string, payload = {}, ctx = {}) {
-        for (const fn of handlers.get(event) ?? []) await fn({ type: event, ...payload }, ctx);
+        let last: any;
+        for (const fn of handlers.get(event) ?? []) {
+          const out = await fn({ type: event, ...payload }, ctx);
+          if (out !== undefined) last = out;
+        }
+        return last;
       },
       async emitToolCall(toolName: string, input: Record<string, unknown>, ctx: Record<string, unknown> = {}, toolCallId = "tc-1") {
         const list = handlers.get("tool_call") ?? [];
@@ -818,10 +823,62 @@ describe("extension entry hooks (index.ts)", () => {
     for (const name of forbidden) assert.ok(!policy.includes(name), `stale tool reference: ${name}`);
 
     const sourceDir = join(import.meta.dirname, "..");
-    for (const file of ["index.ts", "scope-guard.ts", "background.ts", "shell-tasks.ts", "config.ts"]) {
+    for (const file of ["index.ts", "scope-guard.ts", "background.ts", "shell-tasks.ts", "config.ts", "head-tail.ts"]) {
       const source = readFileSync(join(sourceDir, file), "utf8");
       for (const name of forbidden) assert.ok(!source.includes(name), `${file}: stale reference ${name}`);
       assert.ok(!source.includes(["read(path,", " offset, limit)"].join("")), `${file}: stale reading policy`);
     }
+  });
+
+  it("enhances truncated bash/powershell output with Head+Tail preview and first error anchor without touching short outputs", async (t) => {
+    const h = createHarness();
+    const dir = mkdtempSync(join(tmpdir(), "sg-head-tail-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const logPath = join(dir, "mvn.log");
+
+    // 1. Maven-like log: 6 KB of startup info, then the first [ERROR] at ~6.5 KB, followed by 55 KB of cascading tail noise.
+    const startup = Array.from({ length: 120 }, (_, i) => `[INFO] Compiling module step ${i} ${"x".repeat(40)}`).join("\n");
+    const firstError = "[ERROR] Failed to compile OrderService.java:[42,18] cannot find symbol: RequestUtil\n[ERROR] location: class OrderService";
+    const noise = Array.from({ length: 700 }, (_, i) => `    at com.example.Noise.call${i}(Noise.java:${i}) ${"y".repeat(40)}`).join("\n");
+    writeFileSync(logPath, `${startup}\n${firstError}\n${noise}\n[INFO] BUILD FAILURE\n`, "utf8");
+
+    // Untruncated short result stays completely untouched.
+    const untouched = await h.emit("tool_result", {
+      toolName: "bash",
+      toolCallId: "short-1",
+      content: [{ type: "text", text: "ok" }],
+      details: { truncation: { truncated: false }, fullOutputPath: logPath },
+      isError: false,
+    });
+    assert.equal(untouched, undefined);
+
+    // Truncated result gets head preview + first error anchor + original tail.
+    const tailOnly = `${noise.slice(-8000)}\n[INFO] BUILD FAILURE\n\n[Showing lines 720-830 of 830. Full output: ${logPath}]`;
+    const enhanced = await h.emit("tool_result", {
+      toolName: "bash",
+      toolCallId: "trunc-1",
+      content: [{ type: "text", text: tailOnly }],
+      details: { truncation: { truncated: true, totalBytes: 65000, outputBytes: 8100 }, fullOutputPath: logPath },
+      isError: true,
+    });
+    assert.ok(enhanced?.content?.[0]?.text, "returns enhanced content");
+    const text = enhanced.content[0].text as string;
+    assert.match(text, /^\[shell-guard: head preview/);
+    assert.match(text, /\[INFO\] Compiling module step 0/);
+    assert.match(text, /\[shell-guard: first error anchor near line/);
+    assert.match(text, /cannot find symbol: RequestUtil/);
+    assert.match(text, /\[tail\]\n/);
+    assert.match(text, /\[INFO\] BUILD FAILURE/);
+    assert.ok(text.includes(logPath), "preserves fullOutputPath reference");
+
+    // Missing/unreadable fullOutputPath fails safely and returns undefined.
+    const missing = await h.emit("tool_result", {
+      toolName: "powershell",
+      toolCallId: "trunc-missing",
+      content: [{ type: "text", text: tailOnly }],
+      details: { truncation: { truncated: true }, fullOutputPath: join(dir, "does-not-exist.log") },
+      isError: true,
+    });
+    assert.equal(missing, undefined);
   });
 });

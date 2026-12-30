@@ -6,11 +6,11 @@
 
 ---
 
-## 一、当前有效基线（截至 2026-12-29）
+## 一、当前有效基线（截至 2026-12-30）
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2，已去耦合；含 `sync-sleep` 与 `retry-break` 熔断）+ `extensions/mini-subagent`（4 工具 + `/agents` + 进度 Widget/`/agents view` + `git worktree` 隔离 + 运行中静音/回执按次消费）+ `extensions/context-trim`（早期大工具输出按批微压缩 + `/context-trim` + 压缩交接提醒）+ `extensions/pi-bot`（Phase 1 + Phase 2：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 看板）；三者共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **263/263 通过**（19 个文件）；默认 8.3 短路径 `TEMP` 下同样全绿，无需规避 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2 增强：含 `sync-sleep`/`retry-break` 熔断、大输出 Head+Tail 首错锚点、Bash/PowerShell 后台托管、Windows 孤儿子孙进程清扫）+ `extensions/mini-subagent`（4 工具 + `/agents` + 进度 Widget/`/agents view` + `git worktree` 隔离 + 运行中静音/回执按次消费）+ `extensions/context-trim`（早期大工具输出按批微压缩 + `/context` 真实 usage 分布查看器 + `/context-trim` + 压缩交接提醒）+ `extensions/pi-bot`（Phase 1–3：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 单团队与 `--all` 全局 `bot:hub` 看板、历史团队只读查看/安全清理、脱敏日志与原地重启恢复）；共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **270/270 通过**（19 个文件）；本机 11 扩展离线冷加载 0 报错 |
 | 启用插件 | `pi-web-access`、`pi-btw`、`cc-safety-net`、`@ff-labs/pi-fff`；`pi-bot` 与 `context-trim` 均已于 2026-12-29 挂载进本机 `settings.json` | 11 个扩展离线冷加载 0 报错（`context-trim` 零新增模型工具）；`pi-context-view`、`pi-deltabox`、`@plannotator/pi-extension` 已停用，`pi-subagents`/`orca-*` 已清理 |
 | 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 6 个 Magpie 1M 模型，2026-12-29 调优为 `reserveTokens=720000`（触发线 280k）、`keepRecentTokens=12000`（缓解中文 `chars/4` 低估导致的 3–5 分钟高频压缩） | `SettingsManager` 解析 0 报错；`dcom2` 实测此前 180k 线触发 30 次压缩；按压缩后约 65k–90k tokens 的实测占用，180k→280k 触发线使单轮压缩间的净余量约从 90k–115k 增至 190k–215k |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
@@ -28,6 +28,20 @@
 ---
 
 ## 二、更新记录日志
+
+### 2026-12-30 · 五项增强落地：`/context` 上下文分布查看器、`shell-guard` 大输出 Head+Tail / PowerShell 后台与 Windows 孤儿树清扫、`pi-bot` Phase 3 多团队总控与恢复增强
+
+1. **`context-trim` 新增按需 `/context` 查看器（`extensions/context-trim/viewer.ts` + `index.ts` + `_shared/core/display.ts`）**：替代已停用的 `pi-context-view`，零新增模型工具、零每轮开销。以 Pi 真实 `ctx.getContextUsage()` 与最新 assistant provider `usage` 为锚点（诚实区分实测/实测+增量/粗估），展示窗口占用、自动压缩线余量、经验 `B/tok` 密度、前缀缓存命中率、按有效字节校准的分类占比、按工具汇总与脱敏 Top-10 大输出；提供交互式 TUI 覆盖层（支持 Kitty 键序列、`t` 立即冻结、`r` 刷新、无 `ui.custom` 降级 `notify`）。`ContextTrimmer.inspectEntries` 严格只读不推冷却。
+2. **`shell-guard` 大输出 Head+Tail 截断（`extensions/shell-guard/head-tail.ts` + `guard-only.ts`）**：在 `tool_result` 仅对 Pi 原生已截断（`details.truncation.truncated === true` + `fullOutputPath`）的 `bash`/`powershell` 结果只读扫描文件前 64 KiB，拼入首部 4 KiB 预览 + 首个错误锚点（`[ERROR]`/`FAILED`/`Exception` 等）+ 原始尾部（总字节受控，短输出零改动），主会话与 `mini-subagent` `edit` 子会话自动同时受益。
+3. **`shell-guard` PowerShell 后台托管 & Windows 孤儿子孙进程清扫（`extensions/shell-guard/background.ts` + `shell-tasks.ts`）**：新增 `powershell` 工具后台包装（复用 `createPowerShellToolDefinition` / `getPowerShellConfig`、`ShellTasks`、`shell_task` 与 `/bg`，同样拦截裸交互式 `pwsh`/`powershell`）；Windows 上在 `taskkill /F /T /PID` 失败或管道排空窗触发时，利用 Windows `ParentProcessId` 不可变特性 + `CreationDate` 防 PID 复用做 `Win32_Process` BFS 清扫孤儿子孙进程树。
+4. **`pi-bot` Phase 3 多团队总控 + 协作容错增强（`extensions/pi-bot/{store,manager,dashboard,index}.ts`）**：
+   - `dashboard.ts` 新增 `--all` 全局总控模式（`bot:hub` Space，顶部 Teams 栏支持 `[`/`]` 与 `1–9` 跨团队切换）、`--readonly` / 已关闭团队只读保护（禁 `k`/`R`）、`l` 脱敏日志弹窗与 `R` 二次确认原位重启（保持零 Pi SDK/`typebox` 纯 Node 依赖边界）；
+   - `manager.ts` & `/bot` 新增 `use <team>`、`status [team]`、`close-team [team]`、`open-dashboard [team|--all]`、`prune-team <team>`（严格校验已关闭且无残留/脏 worktree 才删目录）、`logs <name> [lines] [--team <t>]`（经 `redact()` 脱敏）、`restart <name> [--team <t>]`（安全收敛旧终端、保留配置原地拉起并自动续接未完成任务）；`/bot teams` 增补异常 Bot/未完成与阻塞任务/脏 worktree 统计；不增加模型工具 Schema 体积。
+5. **联合审计深水边界收口（Codex `t1c` 三轮复核）**：
+   - `extensions/_shared/core/diagnostics.ts`：`redactSensitiveKeyValues` 改用 `KEY_SEP_RE` + `VALUE_STICKY_RE` 线性扫描（32 KiB 重复 `a`/`key`/`A` 实测 < 1 ms），且大写日志前缀（`ERROR:`/`WARN:`）与内层赋值/CLI 参数互不吞噬；`Bearer` lookahead 遮蔽 `Bearer token.abc.def`；heredoc 改为 FIFO `heredocQueue`（支持 `cat <<A <<B` 多段、带点引号分隔符 `<<'END.DATA'`、严格区分 `<<EOF`/`<<-EOF` 与 `<<<` here-string、不可解析 opener 失败关闭），补 PowerShell 反引号续行。
+   - `extensions/mini-subagent/{manager,index}.ts`：分离读取预留（`pendingStatusReads` 引用计数 + `deferredNotifies`）与确认消费（`consumedRunTokens` 仅在成功返回终态或 close 时写入），覆盖 `running` / `token=0` / 并发读写 / #1 开启 + #2 实时静音补发；`index.ts` `warn` 分支若 `status()` 已返终态直接交付。
+   - `extensions/context-trim/{trimmer,viewer,index}.ts`：`/context-trim now` 与 `/context` 覆盖层 `t` 键共用 `formatFreezeNotice(count, enabled)`，在 `off` 暂停态如实提示需 `/context-trim on` 恢复后生效。
+6. **验证**：`npm test` **270/270 通过**（19 个文件，+7 项新测试）；本机 `~/.pi/agent/settings.json` 离线 `DefaultResourceLoader` 冷加载全部 **11 个扩展 0 报错**（命令新增 `/context`，工具新增后台托管 `powershell`）。
 
 ### 2026-12-29 · 联合审计修复：共享脱敏、mini-subagent 状态机边界、context-trim 批冷却与 reset 语义
 
@@ -174,17 +188,17 @@
 
 | 优先级 | 问题 / 规划能力 | 建议载体 | 触发条件（满足再立项） | 核心边界与验收要求 |
 |---|---|---|---|---|
-| P1 | `pi-bot` 多团队总控与已关闭团队可视化管理（Phase 3） | 现有 `extensions/pi-bot/` | 团队 `close-team` 后从 `herdr-app` 左侧 Space 消失，难以查看历史任务/事件/保留 worktree 或跨团队启停 | 新增 `herdr-app` 全局只读/总控看板（如 `dashboard.ts --all` / 常驻 `bot:hub` 视图，支持切换查看 `active`/`closing`/`closed` 团队的任务、信箱、事件与脏 worktree 并一键重启/清理）；补齐 `/bot status [team]`、`/bot close-team [team]`、`/bot open-dashboard [team]`（支持只读查看已关闭团队）与 `/bot prune-team <team>`（仅清理无脏 worktree 的已关闭团队目录）；不增加工具 Schema 体积 |
+| ~~P1~~ 已完成 | `pi-bot` 多团队总控与已关闭团队可视化管理（Phase 3） | `extensions/pi-bot/`（2026-12-30 已实现） | 团队 `close-team` 后从 `herdr-app` 左侧 Space 消失，难以查看历史任务/事件/保留 worktree 或跨团队启停 | 已实现 `dashboard.ts --all`（`bot:hub` 全局总控）、已关闭团队只读查看、`/bot use|status [team]|close-team [team]|open-dashboard [team|--all]|prune-team <team>|logs|restart`，工具 Schema 体积零增长 |
 | ~~P1~~ 已完成 | 早期大工具输出微压缩 | `extensions/context-trim/`（2026-12-29 已实现并挂载） | 新会话仍频繁撞全量压缩，或 `usage.jsonl` 缓存命中率明显下降 | 通过 `context` 钩子按批替换早期超阈值 `toolResult`，不改磁盘日志，不每轮逐条破坏缓存 |
 | P1 | 单文件结构大纲定位 | `extensions/file-outline/` | 阅读大 Java / SQL / OpenAPI / Markdown 时频繁连续翻页 `read` | 独立只读单工具、零 npm 依赖、零常驻进程、与 `shell-guard` 零耦合，单次输出 <= 3 KB |
 | P1 | 本轮变更追踪与选择性恢复 | `extensions/pi-changes/` | 工作区含人工未提交修改时，需要精确区分 AI 改动并按文件/片段安全回滚 | 不依赖全局 `git stash`；恢复前展示差异并检测并发修改冲突 |
 | P1 | 统一权限模式与执行边界 | `extensions/pi-permissions/` | 需要 `readonly`/`workspace`/`trusted`/`custom` 统一审批与跨目录写入控制 | 覆盖 `bash`/`powershell`/`edit`/`write`/MCP/子代理；明确定位为应用层策略检查，不冒充 OS 硬沙箱 |
-| P2 | 大 `bash` 输出 Head+Tail 截断 | `shell-guard` 或独立小工具 | Maven 构建失败时经常要额外 `read` 临时日志头部找首个 `[ERROR]` | 仅在超限截断时保留头部关键行 + 尾部主输出，不破坏短输出契约 |
+| ~~P2~~ 已完成 | 大 `bash`/`powershell` 输出 Head+Tail 截断 | `extensions/shell-guard/head-tail.ts`（2026-12-30 已实现） | Maven 构建失败时经常要额外 `read` 临时日志头部找首个 `[ERROR]` | 仅在 Pi 原生超限截断时只读拼入首部 4 KiB 预览 + 首个错误锚点 + 尾部主输出，短输出零改动 |
 | P2 | 结构化用户提问 | `extensions/pi-ask-user/` | 多选/单选澄清回合明显偏多 | 复用 `ctx.ui.select/confirm/input`，非交互模式显式失败或确定性降级 |
 | P2 | 只读环境与插件健康检查 | `extensions/pi-doctor/` | 扩展继续增多导致配置、工具冲突或加载问题难排查 | 纯只读 `/doctor`，检查加载错误、重复工具、配置冲突，严禁输出任何凭据 |
 | P2 | 任务持续执行与会话恢复 | 评估启用 `pi-goal-x` / `/resume-status` | 压缩或换会话后频繁丢失 Speckit 进度与已确认约束 | 复用 Speckit `specs/`、Git 与 `shell-guard` 状态，不建第二套任务库 |
 | P2 | 多文件补丁工具 | `extensions/pi-apply-patch/` | 跨文件局部修改调用次数和展示噪声明显偏高 | 与变更追踪和权限检查联动，冲突时整体拒绝或明确报告部分失败 |
-| 按需 | `shell-guard` 已知限制增强 | 现有 `extensions/shell-guard/` | 真实暴露对应需求时逐项补齐 | 包括：Windows Job Object 严格进程树清理、PTY 全屏交互、自动超时转后台、PowerShell 后台托管、`.worktrees` 的 `grep -R` 强拦截 |
+| 按需 | `shell-guard` 剩余已知限制增强 | 现有 `extensions/shell-guard/` | 真实暴露对应需求时逐项补齐 | PowerShell 后台托管与 Windows 孤儿子孙进程清扫已于 2026-12-30 完成；剩余按需项：PTY 全屏交互、自动超时转后台、`.worktrees` 的 `grep -R` 强拦截 |
 | 按需 | 工具面与保留插件减负 | `settings.json` 开关 | 出现工具误选、长会话变慢或子代理并发内存偏高 | 优先通过配置收敛保留插件或搜索工具面，不叠加新编排层（`pi-subagents` 已于 2026-12-27 移除） |
 
 ---

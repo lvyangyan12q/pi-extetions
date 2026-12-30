@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createBotStore, isPiBotError } from "./store.ts";
@@ -5,8 +6,20 @@ import type { BotMessage, BotRecord, EventFile, TaskFile, TeamFile } from "./sto
 import { createHcClient, HcClient } from "./hc-client.ts";
 import { createHerdrAppClient, HerdrAppClient } from "./herdr-app-client.ts";
 import { PiBotManager } from "./manager.ts";
+import { redact } from "../_shared/core/diagnostics.ts";
 import { clipDisplayWidth, displayWidth, stripControlSequences } from "../_shared/core/display.ts";
 export { clipDisplayWidth, displayWidth } from "../_shared/core/display.ts";
+
+export interface TeamHubSummary {
+  team: string;
+  status: TeamFile["status"];
+  active_bots: number;
+  total_bots: number;
+  crashed_bots: number;
+  open_tasks: number;
+  blocked_tasks: number;
+  dirty_worktrees: number;
+}
 
 export interface DashboardData {
   team: string;
@@ -18,10 +31,12 @@ export interface DashboardData {
   bot_unread?: Record<string, number>;
   bot_hc_status?: Record<string, string>;
   team_missing?: boolean;
+  /** Populated in `--all` global hub mode. */
+  teams?: TeamHubSummary[];
 }
 
 export interface DashboardModal {
-  type: "task" | "event" | "message";
+  type: "task" | "event" | "message" | "logs";
   id: string;
   title: string;
   lines: string[];
@@ -34,12 +49,17 @@ export interface DashboardRenderOptions {
   selected?: { bots: number; tasks: number; events: number };
   modal?: DashboardModal | null;
   confirmStop?: string | null;
+  confirmRestart?: string | null;
+  readonly?: boolean;
+  hubMode?: boolean;
   notice?: string;
   disconnected?: boolean;
 }
 
 export interface DashboardAppOptions {
-  team: string;
+  team?: string;
+  all?: boolean;
+  readonly?: boolean;
   root?: string;
   store?: ReturnType<typeof createBotStore>;
   hc?: HcClient;
@@ -61,8 +81,10 @@ const DEFAULT_ROWS = 40;
 const DEFAULT_POLL_MS = 3000;
 const PANE_KEYS: Array<"bots" | "tasks" | "events"> = ["bots", "tasks", "events"];
 
-export function parseDashboardArgs(argv: string[]): { team: string; root?: string } {
+export function parseDashboardArgs(argv: string[]): { team: string; all?: boolean; readonly?: boolean; root?: string } {
   let team = "";
+  let all = false;
+  let readonly = false;
   let root: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -70,6 +92,10 @@ export function parseDashboardArgs(argv: string[]): { team: string; root?: strin
       if (team) throw new Error("--team specified more than once");
       if (!argv[i + 1] || argv[i + 1].startsWith("--")) throw new Error("--team requires a value");
       team = argv[++i];
+    } else if (arg === "--all") {
+      all = true;
+    } else if (arg === "--readonly") {
+      readonly = true;
     } else if (arg === "--root") {
       if (root !== undefined) throw new Error("--root specified more than once");
       if (!argv[i + 1] || argv[i + 1].startsWith("--")) throw new Error("--root requires a value");
@@ -80,10 +106,46 @@ export function parseDashboardArgs(argv: string[]): { team: string; root?: strin
       throw new Error(`Unexpected argument: ${arg}`);
     }
   }
-  if (!team) {
-    throw new Error("Usage: node dashboard.ts --team <team> [--root <PI_BOT_ROOT>]");
+  if (all && team) {
+    throw new Error("--all and --team cannot be used together");
   }
-  return { team, root };
+  if (!all && !team) {
+    throw new Error("Usage: node dashboard.ts (--team <team> | --all) [--readonly] [--root <PI_BOT_ROOT>]");
+  }
+  return {
+    team,
+    ...(all ? { all: true } : {}),
+    ...(readonly ? { readonly: true } : {}),
+    ...(root !== undefined ? { root } : {}),
+  };
+}
+
+export function readAllTeamsSummary(store: ReturnType<typeof createBotStore>): TeamHubSummary[] {
+  const order: Record<TeamFile["status"], number> = { active: 0, closing: 1, closed: 2 };
+  return store
+    .listTeams()
+    .map((teamFile) => {
+      const bots = Object.values(teamFile.bots ?? {});
+      const active_bots = bots.filter(
+        (b) => b.status === "live" || b.status === "starting" || b.status === "cleanup_pending",
+      ).length;
+      const crashed_bots = bots.filter((b) => b.status === "crashed").length;
+      const dirty_worktrees = bots.filter((b) => Boolean(b.worktree_path) && fs.existsSync(b.worktree_path!)).length;
+      const tasks = store.listTasks(teamFile.team);
+      const open_tasks = tasks.filter((t) => t.status === "pending" || t.status === "in_progress" || t.status === "blocked").length;
+      const blocked_tasks = tasks.filter((t) => t.status === "blocked").length;
+      return {
+        team: teamFile.team,
+        status: teamFile.status,
+        active_bots,
+        total_bots: bots.length,
+        crashed_bots,
+        open_tasks,
+        blocked_tasks,
+        dirty_worktrees,
+      };
+    })
+    .sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.team.localeCompare(b.team));
 }
 
 function splitSanitizedLines(text: string): string[] {
@@ -179,22 +241,43 @@ export function renderDashboard(data: DashboardData, options: DashboardRenderOpt
   const activePane = options.activePane ?? 0;
   const selected = options.selected ?? { bots: 0, tasks: 0, events: 0 };
   const fit = (line: string) => clipDisplayWidth(stripControlSequences(line), width);
+  const isReadonly = options.readonly === true || data.teamFile?.status === "closed";
   const teamStatusSuffix =
     data.teamFile === null || data.team_missing
       ? " (team missing)"
       : data.teamFile?.status === "closed"
-        ? " (closed)"
-        : "";
+        ? " (closed) [read-only]"
+        : options.readonly
+          ? " [read-only]"
+          : "";
+  const titlePrefix = options.hubMode ? "pi-bot hub" : "pi-bot dashboard";
   const headerLines = [
     fit(
-      `pi-bot dashboard · team ${data.team}${teamStatusSuffix}${
+      `${titlePrefix} · team ${data.team || "(none)"}${teamStatusSuffix}${
         options.disconnected ? " · events: 3s poll fallback" : ""
       }`,
     ),
-    fit("═".repeat(Math.min(width, 80))),
   ];
+  if (options.hubMode && Array.isArray(data.teams)) {
+    const strip = data.teams.length > 0
+      ? data.teams
+          .map((t, idx) => {
+            const mark = t.team === data.team ? "*" : "";
+            const warn = t.crashed_bots + t.blocked_tasks > 0 ? ` ⚠${t.crashed_bots + t.blocked_tasks}` : "";
+            const wt = t.dirty_worktrees > 0 ? ` wt=${t.dirty_worktrees}` : "";
+            return `[${idx + 1}${mark} ${t.team}(${t.status} ${t.active_bots}/${t.total_bots}b${warn}${wt})]`;
+          })
+          .join(" ")
+      : "(no teams)";
+    headerLines.push(fit(`Teams: ${strip}`));
+  }
+  headerLines.push(fit("═".repeat(Math.min(width, 80))));
   const footerLine = fit(
-    "Keys: ↑/↓ select · Tab pane · f focus · k stop · t task · m message · r refresh · q quit",
+    options.hubMode
+      ? "Keys: [/] or 1-9 team · ↑/↓ select · Tab pane · f focus · l logs · k stop · R restart · t task · m message · r refresh · q quit"
+      : isReadonly
+        ? "Keys: ↑/↓ select · Tab pane · l logs · t task · m message · r refresh · q quit (read-only)"
+        : "Keys: ↑/↓ select · Tab pane · f focus · l logs · k stop · R restart · t task · m message · r refresh · q quit",
   );
   const noticeLines = options.notice
     ? splitSanitizedLines(options.notice).map((line) => fit(`[notice] ${line}`))
@@ -205,7 +288,13 @@ export function renderDashboard(data: DashboardData, options: DashboardRenderOpt
           `Stop bot "${stripControlSequences(options.confirmStop)}"? Press y to confirm, n or Esc to cancel.`,
         ),
       ]
-    : [];
+    : options.confirmRestart
+      ? [
+          fit(
+            `Restart bot "${stripControlSequences(options.confirmRestart)}"? Press y to confirm, n or Esc to cancel.`,
+          ),
+        ]
+      : [];
   let modalLines: string[] = [];
   if (options.modal) {
     modalLines.push(fit(`══ ${stripControlSequences(options.modal.title)} ══`));
@@ -292,6 +381,8 @@ export function renderDashboard(data: DashboardData, options: DashboardRenderOpt
 
 export class DashboardApp {
   team: string;
+  hubMode: boolean;
+  readonlyMode: boolean;
   store: ReturnType<typeof createBotStore>;
   hc: HcClient;
   herdrApp: HerdrAppClient;
@@ -309,6 +400,7 @@ export class DashboardApp {
   selected: { bots: number; tasks: number; events: number };
   modal: DashboardModal | null;
   confirmStop: string | null;
+  confirmRestart: string | null;
   notice: string;
   running: boolean;
   pollingFallback: boolean;
@@ -324,8 +416,11 @@ export class DashboardApp {
   private stopping: boolean;
 
   constructor(options: DashboardAppOptions) {
-    this.team = options.team;
+    this.hubMode = options.all === true;
+    this.readonlyMode = options.readonly === true;
     this.store = options.store ?? createBotStore({ root: options.root, now: options.now });
+    const initialTeams = this.hubMode ? readAllTeamsSummary(this.store) : undefined;
+    this.team = options.team || initialTeams?.[0]?.team || "";
     const env = process.env;
     this.hc = options.hc ?? createHcClient({ env });
     this.herdrApp = options.herdrApp ?? createHerdrAppClient();
@@ -334,7 +429,7 @@ export class DashboardApp {
     } else {
       const identity = {
         kind: "coordinator" as const,
-        team: options.team,
+        team: this.team,
         member: "coordinator",
         can_spawn: true,
         terminal_id: env.HC_TERMINAL_ID ?? null,
@@ -353,11 +448,14 @@ export class DashboardApp {
     this.output = options.output ?? process.stdout;
     this.processRef = options.process ?? process;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_MS;
-    this.data = readDashboardData(this.store, this.team);
+    this.data = this.team
+      ? { ...readDashboardData(this.store, this.team), ...(initialTeams ? { teams: initialTeams } : {}) }
+      : { team: "", teamFile: null, bots: [], tasks: [], events: [], messages: [], team_missing: true, ...(initialTeams ? { teams: initialTeams } : {}) };
     this.paneIndex = 0;
     this.selected = { bots: 0, tasks: 0, events: 0 };
     this.modal = null;
     this.confirmStop = null;
+    this.confirmRestart = null;
     this.notice = "";
     this.running = false;
     this.pollingFallback = false;
@@ -399,7 +497,17 @@ export class DashboardApp {
 
   async refresh(writeFrame = true): Promise<void> {
     try {
-      const next = readDashboardData(this.store, this.team);
+      let teams: TeamHubSummary[] | undefined;
+      if (this.hubMode) {
+        teams = readAllTeamsSummary(this.store);
+        if (!this.team || !teams.some((t) => t.team === this.team)) {
+          this.team = teams[0]?.team ?? "";
+        }
+      }
+      const next: DashboardData = this.team
+        ? readDashboardData(this.store, this.team)
+        : { team: "", teamFile: null, bots: [], tasks: [], events: [], messages: [], team_missing: true };
+      if (teams) next.teams = teams;
       const statuses: Record<string, string> = {};
       if (typeof (this.hc as any)?.get === "function") {
         for (const bot of next.bots) {
@@ -431,6 +539,9 @@ export class DashboardApp {
       selected: this.selected,
       modal: this.modal,
       confirmStop: this.confirmStop,
+      confirmRestart: this.confirmRestart,
+      readonly: this.readonlyMode,
+      hubMode: this.hubMode,
       notice: this.notice,
       disconnected: this.pollingFallback,
     });
@@ -708,6 +819,22 @@ export class DashboardApp {
       }
       return;
     }
+    if (this.confirmRestart) {
+      if (key === "y" || key === "Y") {
+        const name = this.confirmRestart;
+        this.confirmRestart = null;
+        await this.restartBotConfirmed(name);
+        this.writeFrame();
+        return;
+      }
+      if (key === "n" || key === "N" || key === "escape") {
+        this.confirmRestart = null;
+        this.notice = "Restart cancelled";
+        this.writeFrame();
+        return;
+      }
+      return;
+    }
     if (this.modal) {
       if (key === "escape") {
         this.modal = null;
@@ -716,6 +843,32 @@ export class DashboardApp {
       return;
     }
 
+    if (this.hubMode && this.data.teams && this.data.teams.length > 0) {
+      if (key === "[" || key === "]") {
+        const currentIndex = Math.max(0, this.data.teams.findIndex((t) => t.team === this.team));
+        const delta = key === "]" ? 1 : -1;
+        const nextIndex = (currentIndex + delta + this.data.teams.length) % this.data.teams.length;
+        this.team = this.data.teams[nextIndex].team;
+        this.selected = { bots: 0, tasks: 0, events: 0 };
+        this.notice = `Switched to team ${this.team}`;
+        await this.refresh(false);
+        this.writeFrame();
+        return;
+      }
+      if (/^[1-9]$/.test(key)) {
+        const idx = Number(key) - 1;
+        if (idx < this.data.teams.length) {
+          this.team = this.data.teams[idx].team;
+          this.selected = { bots: 0, tasks: 0, events: 0 };
+          this.notice = `Switched to team ${this.team}`;
+          await this.refresh(false);
+          this.writeFrame();
+          return;
+        }
+      }
+    }
+
+    const isReadonlyTeam = this.readonlyMode || this.data.teamFile?.status === "closed";
     const paneKey = this.paneKey();
     if (key === "tab") {
       this.paneIndex = (this.paneIndex + 1) % PANE_KEYS.length;
@@ -746,10 +899,52 @@ export class DashboardApp {
       this.writeFrame();
       return;
     }
+    if (key === "l") {
+      const bot = this.data.bots[this.selected.bots];
+      if (!bot?.terminal_id) {
+        this.notice = "No bot terminal selected";
+        this.writeFrame();
+        return;
+      }
+      try {
+        const read = await this.hc.read(bot.terminal_id, { lines: 40 });
+        const safeLines = String(read.output ?? "")
+          .split(/\r?\n/)
+          .map((line) => (line.trim() ? redact(line, 240) : ""));
+        this.modal = {
+          type: "logs",
+          id: bot.name,
+          title: `Logs ${bot.name} (${bot.terminal_id})`,
+          lines: safeLines.length > 0 ? safeLines : ["(no screen output)"],
+        };
+      } catch (err) {
+        this.notice = `Read logs failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      this.writeFrame();
+      return;
+    }
     if (key === "k") {
+      if (isReadonlyTeam) {
+        this.notice = "Read-only view: cannot stop bots on a closed team";
+        this.writeFrame();
+        return;
+      }
       const bot = this.data.bots[this.selected.bots];
       if (bot) {
         this.confirmStop = bot.name;
+        this.writeFrame();
+      }
+      return;
+    }
+    if (key === "R") {
+      if (isReadonlyTeam) {
+        this.notice = "Read-only view: cannot restart bots on a closed team";
+        this.writeFrame();
+        return;
+      }
+      const bot = this.data.bots[this.selected.bots];
+      if (bot) {
+        this.confirmRestart = bot.name;
         this.writeFrame();
       }
       return;
@@ -832,11 +1027,26 @@ export class DashboardApp {
     }
     await this.refresh(false);
   }
+  private async restartBotConfirmed(name: string): Promise<void> {
+    try {
+      const result = await this.manager.restartBot(name, { team: this.team });
+      this.notice = result.resumed_task_id
+        ? `Restarted ${name} (resumed ${result.resumed_task_id})`
+        : `Restarted ${name}`;
+    } catch (err) {
+      if (isPiBotError(err)) {
+        this.notice = `${err.code}: ${err.message}`;
+      } else {
+        this.notice = err instanceof Error ? err.message : String(err);
+      }
+    }
+    await this.refresh(false);
+  }
 }
 
 export async function runDashboardCli(argv: string[] = process.argv.slice(2)): Promise<DashboardApp> {
-  const { team, root } = parseDashboardArgs(argv);
-  const app = new DashboardApp({ team, root });
+  const { team, all, readonly, root } = parseDashboardArgs(argv);
+  const app = new DashboardApp({ team, all, readonly, root });
   await app.start();
   return app;
 }

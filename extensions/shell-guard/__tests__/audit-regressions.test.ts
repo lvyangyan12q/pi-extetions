@@ -98,7 +98,7 @@ test("guard-only default entry registers only pure guard hooks and /shell-guard"
     },
   } as unknown as ExtensionAPI;
   await indexModule.default(indexPi);
-  assert.deepEqual([...indexTools.keys()].sort(), ["bash", "shell_task"]);
+  assert.deepEqual([...indexTools.keys()].sort(), ["bash", "powershell", "shell_task"]);
   assert.deepEqual([...indexCommands.keys()].sort(), ["bg", "shell-guard"]);
   const indexSections: Record<string, string> = {};
   for (const handler of indexHandlers.get("before_agent_start") ?? []) {

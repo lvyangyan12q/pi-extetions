@@ -138,7 +138,7 @@ test("scope-guard clamps background build defaults and rejects unsafe managed op
   }
   assert.match(h.tools.get("bash").description, /stdin is a plain pipe/);
   assert.match(h.tools.get("bash").description, /command-level tool_call guards/);
-  assert.match(h.tools.get("shell_task").promptSnippet, /background bash tasks/);
+  assert.match(h.tools.get("shell_task").promptSnippet, /background bash\/powershell tasks/);
   assert.match(h.tools.get("shell_task").description, /command-level tool_call guards/);
   const rejected = await h.execute("bash", { command: "bash", background: true, interactive: true }).then(
     () => undefined,
@@ -315,4 +315,35 @@ test("sync bash cache keys include cwd and background notifications are guarded"
   } finally {
     await throwing.fire("session_shutdown", { reason: "quit" });
   }
+});
+
+test("powershell tool supports background execution, shell_task monitoring, and blocks bare interactive shells", async (t) => {
+  const h = createHarness();
+  t.after(() => h.fire("session_shutdown", { reason: "quit" }));
+  await h.fire("session_start");
+
+  // Bare interactive PowerShell with interactive: true is blocked.
+  await assert.rejects(
+    h.execute("powershell", { command: "pwsh -NoExit", background: true, interactive: true }),
+    /\[shell-guard:interactive-shell\]/,
+  );
+
+  // Sync invocation rejects background-only flags.
+  await assert.rejects(
+    h.execute("powershell", { command: "Write-Output hi", notify_on_exit: true }),
+    /Use background: true or yield_time_ms/,
+  );
+
+  // Background PowerShell task runs, reports shell="powershell", and finishes cleanly via shell_task wait.
+  const started = await h.execute("powershell", {
+    command: "Write-Output 'ps-bg-ok'",
+    background: true,
+    yield_time_ms: 0,
+  });
+  const taskId = started.structuredContent.task_id;
+  assert.equal(started.structuredContent.shell, "powershell");
+  const waited = await h.execute("shell_task", { action: "wait", task_id: taskId, wait_ms: 10000 });
+  assert.equal(waited.structuredContent.status, "completed");
+  assert.equal(waited.structuredContent.shell, "powershell");
+  assert.match(waited.structuredContent.output, /ps-bg-ok/);
 });

@@ -78,6 +78,21 @@ export interface ContextTrimStatus {
   manualCompactions: number;
 }
 
+export type ToolResultTrimState = "protected" | "frozen" | "ignored" | "pending" | "small";
+
+export interface InspectedToolResult {
+  messageIndex: number;
+  toolResultIndex: number;
+  key: string;
+  toolName: string;
+  isError: boolean;
+  rawBytes: number;
+  effectiveBytes: number;
+  savedBytes: number;
+  state: ToolResultTrimState;
+  preview: string;
+}
+
 interface EarlyEntry {
   index: number;
   key: string;
@@ -175,6 +190,14 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** Shared human-readable feedback for `/context-trim now` and the `/context` overlay `t` key. */
+export function formatFreezeNotice(count: number, enabled: boolean): string {
+  if (count <= 0) return "context-trim: 当前没有可新增冻结的早期大输出";
+  return enabled
+    ? `context-trim: 已立即冻结 ${count} 条早期大输出，下一次 LLM 请求生效`
+    : `context-trim: 已冻结 ${count} 条早期大输出（当前已暂停，/context-trim on 恢复后在下一次 LLM 请求生效）`;
+}
+
 export class ContextTrimmer {
   private readonly limits: ContextTrimLimits;
   private readonly frozen = new Set<string>();
@@ -231,8 +254,12 @@ export class ContextTrimmer {
     return count;
   }
 
-  /** Freeze every early large output seen in the latest request, cooldown or not; entries kept by `reset` are included. */
-  freezePending(): number {
+  /** Freeze every early large output seen in the latest request (or in an explicit snapshot), cooldown or not; entries kept by `reset` are included. */
+  freezePending(messages?: readonly unknown[]): number {
+    if (messages) {
+      const early = this.scanEarly(messages);
+      this.candidates = new Map(early.map((entry) => [entry.key, entry.bytes]));
+    }
     this.ignored.clear();
     let count = 0;
     for (const key of this.candidates.keys()) {
@@ -244,6 +271,80 @@ export class ContextTrimmer {
     this.pending.clear();
     this.requestsSinceBatch = 0;
     return count;
+  }
+
+  /**
+   * Read-only inspection of every toolResult in `messages` for on-demand `/context` reporting.
+   * Never mutates frozen/pending/cooldown/stats state.
+   */
+  inspectEntries(messages: readonly unknown[]): InspectedToolResult[] {
+    const toolResultIndices: number[] = [];
+    for (let index = 0; index < messages.length; index++) {
+      if (isToolResult(messages[index])) toolResultIndices.push(index);
+    }
+    const firstProtected = Math.max(0, toolResultIndices.length - this.limits.keepRecentToolResults);
+    const seenFallbackKeys = new Map<string, number>();
+    const inspected: InspectedToolResult[] = [];
+    for (let position = 0; position < toolResultIndices.length; position++) {
+      const index = toolResultIndices[position];
+      const message = messages[index] as ToolResultLike;
+      const text = toolResultText(message.content);
+      const rawBytes = text === null ? 0 : textBytes(message.content);
+      const key = text === null
+        ? (message.toolCallId || `${message.role}:${message.toolName}:${message.timestamp ?? 0}:0`)
+        : entryKey(message, rawBytes, text, seenFallbackKeys);
+      let state: ToolResultTrimState;
+      let effectiveBytes = rawBytes;
+      if (position >= firstProtected) {
+        state = "protected";
+      } else if (text === null || rawBytes < this.limits.minBytesToTrim) {
+        state = "small";
+      } else if (this.frozen.has(key)) {
+        state = "frozen";
+        if (this.enabled) {
+          effectiveBytes = composePlaceholder(message.toolName, text, rawBytes, message.isError === true, this.limits).bytes;
+        }
+      } else if (this.ignored.has(key)) {
+        state = "ignored";
+      } else {
+        state = "pending";
+      }
+      const savedBytes = Math.max(0, rawBytes - effectiveBytes);
+      const firstLine = (text ?? "").split(/\r?\n/).find((line) => line.trim()) ?? "";
+      inspected.push({
+        messageIndex: index,
+        toolResultIndex: position,
+        key,
+        toolName: String(message.toolName || "unknown"),
+        isError: message.isError === true,
+        rawBytes,
+        effectiveBytes,
+        savedBytes,
+        state,
+        preview: clipUtf8Head(firstLine.trim(), 120).text,
+      });
+    }
+    return inspected;
+  }
+
+  private scanEarly(messages: readonly unknown[]): EarlyEntry[] {
+    const toolResults: number[] = [];
+    for (let index = 0; index < messages.length; index++) {
+      if (isToolResult(messages[index])) toolResults.push(index);
+    }
+    const firstProtected = Math.max(0, toolResults.length - this.limits.keepRecentToolResults);
+    const early: EarlyEntry[] = [];
+    const seenFallbackKeys = new Map<string, number>();
+    for (let position = 0; position < firstProtected; position++) {
+      const index = toolResults[position];
+      const message = messages[index] as ToolResultLike;
+      const text = toolResultText(message.content);
+      if (text === null) continue;
+      const bytes = textBytes(message.content);
+      if (bytes < this.limits.minBytesToTrim) continue;
+      early.push({ index, key: entryKey(message, bytes, text, seenFallbackKeys), bytes, text });
+    }
+    return early;
   }
 
   private forgetHistory(): void {
@@ -291,22 +392,7 @@ export class ContextTrimmer {
     const cooldownOver = this.requestsSinceBatch >= this.limits.minTurnsBetweenBatches;
     this.requestsSinceBatch++;
 
-    const toolResults: number[] = [];
-    for (let index = 0; index < messages.length; index++) {
-      if (isToolResult(messages[index])) toolResults.push(index);
-    }
-    const firstProtected = Math.max(0, toolResults.length - this.limits.keepRecentToolResults);
-    const early: EarlyEntry[] = [];
-    const seenFallbackKeys = new Map<string, number>();
-    for (let position = 0; position < firstProtected; position++) {
-      const index = toolResults[position];
-      const message = messages[index] as ToolResultLike;
-      const text = toolResultText(message.content);
-      if (text === null) continue;
-      const bytes = textBytes(message.content);
-      if (bytes < this.limits.minBytesToTrim) continue;
-      early.push({ index, key: entryKey(message, bytes, text, seenFallbackKeys), bytes, text });
-    }
+    const early = this.scanEarly(messages);
     this.candidates = new Map(early.map((entry) => [entry.key, entry.bytes]));
 
     if (!this.enabled) {
