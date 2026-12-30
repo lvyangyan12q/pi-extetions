@@ -678,3 +678,104 @@ test("held receipts are keyed by agent and run token, and the breaker tells the 
   assert.equal(armed.structuredContent.notify_on_exit, true);
   await fire("session_shutdown", { reason: "quit" });
 });
+
+test("index end-to-end: when queued run #2 also finishes during run #1's worktree await, agent_end emits only unconsumed #1 once and never duplicates #2", async () => {
+  const mod = await loadExtensionModule("../index.ts");
+  const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+  const tools = new Map<string, any>();
+  const sent: Array<{ message: any; options: any }> = [];
+  const pi: any = {
+    on(event: string, handler: any) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerTool(definition: any) { tools.set(definition.name, definition); },
+    registerCommand() {},
+    sendMessage(message: any, options: any) { sent.push({ message, options }); },
+    getActiveTools: () => [],
+    getAllTools: () => [],
+    getSettings: () => ({}),
+    getCommands: () => [],
+    getThinkingLevel: () => "high",
+  };
+  const pending: Array<() => void> = [];
+  const session: any = {
+    state: { messages: [] as any[] },
+    modelRuntime: { activeModel: { provider: "p", id: "m" }, activeThinkingLevel: "high", dispose() {} },
+    prompts: [] as string[],
+    subscribe() { return () => {}; },
+    prompt(text: string) { session.prompts.push(text); return new Promise<void>((resolve) => pending.push(resolve)); },
+    abort: async () => {},
+    dispose() {},
+    getContextUsage() { return { tokens: 100, contextWindow: 1000, percent: 10 }; },
+    complete(text: string) {
+      session.state.messages.push({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" });
+      pending.shift()?.();
+    },
+  };
+  let inspectCalls = 0;
+  let gate: Promise<void> | undefined;
+  mod.default(pi, {
+    createRuntime: async () => ({ session, modelRuntime: session.modelRuntime, loader: {}, settingsManager: {}, model: { provider: "p", id: "m" }, thinking: "high", guards: {} }),
+    createWorktree: async () => ({ path: os.tmpdir(), repoRoot: os.tmpdir(), baseHead: "deadbeef", branch: null, relativeCwd: "" }),
+    inspectWorktree: async (wtPath: string) => {
+      inspectCalls++;
+      if (gate) await gate;
+      return { path: wtPath, head: "deadbeef", baseHead: "deadbeef", dirty: false, untracked: 0, modified: 0, staged: 0, newCommits: 0, locked: false, diffStat: "" };
+    },
+    cleanupWorktreeAuto: async () => ({ removed: true, retained: false, reason: "clean" }),
+  });
+  const ctx: any = {
+    cwd: os.tmpdir(), hasUI: false, model: { provider: "p", id: "m" }, thinkingLevel: "high",
+    sessionManager: { getSessionId: () => "e2e-overlap-session" },
+    ui: { setStatus() {}, notify() {} },
+  };
+  const fire = async (event: string, payload: Record<string, unknown> = {}) => {
+    for (const handler of handlers.get(event) ?? []) await handler({ type: event, ...payload }, ctx);
+  };
+  await fire("session_start", { reason: "startup" });
+
+  // Spawn edit+worktree run #1 and queue run #2 while parent is streaming.
+  const spawned = await tools.get("agent_spawn").execute("call-sp", {
+    role: "coder", prompt: "run1", mode: "edit", isolation: "worktree", notify_on_exit: true,
+  }, undefined, undefined, ctx);
+  const id = spawned.structuredContent.agent_id;
+  await waitFor(() => session.prompts.length === 1, 2000, "run 1 prompt");
+  await waitFor(async () => (await tools.get("agent_status").execute("call-r", { agent_id: id }, undefined, undefined, ctx)).structuredContent.status === "running", 2000, "run 1 running");
+  await tools.get("agent_send").execute("call-q", { agent_id: id, message: "run2", notify_on_exit: true }, undefined, undefined, ctx);
+
+  // Parent enters streaming turn and waits on run #1 via agent_status(wait_ms).
+  await fire("agent_start");
+  let releaseGate!: () => void;
+  gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const inspectsBefore = inspectCalls;
+  const waiting = tools.get("agent_status").execute("call-wait", { agent_id: id, wait_ms: 2000 }, undefined, undefined, ctx);
+
+  // Run #1 completes -> wakes wait_ms -> status() parks inside inspectWorktree while queued run #2 starts and ALSO completes.
+  session.complete("run 1 done");
+  await waitFor(() => inspectCalls > inspectsBefore, 2000, "status entered worktree inspect gate");
+  await waitFor(() => session.prompts.length === 2, 2000, "queued run 2 started during worktree inspect");
+  session.complete("run 2 done");
+  await waitFor(() => session.state.messages.length === 2, 2000, "queued run 2 also finished during worktree inspect");
+  await delay(20);
+  assert.equal(sent.length, 0, "while parent streams, neither receipt fires early");
+
+  // Release inspectWorktree: agent_status delivers completed #2 (consuming #2) and flushes deferred #1 into pendingReceipts.
+  releaseGate();
+  gate = undefined;
+  const view = await waiting;
+  assert.equal(view.structuredContent.status, "completed");
+  assert.equal(view.structuredContent.result, "run 2 done", "agent_status delivered run #2");
+  assert.equal(sent.length, 0, "still held until agent_end");
+
+  // Parent finishes turn -> agent_end flushes pendingReceipts: ONLY unconsumed run #1 is sent once; #2 is filtered out.
+  await fire("agent_end");
+  await delay(20);
+  assert.equal(sent.length, 1, "only the unconsumed run #1 triggers pi.sendMessage");
+  assert.equal(sent[0].message.details.agent_id, id);
+  assert.equal(sent[0].message.details.run_token, 1, "run #2 was already delivered and must not duplicate wake");
+
+  await fire("session_shutdown", { reason: "quit" });
+});

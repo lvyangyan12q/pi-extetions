@@ -187,7 +187,7 @@ npm test
 node --test extensions/pi-bot/__tests__/manager.test.ts
 ```
 
-当前共 **19 个测试文件、270 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
+当前共 **19 个测试文件、271 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
 
 | 扩展 | 测试文件 | 用例数 | 覆盖重点 |
 |---|---|---:|---|
@@ -197,7 +197,7 @@ node --test extensions/pi-bot/__tests__/manager.test.ts
 | `shell-guard` | [shell-tasks.test.ts](extensions/shell-guard/__tests__/shell-tasks.test.ts) | 15 | 后台任务执行、stdin/EOF、超时与日志上限、进程树回收、Windows 父进程提前退出后的孤儿子孙进程清扫、熔断时自动布防唤醒 |
 | `shell-guard` | [background-hooks.test.ts](extensions/shell-guard/__tests__/background-hooks.test.ts) | 7 | 后台工具延迟初始化、`bash` 与 `powershell` 后台执行与裸交互式 Shell 拦截、`/bg` 命令、`notify_on_exit` 恰好唤醒一次与 `wait` 消费不重复投递 |
 | `shell-guard` | [background.test.ts](extensions/shell-guard/__tests__/background.test.ts) | 1 | Pi 集成加载 `bash`/`powershell`/`shell_task` 与重载清理 |
-| `mini-subagent` | [index.test.ts](extensions/mini-subagent/__tests__/index.test.ts) | 6 | 4 工具 + `/agents` 注册、回执按 `agent_id:run_token` 在父 Agent 流式期间暂存到 `agent_end` 再按消费/关闭/静音过滤投递（同 Agent 两轮互不覆盖）、状态栏清理与同步入参校验、工具描述去重（自动唤醒指引仅在系统提示分区）、`agent_status` 无 `wait_ms` 连查熔断（第 2 次 warn、第 3 次 break 且 `isError`，显式静音时如实措辞、不撤销静音且不建议 `end your turn`）与已完成分页不受影响、进度 Widget 节流刷新与会话结束清理、`/agents view` 覆盖层/别名/无覆盖层降级 |
+| `mini-subagent` | [index.test.ts](extensions/mini-subagent/__tests__/index.test.ts) | 7 | 4 工具 + `/agents` 注册、回执按 `agent_id:run_token` 在父 Agent 流式期间暂存到 `agent_end` 再按消费/关闭/静音过滤投递（含 worktree 刷新期间队列 #2 完成时的端到端只发未消费 #1 一次不重复唤醒 #2）、状态栏清理与同步入参校验、工具描述去重、`agent_status` 无 `wait_ms` 连查熔断（显式静音如实措辞且不建议 `end your turn`）与已完成分页不受影响、进度 Widget 节流刷新与会话结束清理、`/agents view` 覆盖层/别名/无覆盖层降级 |
 | `mini-subagent` | [viewer.test.ts](extensions/mini-subagent/__tests__/viewer.test.ts) | 6 | 工具参数摘要与转写脱敏/单行/上限、`currentActivity` 事件跟踪与订阅通知、会话销毁前冻结 `archivedTranscript`、Widget 显隐/CJK 裁剪、覆盖层切页/滚动/自动跟随/节流重绘/关闭确认绑定 `agent_id`（目标淘汰自动取消、`y` 不误关新首项）/`error` 行脱敏/释放、转写行宽度安全 |
 | `mini-subagent` | [manager.test.ts](extensions/mini-subagent/__tests__/manager.test.ts) | 22 | 并发槽、排队复用、超时/取消、`wait` 去重、`agent_send` 运行中静音/重新布防（显式静音不被熔断撤销）、先校验后提交零脏写与暂停中拒提额、按 `agent_id` 读取终态即消费回执（含 await 期间完成、切入新一轮时回滚预消费标记与暂停态续跑换新 token）、关闭即消费并静音、分页与历史淘汰、物理工作树写作用域与跨 pi-bot 编辑冲突、`max_turns` 实时调限、撞限保留会话原地续跑及关闭/淘汰/`shutdown` 时的销毁、普通失败不可续跑 |
 | `mini-subagent` | [runtime.test.ts](extensions/mini-subagent/__tests__/runtime.test.ts) | 10 | 护栏来源校验、白名单设置、隔离运行时、子会话 FFF 与离线冷加载、真实 `AgentSession` 撞 `max_turns` abort 后原地续跑与运行中调限（本地 OpenAI 兼容桩，无外部 API） |
