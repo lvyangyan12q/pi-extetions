@@ -879,7 +879,9 @@ export default function piBotExtension(
           ctx.ui.notify(
             res.ok
               ? `Retried ${res.team}/${taskId}${res.dispatched ? ` (${res.delivery ?? "dispatched"})` : " (pending deps)"}`
-              : `Retry delivery failed (${res.delivery ?? "unknown"}); task ${taskId} kept blocked`,
+              : res.delivery === "superseded"
+                ? `Retry superseded by a newer update/dispatch for ${taskId}`
+                : `Retry delivery failed (${res.delivery ?? "unknown"}); task ${taskId} kept blocked`,
             res.ok ? "info" : "warning",
           );
           return;

@@ -3510,3 +3510,37 @@ test("retryTask rejects unassigned tasks even with open deps and reverts to bloc
   assert.equal(after.status, "blocked");
   assert.equal(after.pending_dispatch ?? null, null);
 });
+
+test("unlocked dependency dispatch recovers to blocked when target bot stopped while waiting", async (t) => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "edit" });
+
+  const dep = await f.manager.task({ action: "create", title: "Dep" });
+  const depId = String(dep.task!.id);
+  const child = await f.manager.task({
+    action: "create",
+    title: "Child",
+    assignee: "coder",
+    depends_on: [depId],
+  });
+  const childId = String(child.task!.id);
+  assert.equal(f.store.readTask("default", childId)!.pending_notify, true);
+
+  // Target bot stops while child is waiting on depId.
+  await f.manager.stopBot({ action: "stop", name: "coder" });
+
+  // Completing depId triggers collectUnlockedTasks -> dispatchTaskAssignment -> target_finished.
+  const upd = await f.manager.task({ action: "update", task_id: depId, status: "done" });
+  assert.equal(upd.delivery, "target_finished");
+  const after = f.store.readTask("default", childId)!;
+  assert.equal(after.status, "blocked");
+  assert.equal(after.pending_notify, false);
+  assert.equal(after.pending_dispatch ?? null, null);
+  assert.equal(f.store.readTeam("default")!.bots.coder.current_task_id, null);
+
+  // Restarting coder and running retryTask recovers cleanly.
+  await f.manager.restartBot("coder");
+  const retried = await f.manager.retryTask(childId);
+  assert.equal(retried.ok, true);
+  assert.equal(retried.dispatched, true);
+});

@@ -3198,40 +3198,12 @@ export class PiBotManager {
         expectedMessageId,
       });
       if (delivery === "target_finished") {
-        // Target exited or changed instance before delivery: revert to recoverable blocked state.
-        this.store.withTaskLock(team, taskId, () => {
-          const current = this.store.readTask(team, taskId);
-          if (
-            !current ||
-            current.status !== "pending" ||
-            (current.dispatch_version ?? 0) !== expectedDispatchVersion
-          ) {
-            return;
-          }
-          const ts = this.nowIso();
-          const reverted: TaskFile = {
-            ...current,
-            status: "blocked",
-            pending_notify: false,
-            pending_dispatch: null,
-            status_or_artifact_updated_at: ts,
-            notes: [
-              ...current.notes,
-              {
-                ts,
-                by: "coordinator",
-                text: "Retry dispatch failed (target_finished): target bot exited or changed instance",
-              },
-            ],
-            updated_at: ts,
-          };
-          this.store.writeJsonAtomic(this.store.taskPath(team, taskId), {
-            ...reverted,
-            schema_version: 1,
-            team,
-            id: taskId,
-          });
-        });
+        this.markTaskDispatchBlocked(
+          team,
+          taskId,
+          expectedDispatchVersion,
+          "Retry dispatch failed (target_finished): target bot exited or changed instance",
+        );
         this.appendEventSafe(team, {
           kind: "task",
           actor: "coordinator",
@@ -3827,6 +3799,41 @@ export class PiBotManager {
     });
   }
 
+  private markTaskDispatchBlocked(
+    team: string,
+    taskId: string,
+    expectedDispatchVersion: number | undefined,
+    reason: string,
+  ): void {
+    this.store.withTaskLock(team, taskId, () => {
+      const current = this.store.readTask(team, taskId);
+      if (
+        !current ||
+        current.status !== "pending" ||
+        (expectedDispatchVersion !== undefined &&
+          (current.dispatch_version ?? 0) !== expectedDispatchVersion)
+      ) {
+        return;
+      }
+      const ts = this.nowIso();
+      const reverted: TaskFile = {
+        ...current,
+        status: "blocked",
+        pending_notify: false,
+        pending_dispatch: null,
+        status_or_artifact_updated_at: ts,
+        notes: [...current.notes, { ts, by: "coordinator", text: reason }],
+        updated_at: ts,
+      };
+      this.store.writeJsonAtomic(this.store.taskPath(team, taskId), {
+        ...reverted,
+        schema_version: 1,
+        team,
+        id: taskId,
+      });
+    });
+  }
+
   private async dispatchTaskAssignment(
     team: string,
     task: TaskFile,
@@ -3901,14 +3908,22 @@ export class PiBotManager {
     }
     const pending = currentTask.pending_dispatch;
     if (!pending) return "target_finished";
+    const dispatchVersion = pending.dispatch_version ?? currentTask.dispatch_version;
     const actualTarget = pending.target || target;
     const latestBot = this.store.readTeam(team)?.bots?.[actualTarget];
     if (
-      pending.target_instance_id &&
-      latestBot &&
-      (latestBot.instance_id ?? null) !== pending.target_instance_id
+      !latestBot ||
+      latestBot.status === "stopped" ||
+      latestBot.status === "crashed" ||
+      (pending.target_instance_id &&
+        (latestBot.instance_id ?? null) !== pending.target_instance_id)
     ) {
-      this.clearPendingDispatch(team, task.id, pending.message_id);
+      this.markTaskDispatchBlocked(
+        team,
+        task.id,
+        dispatchVersion,
+        "Task dispatch failed (target_finished): target bot is not live or changed instance",
+      );
       return "target_finished";
     }
     const existingFile = path.join(
@@ -3936,6 +3951,15 @@ export class PiBotManager {
       } catch (err) {
         if (isPiBotError(err) && err.code === "permission_denied") throw err;
         delivery = "queued_busy";
+      }
+      if (delivery === "target_finished") {
+        this.markTaskDispatchBlocked(
+          team,
+          task.id,
+          dispatchVersion,
+          "Task dispatch failed (target_finished): target bot exited during delivery",
+        );
+        return "target_finished";
       }
       this.updateBotCurrentTask(team, actualTarget, task.id);
       await this.updateTaskLabel(team, actualTarget, task.id);
@@ -3975,6 +3999,15 @@ export class PiBotManager {
       if (isPiBotError(err) && err.code === "permission_denied") throw err;
       // Message is already persisted; only terminal wakeup failures degrade.
       delivery = "queued_busy";
+    }
+    if (delivery === "target_finished") {
+      this.markTaskDispatchBlocked(
+        team,
+        task.id,
+        dispatchVersion,
+        "Task dispatch failed (target_finished): target bot exited during delivery",
+      );
+      return "target_finished";
     }
     this.updateBotCurrentTask(team, actualTarget, task.id);
     await this.updateTaskLabel(team, actualTarget, task.id);

@@ -1079,3 +1079,65 @@ test("DashboardApp drops stale Team A refresh when switching to Team B and rejec
   assert.equal(app.confirmStop, null);
   assert.match(app.notice, /Read-only view/);
 });
+
+test("DashboardApp commits overlapping same-team refreshes monotonically without starvation", async (t) => {
+  const root = setupTempBotRoot(t, "pi-bot-dash-mono-");
+  const store = new BotStore({ root });
+  const now = new Date().toISOString();
+  store.writeTeam("alpha", {
+    schema_version: 1, team: "alpha", status: "active", team_epoch: 1, core_id: "core_1",
+    coordinator_terminal_id: "t0", space_id: null, control_tab_id: null, control_terminal_id: null,
+    managed: true, cwd: root,
+    bots: {
+      coder: {
+        name: "coder", hc_name: "bot-alpha-coder", terminal_id: "t_coder", core_id: "core_1",
+        role: "coder", mode: "edit", profile: null, model: null, thinking: null,
+        can_spawn: false, isolation: "none", cwd: root, worktree_path: null, child_cwd: root,
+        base_head: null, repo_root: null, managed: true, status: "live", instance_id: "inst_1",
+        current_task_id: null, last_active_at: now, created_at: now,
+      },
+    },
+    pair_guard_reset_at: {}, created_at: now, updated_at: now,
+  });
+
+  const resolvers: Array<(val: any) => void> = [];
+  let initDone = false;
+  const hc: any = {
+    async get() {
+      if (!initDone) return { id: "t_coder", state: "live", status: "idle" };
+      return new Promise((resolve) => { resolvers.push(resolve); });
+    },
+    spawnEvents() { return { stop() {}, done: new Promise(() => {}) }; },
+  };
+  const app = new DashboardApp({
+    team: "alpha",
+    store,
+    hc,
+    manager: { identity: { kind: "coordinator", team: "alpha", member: "coordinator", can_spawn: true, terminal_id: "t0" } } as any,
+    input: { setRawMode() {}, resume() {}, pause() {}, on() {}, off() {} },
+    output: { columns: 100, rows: 25, write() {}, on() {}, off() {} },
+    process: { on() {}, off() {} },
+  });
+  await app.start();
+  t.after(() => app.stop());
+  initDone = true;
+
+  // Launch 4 overlapping same-team refreshes before any completes.
+  const r1 = app.refresh(true);
+  const r2 = app.refresh(true);
+  const r3 = app.refresh(true);
+  const r4 = app.refresh(true);
+  assert.equal(resolvers.length, 4);
+
+  // Resolve #4 first -> commits "done" (not starved!).
+  resolvers[3]({ id: "t_coder", state: "live", status: "done" });
+  await r4;
+  assert.equal(app.data.bot_hc_status?.coder, "done");
+
+  // Resolve #1, #2, #3 out-of-order later with stale status "working" -> dropped, never regresses "done"!
+  resolvers[0]({ id: "t_coder", state: "live", status: "working" });
+  resolvers[1]({ id: "t_coder", state: "live", status: "working" });
+  resolvers[2]({ id: "t_coder", state: "live", status: "working" });
+  await Promise.all([r1, r2, r3]);
+  assert.equal(app.data.bot_hc_status?.coder, "done");
+});

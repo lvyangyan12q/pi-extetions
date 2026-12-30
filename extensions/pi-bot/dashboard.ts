@@ -428,7 +428,9 @@ export class DashboardApp {
   pollCount: number;
   lastFrame: string;
   private viewGeneration: number;
-  private refreshGeneration: number;
+  private teamGeneration: number;
+  private refreshSeq: number;
+  private lastCommittedRefreshSeq: number;
   private alertCountsByTeam: Map<string, number>;
   private streamHandle: { stop: () => void; done: Promise<void> } | null;
   private streamController: AbortController | null;
@@ -487,7 +489,9 @@ export class DashboardApp {
     this.pollCount = 0;
     this.lastFrame = "";
     this.viewGeneration = 0;
-    this.refreshGeneration = 0;
+    this.teamGeneration = 0;
+    this.refreshSeq = 0;
+    this.lastCommittedRefreshSeq = 0;
     this.alertCountsByTeam = new Map();
     this.streamHandle = null;
     this.streamController = null;
@@ -539,7 +543,8 @@ export class DashboardApp {
       }
     }
     const reqTeam = this.team;
-    const reqGen = ++this.refreshGeneration;
+    const reqTeamGen = this.teamGeneration;
+    const reqSeq = ++this.refreshSeq;
     try {
       const next: DashboardData = reqTeam
         ? readDashboardData(this.store, reqTeam)
@@ -559,7 +564,14 @@ export class DashboardApp {
           }
         }
       }
-      if (reqGen !== this.refreshGeneration || this.team !== reqTeam) return;
+      if (
+        reqTeamGen !== this.teamGeneration ||
+        this.team !== reqTeam ||
+        reqSeq <= this.lastCommittedRefreshSeq
+      ) {
+        return;
+      }
+      this.lastCommittedRefreshSeq = reqSeq;
       next.bot_hc_status = statuses;
       this.data = next;
       if (reqTeam && next.teamFile) {
@@ -573,7 +585,13 @@ export class DashboardApp {
         }
       }
     } catch (err) {
-      if (reqGen !== this.refreshGeneration || this.team !== reqTeam) return;
+      if (
+        reqTeamGen !== this.teamGeneration ||
+        this.team !== reqTeam ||
+        reqSeq <= this.lastCommittedRefreshSeq
+      ) {
+        return;
+      }
       this.notice = `Refresh error: ${err instanceof Error ? err.message : String(err)}`;
     }
     this.clampSelection();
@@ -724,7 +742,7 @@ export class DashboardApp {
     if (this.stopping) return;
     this.stopping = true;
     this.viewGeneration++;
-    this.refreshGeneration++;
+    this.teamGeneration++;
     this.confirmStop = null;
     this.confirmRestart = null;
     this.confirmRetry = null;
@@ -932,7 +950,8 @@ export class DashboardApp {
         const nextIndex = (currentIndex + delta + this.data.teams.length) % this.data.teams.length;
         this.team = this.data.teams[nextIndex].team;
         this.viewGeneration++;
-        this.refreshGeneration++;
+        this.teamGeneration++;
+        this.lastCommittedRefreshSeq = 0;
         this.confirmStop = null;
         this.confirmRestart = null;
         this.confirmRetry = null;
@@ -948,7 +967,8 @@ export class DashboardApp {
         if (idx < this.data.teams.length) {
           this.team = this.data.teams[idx].team;
           this.viewGeneration++;
-          this.refreshGeneration++;
+          this.teamGeneration++;
+          this.lastCommittedRefreshSeq = 0;
           this.confirmStop = null;
           this.confirmRestart = null;
           this.confirmRetry = null;
@@ -1262,7 +1282,9 @@ export class DashboardApp {
         expectedDispatchVersion: pending.dispatchVersion,
       });
       this.notice = !result.ok
-        ? `Retry delivery failed (${result.delivery ?? "unknown"}); task ${pending.taskId} kept blocked`
+        ? result.delivery === "superseded"
+          ? `Retry superseded by a newer update/dispatch for ${pending.taskId}`
+          : `Retry delivery failed (${result.delivery ?? "unknown"}); task ${pending.taskId} kept blocked`
         : result.dispatched
           ? `Retried ${pending.taskId} (${result.delivery ?? "dispatched"})`
           : `Retried ${pending.taskId} (pending deps)`;
