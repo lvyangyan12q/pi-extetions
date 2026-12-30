@@ -2,7 +2,7 @@
 
 > 维护目录：`F:\ai-project\my-pi-extentions`（所有自研扩展源码统一放在 `extensions/`，所有文档统一放在 `docs/`）  
 > 运行基线：Windows、Node.js v24、`@earendil-works/pi-coding-agent@1.11.0`（2026-12-29 核对本机实际安装版本；此前条目中的 `1.12.0` 与实际不符，以本行为准），主工作仓库 `dcom`。  
-> 本文件为总维护日志（按时间倒序记录已完成变更、当前有效基线及后续待优化问题）；单扩展架构设计归档于同目录：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[context-trim-design.md](context-trim-design.md)、[pi-bot-design.md](pi-bot-design.md)；三扩展共用的治理规则见 [governance-design.md](governance-design.md)。
+> 本文件为总维护日志（按时间倒序记录已完成变更、当前有效基线及后续待优化问题）；单扩展架构设计归档于同目录：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[context-trim-design.md](context-trim-design.md)、[file-outline-design.md](file-outline-design.md)、[pi-bot-design.md](pi-bot-design.md)；三扩展共用的治理规则见 [governance-design.md](governance-design.md)。
 
 ---
 
@@ -10,8 +10,8 @@
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2 增强：含 `sync-sleep`/`retry-break` 熔断、大输出 Head+Tail 首错锚点、Bash/PowerShell 后台托管、Windows 孤儿子孙进程清扫）+ `extensions/mini-subagent`（4 工具 + `/agents` + 进度 Widget/`/agents view` + `git worktree` 隔离 + 运行中静音/回执按次消费）+ `extensions/context-trim`（早期大工具输出按批微压缩 + `/context` 真实 usage 分布查看器 + `/context-trim` + 压缩交接提醒）+ `extensions/pi-bot`（Phase 1–3：4 工具 + `/bot`、分片文件总线、DAG 与权限护栏、Profile/MEMORY、worktree 隔离/回收、`dashboard.ts` 单团队与 `--all` 全局 `bot:hub` 看板、历史团队只读查看/安全清理、脱敏日志与原地重启恢复）；共享 `extensions/_shared/`（`worktree.ts` + `core/` 纯 Node 治理原语 + `pi/` SDK 薄适配层），详见 [governance-design.md](governance-design.md) | `npm test` **271/271 通过**（19 个文件）；本机 11 扩展离线冷加载 0 报错 |
-| 启用插件 | `pi-web-access`、`pi-btw`、`cc-safety-net`、`@ff-labs/pi-fff`；`pi-bot` 与 `context-trim` 均已于 2026-12-29 挂载进本机 `settings.json` | 11 个扩展离线冷加载 0 报错（`context-trim` 零新增模型工具）；`pi-context-view`、`pi-deltabox`、`@plannotator/pi-extension` 已停用，`pi-subagents`/`orca-*` 已清理 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2 增强）+ `extensions/mini-subagent`（4 工具 + `/agents` + Widget/`/agents view` + worktree）+ `extensions/context-trim`（微压缩 + `/context` 查看器）+ `extensions/file-outline`（只读单工具 `file_outline`，单文件行号大纲 <= 3 KB）+ `extensions/pi-bot`（Phase 1–3：4 工具 + `/bot` + `dashboard.ts` 单团队/`--all` 全局看板）；共享 `extensions/_shared/`，详见 [governance-design.md](governance-design.md) | `npm test` **276/276 通过**（20 个文件）；本机 12 扩展离线冷加载 0 报错 |
+| 启用插件 | `pi-web-access`、`pi-btw`、`cc-safety-net`、`@ff-labs/pi-fff`；5 个自研扩展（含 `file-outline`）均已挂载进本机 `settings.json` | 12 个扩展离线冷加载 0 报错；`pi-context-view`、`pi-deltabox`、`@plannotator/pi-extension` 已停用，`pi-subagents`/`orca-*` 已清理 |
 | 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 6 个 Magpie 1M 模型，2026-12-29 调优为 `reserveTokens=720000`（触发线 280k）、`keepRecentTokens=12000`（缓解中文 `chars/4` 低估导致的 3–5 分钟高频压缩） | `SettingsManager` 解析 0 报错；`dcom2` 实测此前 180k 线触发 30 次压缩；按压缩后约 65k–90k tokens 的实测占用，180k→280k 触发线使单轮压缩间的净余量约从 90k–115k 增至 190k–215k |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
 | MCP 配置（`mcp.json`） | `playwright`、`chrome-devtools`、`postgres` 均为 `enabled: false`；`stitch` 已由用户手动关闭；`dcom` 无项目级 `.pi/mcp.json` | 临时 Pi RPC 进程（`--offline --no-session`）确认零常驻 MCP 子进程 |
@@ -28,6 +28,13 @@
 ---
 
 ## 二、更新记录日志
+
+### 2026-12-30 · 新增 `file-outline`（P1）：单文件只读结构大纲定位（<= 3 KB UTF-8）
+
+1. **新建 `extensions/file-outline/`**（零 npm 依赖、零常驻进程、单工具 `file_outline`、Schema < 700 B、与 `shell-guard` 及其他扩展零耦合）：`outline.ts`（纯 Node，仅依赖 `_shared/core/utf8.ts`）与 `index.ts`（SDK 仅类型引用）。
+2. **语言与业务文件覆盖**：Java/Kotlin（含 Spring `@RestController`/`@RequestMapping`/`@GetMapping` 等路由、嵌套类、构造与方法及 Unicode 标识符）、TypeScript/JavaScript、Python、Go、Rust、SQL、OpenAPI（YAML/JSON 路由/方法/summary/schemas）、通用 YAML/JSON（仅键名不输出配置值防泄密）、Markdown（跳过代码围栏并计算章节起止行）、XML（MyBatis `*Mapper.xml` 与 Maven `pom.xml`）。
+3. **硬边界与安全保护**：单次输出严格 <= 3072 B UTF-8（支持 `offset`/`limit`/`max_depth`/`kind` 分页与过滤）；拒绝缺失文件、目录、含 NUL 字节的二进制文件与超 2 MiB 超大文件。
+4. **验证与挂载**：新增 `file-outline.test.ts`（5 项），`governance.test.ts` 扩展互不 import 名单纳入 `file-outline`，`npm test` **276/276 通过**（20 个文件）；已挂载进本机 `~/.pi/agent/settings.json`，离线 `DefaultResourceLoader` 冷加载全部 **12 个扩展 0 报错**；新建 [file-outline-design.md](file-outline-design.md) 并同步 [README.md](../README.md)。
 
 ### 2026-12-30 · 五项增强落地：`/context` 上下文分布查看器、`shell-guard` 大输出 Head+Tail / PowerShell 后台与 Windows 孤儿树清扫、`pi-bot` Phase 3 多团队总控与恢复增强
 
@@ -190,7 +197,7 @@
 |---|---|---|---|---|
 | ~~P1~~ 已完成 | `pi-bot` 多团队总控与已关闭团队可视化管理（Phase 3） | `extensions/pi-bot/`（2026-12-30 已实现） | 团队 `close-team` 后从 `herdr-app` 左侧 Space 消失，难以查看历史任务/事件/保留 worktree 或跨团队启停 | 已实现 `dashboard.ts --all`（`bot:hub` 全局总控）、已关闭团队只读查看、`/bot use|status [team]|close-team [team]|open-dashboard [team|--all]|prune-team <team>|logs|restart`，工具 Schema 体积零增长 |
 | ~~P1~~ 已完成 | 早期大工具输出微压缩 | `extensions/context-trim/`（2026-12-29 已实现并挂载） | 新会话仍频繁撞全量压缩，或 `usage.jsonl` 缓存命中率明显下降 | 通过 `context` 钩子按批替换早期超阈值 `toolResult`，不改磁盘日志，不每轮逐条破坏缓存 |
-| P1 | 单文件结构大纲定位 | `extensions/file-outline/` | 阅读大 Java / SQL / OpenAPI / Markdown 时频繁连续翻页 `read` | 独立只读单工具、零 npm 依赖、零常驻进程、与 `shell-guard` 零耦合，单次输出 <= 3 KB |
+| ~~P1~~ 已完成 | 单文件结构大纲定位 | `extensions/file-outline/`（2026-12-30 已实现并挂载） | 阅读大 Java / SQL / OpenAPI / Markdown 时频繁连续翻页 `read` | 独立只读单工具 `file_outline`、零 npm 依赖、零常驻进程、与 `shell-guard` 零耦合，单次输出 <= 3 KB UTF-8 |
 | P1 | 本轮变更追踪与选择性恢复 | `extensions/pi-changes/` | 工作区含人工未提交修改时，需要精确区分 AI 改动并按文件/片段安全回滚 | 不依赖全局 `git stash`；恢复前展示差异并检测并发修改冲突 |
 | P1 | 统一权限模式与执行边界 | `extensions/pi-permissions/` | 需要 `readonly`/`workspace`/`trusted`/`custom` 统一审批与跨目录写入控制 | 覆盖 `bash`/`powershell`/`edit`/`write`/MCP/子代理；明确定位为应用层策略检查，不冒充 OS 硬沙箱 |
 | ~~P2~~ 已完成 | 大 `bash`/`powershell` 输出 Head+Tail 截断 | `extensions/shell-guard/head-tail.ts`（2026-12-30 已实现） | Maven 构建失败时经常要额外 `read` 临时日志头部找首个 `[ERROR]` | 仅在 Pi 原生超限截断时只读拼入首部 4 KiB 预览 + 首个错误锚点 + 尾部主输出，短输出零改动 |
@@ -208,6 +215,6 @@
 1. **统一目录归属**：所有 Pi 自研扩展源码统一放在 `F:\ai-project\my-pi-extentions\extensions\<name>\`；所有相关文档统一放在 `F:\ai-project\my-pi-extentions\docs\`，不散落到临时目录或其他业务仓库。
 2. **文档分层原则**：
    - 总维护日志仅保留 [maintenance-log.md](maintenance-log.md) 一份；每次配置改动、扩展发布或根因修复完成后，在“二、更新记录日志”顶部追加记录，并同步刷新基线与待优化问题。
-   - 单个扩展的详细架构与契约设计按 `docs/<extension>-design.md` 归档（当前：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[context-trim-design.md](context-trim-design.md)、[pi-bot-design.md](pi-bot-design.md)）；跨扩展共用的治理规则归档于 [governance-design.md](governance-design.md)，新增共享模块须同时补充其静态边界检查。
+   - 单个扩展的详细架构与契约设计按 `docs/<extension>-design.md` 归档（当前：[shell-guard-design.md](shell-guard-design.md)、[mini-subagent-design.md](mini-subagent-design.md)、[context-trim-design.md](context-trim-design.md)、[file-outline-design.md](file-outline-design.md)、[pi-bot-design.md](pi-bot-design.md)）；跨扩展共用的治理规则归档于 [governance-design.md](governance-design.md)，新增共享模块须同时补充其静态边界检查。
 3. **同步根 README**：新增扩展或变更扩展对外能力、限制与文档入口时，同步更新仓库根 [README.md](../README.md)。
 4. **事实与边界纪律**：严格区分“已落盘实测结果”、“待自然观察项”和“规划中项”；文档中不写入任何 API Key、Token、数据库密码或私有订阅地址。

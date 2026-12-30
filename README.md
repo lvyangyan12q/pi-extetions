@@ -12,13 +12,15 @@ extensions/
 │  └─ pi/               # Pi SDK 薄适配层（governance 注册表 / prompt-section / capabilities），仅类型引用 SDK
 ├─ shell-guard/          # Shell 扫盘保护、分层超时与后台 Bash 托管
 ├─ mini-subagent/        # 进程内轻量异步子 Agent（4 工具 + /agents + worktree）
-├─ context-trim/         # 早期大工具输出的按批微压缩（context 钩子 + /context-trim，不改磁盘日志）
+├─ context-trim/         # 早期大工具输出的按批微压缩 + /context 按需分布查看器（不改磁盘日志）
+├─ file-outline/         # 单文件结构大纲定位（只读单工具 file_outline、零依赖、输出 <= 3 KB）
 └─ pi-bot/               # 基于 herdr-core (hc) + herdr-app 的多 Bot 联动团队（4 工具 + /bot + 看板）
 docs/
 ├─ governance-design.md  # 三扩展统一治理：依赖契约、轮询/重试熔断、写作用域、只读白名单、诊断格式
 ├─ shell-guard-design.md
 ├─ mini-subagent-design.md
 ├─ context-trim-design.md
+├─ file-outline-design.md
 ├─ pi-bot-design.md
 └─ maintenance-log.md    # 总维护日志、当前基线与后续优化清单
 ```
@@ -33,7 +35,7 @@ docs/
 | [mini-subagent](extensions/mini-subagent/) | 已实现 | [mini-subagent-design.md](docs/mini-subagent-design.md) | 进程内轻量异步子 Agent（4 工具 + `/agents` + 进度 Widget/`/agents view` 实时查看器 + `git worktree` 隔离、运行中静音与回执按次消费，替代 `pi-subagents`） |
 | [pi-bot](extensions/pi-bot/) | Phase 1–3 已实现 | [pi-bot-design.md](docs/pi-bot-design.md) | 基于 `herdr-core` (`hc`) + `herdr-app` 独立 Space 的多 Bot 联动扩展（4 工具 + `/bot`、分片信箱与任务 DAG、6 Bot 护栏、Profile/MEMORY、`git worktree` 隔离与回收、`dashboard.ts` 单团队与 `--all` 全局 `bot:hub` 看板、历史团队只读查看/安全清理、Bot 脱敏日志与原地重启恢复） |
 | [context-trim](extensions/context-trim/) | 已实现 | [context-trim-design.md](docs/context-trim-design.md) | 早期大工具输出轻量微压缩 + `/context` 按需上下文分布查看器（以真实 provider `usage` 为锚点，零每轮开销、零新增模型工具、不改磁盘日志） |
-| `file-outline` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 单文件结构大纲定位（只读单工具、零 npm 依赖、单次输出 <= 3 KB） |
+| [file-outline](extensions/file-outline/) | 已实现 | [file-outline-design.md](docs/file-outline-design.md) | 单文件结构大纲定位（Java/Kotlin、TS/JS、Python、Go、Rust、SQL、OpenAPI、YAML/JSON、Markdown、XML/MyBatis/POM 行号目录，只读单工具 `file_outline`、零 npm 依赖、输出 <= 3 KB UTF-8） |
 | `pi-changes` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 本轮变更追踪、Diff、检查点与选择性恢复 |
 | `pi-permissions` | 规划中（P1） | [maintenance-log.md](docs/maintenance-log.md) | 统一权限模式与执行边界 |
 | `pi-ask-user` | 规划中（P2） | [maintenance-log.md](docs/maintenance-log.md) | 结构化用户提问工具 |
@@ -50,6 +52,7 @@ docs/
     "F:/ai-project/my-pi-extentions/extensions/shell-guard/index.ts",
     "F:/ai-project/my-pi-extentions/extensions/mini-subagent/index.ts",
     "F:/ai-project/my-pi-extentions/extensions/context-trim/index.ts",
+    "F:/ai-project/my-pi-extentions/extensions/file-outline/index.ts",
     "F:/ai-project/my-pi-extentions/extensions/pi-bot/index.ts"
   ]
 }
@@ -123,6 +126,16 @@ Pi 原生按 `contextWindow - reserveTokens` 触发全量摘要压缩（如本�
 
 ---
 
+## `file-outline` 能力
+
+单文件只读结构大纲定位（替代阅读大文件时反复翻页 `read`，零外部 npm 依赖、零常驻进程、与 `shell-guard` 零耦合）：
+
+- **单工具 `file_outline`（Schema < 700 B）**：输入 `path`（可选 `offset`/`limit`/`max_depth`/`kind`），返回带精确行号区间（`Lstart-Lend`）的结构目录，单次输出严格控制在 **<= 3 KB UTF-8**。
+- **多语言与业务文件覆盖**：Java/Kotlin（含 Spring `@RestController`/`@RequestMapping`/`@GetMapping` 等路由与嵌套类）、TS/JS、Python、Go、Rust、SQL（`CREATE`/`ALTER`）、OpenAPI YAML/JSON（路径/方法/summary/schemas）、通用 YAML/JSON（仅键名不露配置值）、Markdown（跳过围栏代码块的章节起止行）、XML（MyBatis `*Mapper.xml` 与 Maven `pom.xml`）。
+- **安全边界**：拒绝目录、缺失文件、二进制（含 NUL 字节）与超 2 MiB 文件；支持超限时 `offset` 分页与 `max_depth=0` 仅看顶层。
+
+---
+
 ## `pi-bot` 能力
 
 基于 **`herdr-core` (`hc` >= 0.1.23) + `herdr-app` (>= 0.1.21)** 的多 Bot 常驻终端团队扩展（不兼容旧版 0.9.x TUI `herdr`）：
@@ -187,7 +200,7 @@ npm test
 node --test extensions/pi-bot/__tests__/manager.test.ts
 ```
 
-当前共 **19 个测试文件、271 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
+当前共 **20 个测试文件、276 项离线测试**（零外部 npm 依赖；Pi 扩展运行时使用 Pi 提供的 SDK 和 TypeScript 加载能力；`pi-bot/dashboard.ts` 为独立 Node v24 原生 TS 进程，不依赖 `typebox` 或 Pi SDK）：
 
 | 扩展 | 测试文件 | 用例数 | 覆盖重点 |
 |---|---|---:|---|
@@ -203,6 +216,7 @@ node --test extensions/pi-bot/__tests__/manager.test.ts
 | `mini-subagent` | [runtime.test.ts](extensions/mini-subagent/__tests__/runtime.test.ts) | 10 | 护栏来源校验、白名单设置、隔离运行时、子会话 FFF 与离线冷加载、真实 `AgentSession` 撞 `max_turns` abort 后原地续跑与运行中调限（本地 OpenAI 兼容桩，无外部 API） |
 | `mini-subagent` | [worktree.test.ts](extensions/mini-subagent/__tests__/worktree.test.ts) | 4 | detached worktree 创建、子目录映射、干净自动回收与脏树保留 |
 | `context-trim` | [context-trim.test.ts](extensions/context-trim/__tests__/context-trim.test.ts) | 11 | 前缀缓存稳定性、保护窗口/最小字节/双触发、最小批间隔冷却合并与 128 KiB 紧急通道、`reset` 保留原文不回冻、`session_tree` 清态、节省字节扣除完整占位、`isError` 更大预算、UTF-8/图片/无 ID 哈希指纹、`session_compact` 提醒、`/context-trim` 全子命令、`/context` 真实 provider usage 校准分布/缓存命中率/脱敏 Top-10/TUI 覆盖层与降级、四扩展离线冷加载 0 报错 |
+| `file-outline` | [file-outline.test.ts](extensions/file-outline/__tests__/file-outline.test.ts) | 5 | Java/Spring 路由与嵌套类、TS/JS/Python/Go/Rust、SQL/OpenAPI/通用 YAML 不漏配置值/Markdown 跳过代码围栏/MyBatis XML、严格 <= 3 KB UTF-8 上限与分页/深度/类别过滤及二进制/超限拒绝、Pi 离线冷加载 0 报错与极简 Schema |
 | `pi-bot` | [store.test.ts](extensions/pi-bot/__tests__/store.test.ts) | 30 | 分片存储、Windows 文件锁与 `.reclaim.lock`、`.send.lock`、防循环三重守卫、8 KB 分页、Profile/MEMORY、裁剪保护 |
 | `pi-bot` | [hc-client.test.ts](extensions/pi-bot/__tests__/hc-client.test.ts) | 14 | `hc` 门控、退出码映射、`status` 归一化、`--force` 禁令、`spawnEvents` NDJSON 流 |
 | `pi-bot` | [herdr-app-client.test.ts](extensions/pi-bot/__tests__/herdr-app-client.test.ts) | 6 | 版本门控、原始 argv 构造、窗口不可用降级与参数错误区分 |

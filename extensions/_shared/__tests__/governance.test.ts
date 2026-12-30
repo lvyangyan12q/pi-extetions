@@ -492,7 +492,7 @@ test("_shared/core depends only on Node builtins and itself; _shared/pi imports 
 });
 
 test("extensions never import a sibling extension, and shell-guard's rules stay plugin-agnostic", () => {
-  const names = ["shell-guard", "mini-subagent", "pi-bot", "context-trim"];
+  const names = ["shell-guard", "mini-subagent", "pi-bot", "context-trim", "file-outline"];
   for (const name of names) {
     for (const file of sourceFiles(path.join(extensionsDir, name))) {
       const source = fs.readFileSync(file, "utf8");
