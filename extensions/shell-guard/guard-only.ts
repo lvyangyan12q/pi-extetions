@@ -136,7 +136,9 @@ export function registerShellGuard(
     }
     const commandKey = normalizeCommandKey(shell, input.command);
 
-    let decision = inspectShellCommand(shell, input.command, config, ctx?.cwd);
+    const managed = input.background === true || input.yield_time_ms != null;
+    const immediate = options.includeBackgroundPolicy === true && managed && (input.yield_time_ms ?? 0) === 0;
+    let decision = inspectShellCommand(shell, input.command, config, ctx?.cwd, immediate);
     if (!probe && config.scopeGuard.mode !== "off") {
       const retry = retries.check(commandKey);
       if (retry.blocked) decision = buildRetryBreakBlock(retry);
@@ -167,7 +169,6 @@ export function registerShellGuard(
       Number.isFinite(input.timeout) &&
       input.timeout > 0;
     if (!hasValidTimeout) {
-      const managed = (shell === "bash" || shell === "powershell") && (input.background || input.yield_time_ms != null);
       input.timeout = managed ? config.timeouts.buildSeconds : resolveDefaultTimeout(shell, input.command, config).timeoutSeconds;
     } else if ((input.timeout as number) > config.timeouts.maxSeconds) {
       input.timeout = config.timeouts.maxSeconds;
@@ -183,14 +184,16 @@ export function registerShellGuard(
 
   pi.on("tool_result", (event, ctx) => {
     if (!getShellKind(event.toolName) || isProbe(event.toolCallId)) return;
-    let nextContent = enhanceTruncatedShellOutput(event.content, event.details);
+    const enhanced = enhanceTruncatedShellOutput(event.content, event.details);
+    let nextContent = enhanced?.content;
     const call = inFlight.get(event.toolCallId);
     if (call) {
       inFlight.delete(event.toolCallId);
-      const text = resultText(nextContent ?? event.content, event.details);
+      const text = resultText(event.content, event.details);
       const timedOut = TIMED_OUT_PATTERN.test(text);
       if (event.isError) {
-        governance(ctx).retries.recordFailure(call.commandKey, extractErrorSignature(text), {
+        const evidence = enhanced ? enhanced.scanned + "\n" + text : text;
+        governance(ctx).retries.recordFailure(call.commandKey, extractErrorSignature(evidence), {
           durationMs: Date.now() - call.startedAt,
           timedOut,
         });

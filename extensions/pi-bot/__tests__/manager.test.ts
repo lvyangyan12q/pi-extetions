@@ -612,6 +612,8 @@ test("stop and close_team enforce dual ownership, close managed Space, and retai
 
   // Restore labels; stop succeeds and performs hc kill -> rm.
   terminal.labels = { pi_bot_managed: "true", pi_bot_team: "default", pi_bot_name: "coder" };
+  await assert.rejects(() => f.manager.stopBot({ action: "stop", name: "coder" }), /instance mismatch/);
+  terminal.labels.pi_bot_instance = f.store.readTeam("default")!.bots.coder.instance_id;
   const stopped = await f.manager.stopBot({ action: "stop", name: "coder" });
   assert.equal(stopped.bot?.status, "stopped");
   assert.deepEqual(f.hcMock.state.killed, ["term_bot_1"]);
@@ -2151,7 +2153,7 @@ test("killAndRemoveTerminal tolerates finished on kill and times out without rm 
             address: target,
             state: "live",
             status: "idle",
-            labels: { pi_bot_managed: "true", pi_bot_team: "default", pi_bot_name: "coder" },
+            labels: f.hcMock.state.terminals.get(target).labels,
           }),
           stderr: "",
         }
@@ -2177,7 +2179,7 @@ test("killAndRemoveTerminal tolerates finished on kill and times out without rm 
             address: target,
             state: "finished",
             status: "idle",
-            labels: { pi_bot_managed: "true", pi_bot_team: "default", pi_bot_name: "coder" },
+            labels: f.hcMock.state.terminals.get(target).labels,
           }),
           stderr: "",
         }
@@ -3282,6 +3284,8 @@ test("readBotLogs redacts multi-line heredoc secrets and inspectBotDiff/summariz
   await f.manager.startBot({ action: "start", name: "coder", mode: "edit", isolation: "worktree", cwd: repo });
   const coderBot = f.store.readTeam("default")!.bots.coder;
   assert.ok(coderBot.worktree_path);
+  assert.ok(coderBot.worktree_identity);
+  assert.equal(f.manager.listTeams().find(t => t.team === "default")?.existing_worktrees, 1);
 
   // Multi-line heredoc in terminal logs must be redacted as a whole block.
   f.hcMock.state.readOutput = "status ok\ncommand: cat <<EOF\nsecret_tok_999\nEOF\nafter";
@@ -3315,6 +3319,9 @@ test("readBotLogs redacts multi-line heredoc secrets and inspectBotDiff/summariz
       lost: { ...cur!.bots.coder, name: "lost", status: "crashed", terminal_id: "term_gone", worktree_path: null },
     },
   }));
+  const orphan = await f.manager.task({ action: "create", title: "Orphan", assignee: "reader", notify_assignee: false });
+  await f.manager.task({ action: "update", task_id: String(orphan.task!.id), status: "in_progress" });
+  f.hcMock.state.terminals.delete(f.store.readTeam("default")!.bots.reader.terminal_id!);
   const teamBefore = JSON.stringify(f.store.readTeam("default"));
   const summary = await f.manager.summarizeTeam();
   assert.equal(summary.artifacts.length, 1);
@@ -3326,6 +3333,7 @@ test("readBotLogs redacts multi-line heredoc secrets and inspectBotDiff/summariz
   assert.equal(diag.healthy, false);
   assert.ok(diag.issues.some((i) => i.code === "bot_crashed"));
   assert.ok(diag.issues.some((i) => i.code === "task_blocked"));
+  assert.equal(diag.issues.find(i => i.code === "task_orphaned")?.fix, "/bot restart reader --team default");
   assert.ok(diag.issues.some((i) => i.code === "worktree_changes"));
   assert.equal(JSON.stringify(f.store.readTeam("default")), teamBefore, "summarizeTeam/diagnoseTeam never mutate team.json");
 
@@ -3543,4 +3551,53 @@ test("unlocked dependency dispatch recovers to blocked when target bot stopped w
   const retried = await f.manager.retryTask(childId);
   assert.equal(retried.ok, true);
   assert.equal(retried.dispatched, true);
+});
+
+test("stale assignment cannot adopt another dispatch or recreate cleared metadata", async t => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "readonly" });
+  await f.manager.startBot({ action: "start", name: "reviewer", mode: "readonly" });
+  const manager = f.manager as any;
+  const dispatch = manager.dispatchTaskAssignment.bind(manager);
+  manager.dispatchTaskAssignment = async (team: string, task: any, target: string) => {
+    await manager.task({ action: "update", task_id: task.id, assignee: "reviewer", notify_assignee: false });
+    return dispatch(team, task, target);
+  };
+  const result = await manager.task({ action: "create", title: "Race", assignee: "coder" });
+  assert.equal(result.delivery, "superseded");
+  assert.equal(result.task.assignee, "reviewer");
+  assert.equal(result.task.pending_dispatch, null);
+  assert.equal(f.store.listAllMessages("default").length, 0);
+});
+
+test("late wake cannot overwrite a completed task or a replacement bot", async t => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "readonly" });
+  const manager = f.manager as any;
+  manager.deliverToTarget = async (team: string, target: string, message: any) => {
+    await manager.task({ action: "update", task_id: message.task_id, status: "done" });
+    f.store.updateTeam(team, file => ({ ...file!, bots: { ...file!.bots, coder: { ...file!.bots.coder, instance_id: "replacement" } } }));
+    return "woken_idle";
+  };
+  const result = await manager.task({ action: "create", title: "Race", assignee: "coder" });
+  assert.equal(result.task.status, "done");
+  assert.equal(result.delivery, "superseded");
+  assert.equal(f.store.readTeam("default")!.bots.coder.current_task_id, null);
+  assert.ok(!f.hcMock.state.labelCalls.some(call => call.labels.pi_bot_task === result.task.id));
+});
+
+test("definitive dispatch rejection leaves a retryable task, missing instance prevents wake", async t => {
+  const f = await startCoordinatorFixture(t);
+  await f.manager.startBot({ action: "start", name: "coder", mode: "readonly" });
+  const send = f.store.sendMessage.bind(f.store);
+  f.store.sendMessage = () => { throw new PiBotError("blocked", "loop_guard_triggered"); };
+  await assert.rejects(f.manager.task({ action: "create", title: "Rejected", assignee: "coder" }), /blocked/);
+  f.store.sendMessage = send;
+  const [task] = f.store.listTasks("default");
+  assert.equal(task.status, "blocked");
+  assert.equal(task.pending_dispatch, null);
+  const terminal = f.hcMock.state.terminals.get("term_bot_1");
+  delete terminal.labels.pi_bot_instance;
+  await assert.rejects(f.manager.retryTask(task.id), /Ownership check/);
+  assert.equal(f.store.readTask("default", task.id)!.status, "blocked");
 });

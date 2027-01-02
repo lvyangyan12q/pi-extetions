@@ -6,6 +6,9 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CONFIG, loadConfig, MAX_CONFIG_MAX_SECONDS, mergeConfig } from "../config.ts";
+import { extractErrorSignature } from "../../_shared/core/retry-guard.ts";
+import { enhanceTruncatedShellOutput } from "../head-tail.ts";
+import { windowsDescendants } from "../shell-tasks.ts";
 import * as guardOnly from "../guard-only.ts";
 import { registerShellGuard } from "../index.ts";
 import { inspectShellCommand, isBroadRootPath, resolveDefaultTimeout } from "../scope-guard.ts";
@@ -307,4 +310,39 @@ test("scope-guard source files stay plugin-agnostic and guard-only is present in
       assert.ok(!source.includes(forbidden), `${file}: stale reference ${forbidden}`);
     }
   }
+});
+
+test("Windows cleanup rejects a reused root PID and impossible creation order", () => {
+  const entry = (pid: number, parent: number, ms: number) => ({
+    pid, parent, born: String((BigInt(ms) + 11644473600000n) * 10000n),
+  });
+  const rows = [entry(100001, 100000, 12), entry(100002, 100001, 11), entry(100003, 100000, 21)];
+  assert.deepEqual(windowsDescendants(rows, 100000, 10, 20), [rows[0]]);
+  assert.deepEqual(windowsDescendants([...rows, entry(100000, 1, 25)], 100000, 10, 20), []);
+});
+
+test("only immediate managed execution exempts long sleep from the foreground guard", async () => {
+  const run = async (register: any, yield_time_ms: number) => {
+    const [call] = harness(register).handlers.get("tool_call")!;
+    return call({ toolName: "bash", toolCallId: "sleep-test", input: { command: "sleep 60", background: true, yield_time_ms } }, { cwd: process.cwd() });
+  };
+  assert.equal((await run(registerShellGuard, 0))?.block, undefined);
+  assert.equal((await run(registerShellGuard, 100))?.block, true);
+  assert.equal((await run(guardOnly.default, 0))?.block, true);
+});
+
+test("retry evidence excludes presentation labels, protects heredocs and preserves UTF-8 error anchors", t => {
+  assert.doesNotMatch(extractErrorSignature("command: cat <<END\nERROR: private-data\nEND"), /private-data/);
+  const dir = mkdtempSync(join(tmpdir(), "shell-head-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fullOutputPath = join(dir, "output");
+  const signatures = ["alpha", "beta"].map(cause => {
+    const log = "x".repeat(12000) + "\nERROR " + cause + "界";
+    writeFileSync(fullOutputPath, log);
+    const preview = enhanceTruncatedShellOutput([{ type: "text", text: "tail" }],
+      { fullOutputPath, truncation: { truncated: true } })!;
+    assert.match((preview.content[0] as any).text, /ERROR (alpha|beta)界/);
+    return extractErrorSignature(preview.scanned);
+  });
+  assert.notEqual(signatures[0], signatures[1]);
 });

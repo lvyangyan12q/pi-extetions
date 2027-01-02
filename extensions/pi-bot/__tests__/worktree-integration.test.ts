@@ -482,7 +482,7 @@ test("close_team retains a dirty worktree and stop remove_worktree can clean it 
   assert.equal(team.bots.dirty.repo_root, null);
 });
 
-test("worktree hardening accepts ..cache paths, canonicalizes explicit removal, and fails closed on git probe errors", async (t) => {
+test("worktree hardening accepts ..cache paths, refuses redirected explicit removal, and fails closed on git probe errors", async (t) => {
   const repo = createRepo(t);
   const base = makeTempBase(t, "pi-bot-wt-hardening-");
   setEnv(t, "PI_BOT_WT_DIR", base);
@@ -498,7 +498,7 @@ test("worktree hardening accepts ..cache paths, canonicalizes explicit removal, 
   });
   assert.equal(path.basename(cacheWt.child_cwd), "..cache");
 
-  // removeWorktreeExplicit canonicalizes symlink/junction paths via realpathSync.
+  // A redirected removal must never delete another registered worktree.
   const linkPath = `${cacheWt.worktree_path}-link`;
   fs.symlinkSync(
     cacheWt.worktree_path,
@@ -506,8 +506,10 @@ test("worktree hardening accepts ..cache paths, canonicalizes explicit removal, 
     process.platform === "win32" ? "junction" : "dir",
   );
   const removedViaLink = await sharedWorktree.removeWorktreeExplicit(linkPath, repo);
-  assert.equal(removedViaLink.removed, true);
-  assert.equal(fs.existsSync(cacheWt.worktree_path), false);
+  assert.equal(removedViaLink.removed, false);
+  assert.equal(fs.existsSync(cacheWt.worktree_path), true);
+  assert.equal((await sharedWorktree.removeWorktreeExplicit(cacheWt.worktree_path, repo, "old")).removed, false);
+  assert.equal((await sharedWorktree.removeWorktreeExplicit(cacheWt.worktree_path, repo, cacheWt.worktree_identity)).removed, true);
   try {
     fs.unlinkSync(linkPath);
   } catch {

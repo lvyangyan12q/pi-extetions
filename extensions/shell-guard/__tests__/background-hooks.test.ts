@@ -251,7 +251,7 @@ test("validates managed cwd and exposes Pi session environment to background com
   await h.fire("session_start");
 
   const envCheck = await h.execute("bash", {
-    command: `node -e "console.log([process.env.PI_PROVIDER,process.env.PI_MODEL,process.env.PI_REASONING_LEVEL,process.env.PATH].join('|'))"`,
+    command: `node -e "console.log([process.env.PI_PROVIDER,process.env.PI_MODEL,process.env.PI_REASONING_LEVEL,process.env.PATH.split(require('path').delimiter).find(p=>p.toLowerCase()===require('path').join(require('os').homedir(),'.pi','agent','bin').toLowerCase())].join('|'))"`,
     yield_time_ms: 3000,
   });
   assert.equal(envCheck.structuredContent.status, "completed");

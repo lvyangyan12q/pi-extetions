@@ -290,7 +290,9 @@ test("optional FFF load or bind failures degrade to required guards with native 
     const fakeAgentDir = tempDir(t);
     const fakeFff = path.join(fakeAgentDir, "npm/node_modules/@ff-labs/pi-fff/src/index.ts");
     fs.mkdirSync(path.dirname(fakeFff), { recursive: true });
-    fs.writeFileSync(fakeFff, fixture.source);
+    const marker = path.join(fakeAgentDir, "shutdown.txt");
+    const withShutdown = fixture.source.replace("function fake(pi) {", "function fake(pi) { pi.on('session_shutdown', async () => (await import('node:fs')).writeFileSync(" + JSON.stringify(marker) + ", 'closed'));");
+    fs.writeFileSync(fakeFff, withShutdown);
     try {
       fs.linkSync(realModels, path.join(fakeAgentDir, "models.json"));
       fs.linkSync(realAuth, path.join(fakeAgentDir, "auth.json"));
@@ -313,6 +315,7 @@ test("optional FFF load or bind failures degrade to required guards with native 
       assert.deepEqual(child.session.getActiveToolNames().sort(), expected.slice().sort(), fixture.label);
       assert.deepEqual(child.session.getCallableToolNames().sort(), expected.slice().sort(), fixture.label);
       assert.deepEqual(child.loader.getExtensions().errors, [], fixture.label);
+      if (fixture.label === "bind") assert.equal(fs.readFileSync(marker, "utf8"), "closed");
       assert.equal(child.session.getActiveToolNames().includes("fffind"), false, fixture.label);
       const blocked = await child.session.extensionRunner.emitToolCall({
         type: "tool_call",
@@ -540,4 +543,19 @@ test("a real child session survives a max_turns abort and continues in place; a 
   await manager.close({ agent_id: "all" }, "full");
   assert.deepEqual(disposed, [true, true]);
   assert.deepEqual((await manager.status({})).agents.map((agent) => agent.status), ["closed", "closed"]);
+});
+
+test("live cleanup waits for abort beyond the fallback step timeout", async () => {
+  let release!: () => void;
+  const events: string[] = [];
+  const cleanup = disposeSessionSafely({
+    abort: () => new Promise<void>(resolve => { release = resolve; }),
+    extensionRunner: { emit: () => events.push("shutdown") },
+    dispose: () => events.push("dispose"),
+  } as any, undefined, 5, true);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.deepEqual(events, []);
+  release();
+  assert.deepEqual(await cleanup, []);
+  assert.deepEqual(events, ["shutdown", "dispose"]);
 });

@@ -3,7 +3,7 @@
 import { redact } from "../_shared/core/diagnostics.ts";
 import { clipDisplayWidth, normalizeTerminalKey, stripControlSequences, TERMINAL_KEYS } from "../_shared/core/display.ts";
 import { utf8ByteLength } from "../_shared/core/utf8.ts";
-import { formatBytes, formatFreezeNotice, type ContextTrimmer, type ContextTrimStatus, type InspectedToolResult } from "./trimmer.ts";
+import { formatBytes, formatFreezeNotice, IMAGE_WEIGHT_BYTES, type ContextTrimmer, type ContextTrimStatus, type InspectedToolResult } from "./trimmer.ts";
 
 export type ColorKind = "accent" | "dim" | "error" | "muted" | "success" | "text" | "warning";
 export type Colorize = (kind: ColorKind, text: string) => string;
@@ -27,7 +27,7 @@ export interface ContextSnapshotInput {
   contextUsage?: ContextUsageInput;
   modelLabel?: string;
   /** Compaction reserveTokens for the active model (trigger = contextWindow - reserveTokens). */
-  reserveTokens?: number;
+  reserveTokens?: number | null;
   trimmer: ContextTrimmer;
 }
 
@@ -102,7 +102,7 @@ function contentBytes(content: unknown): number {
     if (typed.type === "text" && typeof typed.text === "string") total += utf8ByteLength(typed.text);
     else if (typed.type === "thinking" && typeof typed.thinking === "string") total += utf8ByteLength(typed.thinking);
     else if (typed.type === "toolCall") total += utf8ByteLength(String(typed.name ?? "")) + safeJsonBytes(typed.arguments);
-    else if (typed.type === "image") total += 1024; // non-text image placeholder weight
+    else if (typed.type === "image") total += IMAGE_WEIGHT_BYTES;
     else total += safeJsonBytes(block);
   }
   return total;
@@ -150,18 +150,22 @@ export function extractAssistantUsage(message: unknown): CacheStats | null {
  * from `message_end` and `ctx.model.contextWindow` (zero branch scan, zero array iteration,
  * zero `ctx.getContextUsage()` call). Returns undefined when no valid usage exists.
  */
+function compactionTrigger(window: number, reserveTokens?: number | null): number | null {
+  return window > 0 && typeof reserveTokens === "number" && reserveTokens >= 0
+    ? Math.max(0, window - reserveTokens)
+    : null;
+}
+
 export function formatUsageStatus(
   usage: CacheStats | null | undefined,
   contextWindow?: number,
-  reserveTokens?: number,
+  reserveTokens?: number | null,
 ): string | undefined {
   const tokens = usage?.totalTokens ?? null;
   if (tokens === null || !Number.isFinite(tokens) || tokens <= 0) return undefined;
   const window = typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 0;
-  const trigger = window > 0 && typeof reserveTokens === "number" && reserveTokens > 0
-    ? Math.max(0, window - reserveTokens)
-    : window;
-  const denom = trigger > 0 ? `/${formatTokens(trigger)}` : "";
+  const trigger = compactionTrigger(window, reserveTokens);
+  const denom = trigger !== null ? `/${formatTokens(trigger)}` : "";
   const ch = usage && usage.cacheHitPercent !== null ? ` · CH ${usage.cacheHitPercent.toFixed(0)}%` : "";
   return `ctx ${formatTokens(tokens)}${denom}${ch}`;
 }
@@ -191,13 +195,16 @@ export function analyzeContext(input: ContextSnapshotInput): ContextBreakdown {
   let toolResultCount = 0;
 
   let lastCache: CacheStats | null = null;
-  let lastUsageIndex = -1;
+  let trailingMessages = 0;
 
   for (let index = 0; index < messages.length; index++) {
     const msg = messages[index];
     if (!msg || typeof msg !== "object") continue;
     const typed = msg as Record<string, unknown>;
     const role = String(typed.role ?? "");
+    // Pi supplies the system prompt separately and excludes !! commands from convertToLlm().
+    if (role === "system" || (role === "bashExecution" && typed.excludeFromContext)) continue;
+    trailingMessages++;
     if (role === "toolResult") {
       const info = inspectedByMsgIndex.get(index);
       const raw = info ? info.rawBytes : contentBytes(typed.content);
@@ -214,10 +221,11 @@ export function analyzeContext(input: ContextSnapshotInput): ContextBreakdown {
     } else if (role === "assistant") {
       assistantBytes += contentBytes(typed.content);
       assistantCount++;
-      const usage = extractUsage(msg);
+      // Pi explicitly returns null after compaction until a new assistant usage exists.
+      const usage = input.contextUsage?.tokens === null ? null : extractUsage(msg);
       if (usage) {
         lastCache = usage;
-        lastUsageIndex = index;
+        trailingMessages = 0;
       }
     } else {
       userBytes += contentBytes(typed.content ?? typed);
@@ -225,7 +233,6 @@ export function analyzeContext(input: ContextSnapshotInput): ContextBreakdown {
     }
   }
 
-  const trailingMessages = lastUsageIndex >= 0 ? Math.max(0, messages.length - 1 - lastUsageIndex) : messages.length;
   const reportedTokens = input.contextUsage?.tokens ?? null;
   const contextWindow = input.contextUsage?.contextWindow ?? 0;
 
@@ -234,9 +241,9 @@ export function analyzeContext(input: ContextSnapshotInput): ContextBreakdown {
   if (reportedTokens !== null && reportedTokens > 0) {
     anchorTokens = Math.round(reportedTokens);
     usageSource = lastCache ? (trailingMessages === 0 ? "provider" : "provider+est") : "estimated";
-  } else if (lastCache) {
+  } else if (lastCache && trailingMessages === 0) {
     anchorTokens = Math.round(lastCache.totalTokens);
-    usageSource = trailingMessages === 0 ? "provider" : "provider+est";
+    usageSource = "provider";
   }
 
   const totalRawBytes = systemBytes + toolSchemaBytes + summaryBytes + userBytes + assistantBytes + rawToolResultBytes;
@@ -289,8 +296,8 @@ export function analyzeContext(input: ContextSnapshotInput): ContextBreakdown {
     .sort((a, b) => b.effectiveBytes - a.effectiveBytes || b.rawBytes - a.rawBytes)
     .slice(0, 10);
 
-  const reserveTokens = typeof input.reserveTokens === "number" && input.reserveTokens > 0 ? input.reserveTokens : null;
-  const compactionTriggerTokens = contextWindow > 0 && reserveTokens !== null ? Math.max(0, contextWindow - reserveTokens) : null;
+  const reserveTokens = input.reserveTokens ?? null;
+  const compactionTriggerTokens = compactionTrigger(contextWindow, reserveTokens);
   const percentOfWindow = contextWindow > 0 && anchorTokens !== null ? (anchorTokens / contextWindow) * 100 : (input.contextUsage?.percent ?? null);
   const headroomToCompaction = compactionTriggerTokens !== null && anchorTokens !== null ? compactionTriggerTokens - anchorTokens : null;
 
@@ -336,6 +343,7 @@ function stateBadge(state: InspectedToolResult["state"]): string {
     case "pending": return "待触发";
     case "ignored": return "保留原文";
     case "small": return "小输出";
+    case "paused": return "已暂停";
   }
 }
 

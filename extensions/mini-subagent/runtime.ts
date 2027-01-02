@@ -325,14 +325,18 @@ function boundedStep<T>(promise: Promise<T>, label: string, timeoutMs = CLEANUP_
 
 export async function disposeSessionSafely(
   session: AgentSession,
-  modelRuntime: ModelRuntime,
+  modelRuntime?: ModelRuntime,
   stepTimeoutMs = CLEANUP_STEP_TIMEOUT_MS,
+  waitForAbort = false,
 ): Promise<string[]> {
   const errors: string[] = [];
   try {
-    await boundedStep(Promise.resolve().then(() => session.abort()), "abort", stepTimeoutMs);
+    // Live children still own an edit slot and possibly a worktree until the SDK reaches idle.
+    if (waitForAbort) await session.abort();
+    else await boundedStep(Promise.resolve().then(() => session.abort()), "abort", stepTimeoutMs);
   } catch (error) {
     errors.push(`abort failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (waitForAbort) await session.waitForIdle();
   }
   try {
     await boundedStep(Promise.resolve().then(() => session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" })), "session_shutdown", stepTimeoutMs);
@@ -344,6 +348,7 @@ export async function disposeSessionSafely(
   } catch (error) {
     errors.push(`dispose failed: ${error instanceof Error ? error.message : String(error)}`);
   }
+  if (!modelRuntime) return errors;
   try {
     await boundedStep(Promise.resolve().then(() => modelRuntime.dispose()), "model runtime dispose", stepTimeoutMs);
   } catch (error) {
@@ -437,13 +442,8 @@ export async function createChildRuntime(options: CreateChildRuntimeOptions): Pr
         }
         return { session: createdSession, loader };
       } catch (error) {
-        if (createdSession) {
-          try {
-            await createdSession.dispose();
-          } catch {
-            // Best effort; the required guards or fallback path report the real failure.
-          }
-        }
+        // The fallback session reuses the model runtime, but must not inherit live extension resources.
+        if (createdSession) await disposeSessionSafely(createdSession);
         throw error;
       }
     };
@@ -529,6 +529,6 @@ export async function createChildRuntime(options: CreateChildRuntimeOptions): Pr
 
 export async function cleanupChildRuntime(child: ChildRuntime): Promise<string[]> {
   if (child.cleanupPromise) return child.cleanupPromise;
-  child.cleanupPromise = disposeSessionSafely(child.session, child.modelRuntime);
+  child.cleanupPromise = disposeSessionSafely(child.session, child.modelRuntime, CLEANUP_STEP_TIMEOUT_MS, true);
   return child.cleanupPromise;
 }

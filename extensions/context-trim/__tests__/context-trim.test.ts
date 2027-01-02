@@ -544,6 +544,13 @@ test("/context command opens interactive overlay with t-key trim-now and falls b
   assert.match(notices.at(-1)!.text, /Context View · magpie\/zai\/glm-5\.4/);
   assert.equal(getContextUsageCalls, 2);
 
+  const activeTools = pi.getActiveTools;
+  pi.getActiveTools = () => [];
+  await commands.get("context").handler("", baseCtx);
+  assert.doesNotMatch(notices.at(-1)!.text, /Active Tool Schemas/);
+  pi.getActiveTools = activeTools;
+  assert.equal(getContextUsageCalls, 3);
+
   // Strictly O(1) usage status bar formatter & message_end/agent_end lifecycle (zero getContextUsage & zero array scan).
   const extracted = extractAssistantUsage({
     role: "assistant",
@@ -565,7 +572,15 @@ test("/context command opens interactive overlay with t-key trim-now and falls b
   );
   handlers.get("agent_end")({ messages: throwingMessages }, baseCtx);
   assert.equal(statusSlots.get("context-view"), "ctx 100.5k/280.0k · CH 90%");
-  assert.equal(getContextUsageCalls, 2, "agent_end must never call ctx.getContextUsage()");
+  assert.equal(getContextUsageCalls, 3, "agent_end must never call ctx.getContextUsage()");
+
+  const settings = pi.getSettings;
+  for (const [compaction, denominator] of [[{}, "/983.6k"], [{ enabled: false }, ""], [{ reserveTokens: 0 }, "/1.00M"]]) {
+    pi.getSettings = () => ({ compaction });
+    handlers.get("agent_end")({ messages: throwingMessages }, baseCtx);
+    assert.equal(statusSlots.get("context-view"), "ctx 100.5k" + denominator + " · CH 90%");
+  }
+  pi.getSettings = settings;
 
   // Next turn without valid usage (e.g. aborted) clears stale footer instead of showing previous turn's usage.
   handlers.get("agent_start")({}, baseCtx);
@@ -590,7 +605,7 @@ test("/context command opens interactive overlay with t-key trim-now and falls b
   assert.equal(statusSlots.get("context-view"), "ctx 100.5k/280.0k · CH 90%");
   handlers.get("session_compact")({ fromExtension: false, preparation: {} }, baseCtx);
   assert.equal(statusSlots.get("context-view"), undefined);
-  assert.equal(getContextUsageCalls, 2, "session_tree/session_compact/agent_end never call getContextUsage()");
+  assert.equal(getContextUsageCalls, 3, "session_tree/session_compact/agent_end never call getContextUsage()");
 
   // With ui.custom: interactive overlay supports scrolling, t (trim now), and Esc/q close.
   let closed = false;
@@ -640,4 +655,32 @@ test("/context command opens interactive overlay with t-key trim-now and falls b
   const comp = createContextViewerComponent({ loadReport: () => analyzeContext({ messages, trimmer: new ContextTrimmer() }), height: 12 });
   assert.equal(comp.render(40).length, 12);
   comp.dispose();
+});
+
+test("post-compaction estimates discard stale usage and count only visible messages and image weights", () => {
+  const trimmer = new ContextTrimmer();
+  const analysis = analyzeContext({
+    messages: [
+      { role: "system", content: "duplicate" }, { role: "bashExecution", excludeFromContext: true, output: "hidden" },
+      { ...assistant(), usage: { input: 1000, cacheRead: 5000, output: 1, totalTokens: 6001 } },
+      { role: "toolResult", toolName: "read", content: [{ type: "image", data: "x" }] },
+    ],
+    contextUsage: { tokens: null, contextWindow: 10000, percent: null },
+    reserveTokens: 0, trimmer,
+  });
+  assert.equal(analysis.cache, null);
+  assert.equal(analysis.usageSource, "estimated");
+  assert.equal(analysis.compactionTriggerTokens, 10000);
+  assert.equal(analysis.categories.find(c => c.id === "user")?.count, 0);
+  assert.equal(analysis.categories.find(c => c.id === "tool_results")?.rawBytes, 1024);
+  const messages = transcript(9);
+  trimmer.trim(messages);
+  assert.equal(trimmer.status().stats.pendingCount, 1);
+  trimmer.freezePending();
+  assert.equal(trimmer.status().stats.pendingCount, 0);
+  trimmer.trim(messages);
+  trimmer.setEnabled(false);
+  assert.equal(trimmer.inspectEntries(messages)[0].state, "paused");
+  trimmer.reset();
+  assert.equal(trimmer.status().stats.savedBytes, 0);
 });

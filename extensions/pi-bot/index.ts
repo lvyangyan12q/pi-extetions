@@ -679,7 +679,7 @@ export default function piBotExtension(
                     entry.crashed_bots > 0 ? `crashed=${entry.crashed_bots}` : "",
                     entry.total_tasks > 0 ? `tasks=${entry.open_tasks}/${entry.total_tasks}` : "",
                     entry.blocked_tasks > 0 ? `blocked=${entry.blocked_tasks}` : "",
-                    entry.dirty_worktrees > 0 ? `dirty_wt=${entry.dirty_worktrees}` : "",
+                    entry.existing_worktrees > 0 ? `wt=${entry.existing_worktrees}` : "",
                     `space=${entry.space_id ?? "-"}`,
                     `cwd=${entry.cwd}`,
                   ].filter(Boolean).join(" ");

@@ -251,3 +251,9 @@ F:\ai-project\my-pi-extentions\extensions\mini-subagent\
 1. ~~先按上述方案完成实现与全套离线测试~~（已完成：`npm test` 59/59 离线测试通过，覆盖状态机、SDK 运行时隔离与 worktree 边界）。
 2. ~~接入本机 Pi 验证加载与护栏~~（已完成：已在 `~/.pi/agent/settings.json` 逐条注册 `extensions/shell-guard/index.ts` 与 `extensions/mini-subagent/index.ts`，Pi v1.12.0 加载 0 报错）。
 3. ~~禁用/卸载 `npm:pi-subagents` 并同步文档~~（已完成：已卸载 `npm:pi-subagents` 并清理残留目录，状态已同步至 [maintenance-log.md](maintenance-log.md) 和 [README.md](../README.md)）。
+
+## 2027-01-02 审计修订
+
+运行过的子会话等待 SDK abort 完成才释放写槽和清理工作树。关闭宽限期结束后仍未退出的会话保持 closing，shutdown 也会等待。FFF 绑定失败时，回退前先通知旧会话 session_shutdown 并释放会话，保留共用模型运行时。状态错误、日志和差异摘要在输出前脱敏。
+
+与 pi-bot 共用的工作树在创建时记录目录身份（设备、文件编号、创建时间）。自动和显式清理在删除前复核身份并拒绝重定向路径。旧记录只能从清理开始时核验目录。自动清理还要求 Git 明确确认 detached。再次普通关闭会重试安全清理，强制删除仍需当次显式指定。

@@ -349,3 +349,20 @@ test("extension registers single read-only file_outline tool with tiny schema an
   assert.equal(result.structuredContent.language, "typescript");
   assert.equal(result.structuredContent.total_symbols, 1);
 });
+
+test("YAML scalar bodies never expose credentials as keys", () => {
+  const text = "credentials: |2-\n  user123:demo_password@server\nlist:\n  - >+ # folded\n    secret123:api\ncert: &pem !!str |\n  private:token\nlast: ok";
+  assert.deepEqual(extractOutlineSymbols(text, "yaml").map(s => s.name), ["credentials", "list", "cert", "last"]);
+});
+
+test("declaration ranges skip parameter defaults and object return types", () => {
+  const java = extractOutlineSymbols("public interface A\n{\n User get(Long id);\n void save(User u);\n default int size() { return 1; }\n}", "java");
+  assert.deepEqual(java.map(s => s.name), ["A", "get", "save", "size"]);
+  const ts = extractOutlineSymbols("class A {\n get(x = {}): { id: string } {\n return {id:'x'};\n }\n}", "typescript");
+  assert.equal(ts[1].endLine, 4);
+});
+
+test("OpenAPI JSON endpoint details survive braces inside strings", () => {
+  const text = JSON.stringify({ paths: { "/a": { get: { summary: "a }", operationId: "getA" } } } }, null, 2);
+  assert.equal(extractOutlineSymbols(text, "openapi").find(s => s.kind === "endpoint")?.detail, "a } · getA");
+});

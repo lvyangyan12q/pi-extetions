@@ -585,6 +585,9 @@ test("close keeps closing until cleanup settles, preserves retained worktrees, r
   assert.equal(retained.status, "closed");
   assert.equal(retained.worktree_removed, false);
   assert.equal(retained.worktree_retained_reason, "dirty");
+  await retainHarness.manager.close({ agent_id: retainedAgent.agent_id });
+  assert.equal(retainHarness.calls.autoCleanup.length, 2);
+  assert.equal(retainHarness.calls.explicitRemove.length, 0);
   const retried = await retainHarness.manager.close({ agent_id: retainedAgent.agent_id, remove_worktree: true });
   assert.equal(retried.worktree_removed, true);
   assert.equal(retainHarness.calls.explicitRemove.length, 1);
@@ -1322,4 +1325,16 @@ test("an explicit mute survives the breaker's re-arm, status marks the receipt i
   await waitFor(async () => (await pausing.manager.status({ agent_id: limited.agent_id })).resumable === true, 2000, "paused");
   await pausing.manager.send({ agent_id: limited.agent_id, max_turns: 2 });
   await waitFor(() => pausing.sessions[0].prompts.length === 2, 2000, "resumed in place");
+});
+
+test("status and log scrub startup, tool and cleanup errors", async t => {
+  const h = createHarness({ cleanupWorktreeAuto: async () => { throw new Error("token=cleanupsecret"); } });
+  t.after(() => h.manager.shutdown());
+  const { agent_id } = h.manager.spawn({ role: "test", prompt: "p", mode: "edit", isolation: "worktree" }, h.parent);
+  await waitFor(() => h.sessions[0]?.prompts.length === 1);
+  h.sessions[0].emit({ type: "tool_execution_start", toolName: "bash token=logsecret" });
+  h.sessions[0].fail(new Error("token=promptsecret"));
+  await waitFor(async () => (await h.manager.status({ agent_id })).status === "failed");
+  assert.doesNotMatch(JSON.stringify(await h.manager.status({ agent_id, include_log: true })), /promptsecret|logsecret/);
+  assert.doesNotMatch(JSON.stringify(await h.manager.close({ agent_id })), /cleanupsecret/);
 });

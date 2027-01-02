@@ -1,4 +1,4 @@
-import { redact } from "./diagnostics.ts";
+import { redact, redactMultiline } from "./diagnostics.ts";
 
 export const RETRY_LIMITS = {
   normalThreshold: 3,
@@ -51,7 +51,8 @@ const ERROR_LINE_PATTERN = /\b(?:errors?|exception|fatal|fail(?:ed|ure|s)?|timed
  * replaced by placeholders so the same root cause yields the same signature across runs. Always redacted.
  */
 export function extractErrorSignature(text: unknown): string {
-  const lines = String(text ?? "")
+  // Preserve command continuations and heredoc boundaries until their entire bodies are redacted.
+  const lines = redactMultiline(String(text ?? ""), 0, Number.MAX_SAFE_INTEGER)
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);

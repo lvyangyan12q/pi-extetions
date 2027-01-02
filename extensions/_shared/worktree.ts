@@ -26,6 +26,7 @@ export interface WorktreeInspection extends WorktreeInfo {
 }
 
 export interface CreatedWorktree extends WorktreeInspection {
+  worktree_identity?: string;
   child_cwd: string;
   repo_root: string;
   relative_cwd: string;
@@ -66,7 +67,7 @@ function runGit(cwd: string, args: string[], allowFailure = false): Promise<GitR
       maxBuffer: 20 * 1024 * 1024,
       timeout: 180000,
     }, (error, stdout, stderr) => {
-      const code = error ? (typeof (error as { code?: unknown }).code === "number" ? Number((error as { code: number }).code) : 1) : 0;
+      const code = error ? (typeof (error as { code?: unknown }).code === "number" ? Number((error as { code: number }).code) : -1) : 0;
       if (error && !allowFailure) {
         const detail = String(stderr || stdout || error.message).trim();
         reject(new Error(`git ${args.join(" ")} failed: ${detail}`));
@@ -265,7 +266,7 @@ async function inspectWorktreeInternal(wtPath: string, baseHead?: string): Promi
   const registeredEntry = list.find((entry) => isSamePath(entry.path, realPath));
   const inProgress = await hasInProgressOperation(wtPath);
   const dirty = status.code !== 0 || diff.code !== 0 || statusLines.length > 0;
-  const detached = symbolic.code !== 0;
+  const detached = symbolic.code === 1 && !symbolic.stderr.trim() && registeredEntry?.detached === true;
   const locked = registeredEntry?.locked ?? false;
   const registered = registeredEntry !== undefined;
   return {
@@ -287,9 +288,20 @@ export async function inspectWorktree(worktreePath: string, baseHead?: string): 
   return inspectWorktreeInternal(worktreePath, baseHead);
 }
 
-async function rollbackCreatedWorktree(repoRoot: string, wtPath: string): Promise<void> {
-  if (!fs.existsSync(wtPath) && !(await isRegistered(repoRoot, wtPath))) return;
-  if (await isRegistered(repoRoot, wtPath)) {
+function directoryIdentity(dir: string, expected?: string): string {
+  const stat = fs.lstatSync(dir, { bigint: true });
+  if (!stat.isDirectory() || path.relative(path.resolve(dir), fs.realpathSync(dir)) !== "") {
+    throw new Error("Worktree path was redirected");
+  }
+  const identity = [stat.dev, stat.ino, stat.birthtimeNs].join(":");
+  if (expected !== undefined && identity !== expected) throw new Error("Worktree identity changed");
+  return identity;
+}
+
+async function rollbackCreatedWorktree(repoRoot: string, wtPath: string, identity: string): Promise<void> {
+  const registered = await isRegistered(repoRoot, wtPath);
+  if (!fs.existsSync(wtPath) || directoryIdentity(wtPath) !== identity) return;
+  if (registered) {
     const result = await runGit(repoRoot, ["worktree", "remove", "--force", wtPath], true);
     if (result.code === 0) return;
   }
@@ -307,10 +319,10 @@ export async function createWorktree(options: { cwd: string; envVar?: string }):
   if (!baseHead) throw new Error("Repository HEAD is not available");
   const { id, worktreePath } = await allocateWorktreePath(context.repoRoot, options.envVar ?? WORKTREE_ENV);
 
-  let added = false;
+  let identity: string | undefined;
   try {
     await runGit(context.repoRoot, ["worktree", "add", "--detach", worktreePath, baseHead]);
-    added = true;
+    identity = directoryIdentity(worktreePath);
     const worktreeConfig = await runGit(context.repoRoot, ["config", "--bool", "--get", "extensions.worktreeConfig"], true);
     if (worktreeConfig.code === 0 && worktreeConfig.stdout.trim() === "true") {
       await runGit(worktreePath, ["config", "--worktree", "core.fsmonitor", "false"]);
@@ -331,14 +343,15 @@ export async function createWorktree(options: { cwd: string; envVar?: string }):
     const inspection = await inspectWorktreeInternal(worktreePath, baseHead);
     return {
       ...inspection,
+      worktree_identity: identity,
       child_cwd: childCwd,
       repo_root: context.repoRoot,
       relative_cwd: context.relativeCwd,
       id,
     };
   } catch (error) {
-    if (added) {
-      await rollbackCreatedWorktree(context.repoRoot, worktreePath);
+    if (identity) {
+      await rollbackCreatedWorktree(context.repoRoot, worktreePath, identity);
     } else {
       try {
         if (fs.existsSync(worktreePath)) fs.rmdirSync(worktreePath);
@@ -350,9 +363,16 @@ export async function createWorktree(options: { cwd: string; envVar?: string }):
   }
 }
 
-async function removeRegisteredWorktree(repoRoot: string, wtPath: string, force: boolean): Promise<{ removed: boolean; error?: string }> {
+async function removeRegisteredWorktree(repoRoot: string, wtPath: string, force: boolean, identity?: string): Promise<{ removed: boolean; error?: string }> {
   let lastError = "";
   for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      if (fs.existsSync(wtPath) && directoryIdentity(wtPath) !== identity) {
+        return { removed: false, error: "Worktree identity changed" };
+      }
+    } catch (error) {
+      return { removed: false, error: String(error) };
+    }
     const args = ["worktree", "remove"];
     if (force) args.push("--force");
     args.push(wtPath);
@@ -364,9 +384,10 @@ async function removeRegisteredWorktree(repoRoot: string, wtPath: string, force:
   return { removed: false, error: lastError || "git worktree remove failed" };
 }
 
-export async function cleanupWorktreeAuto(worktreePath: string, baseHead: string): Promise<WorktreeCleanupResult> {
+export async function cleanupWorktreeAuto(worktreePath: string, baseHead: string, identity?: string): Promise<WorktreeCleanupResult> {
   let info: WorktreeInspection;
   try {
+    identity = directoryIdentity(worktreePath, identity);
     info = await inspectWorktreeInternal(worktreePath, baseHead);
   } catch (error) {
     return { removed: false, retained: true, cleanup_error: error instanceof Error ? error.message : String(error) };
@@ -391,15 +412,16 @@ export async function cleanupWorktreeAuto(worktreePath: string, baseHead: string
   } catch (error) {
     return { removed: false, retained: true, cleanup_error: error instanceof Error ? error.message : String(error), info };
   }
-  const result = await removeRegisteredWorktree(repoRoot, worktreePath, false);
+  const result = await removeRegisteredWorktree(repoRoot, worktreePath, false, identity);
   if (!result.removed) return { removed: false, retained: true, cleanup_error: result.error, info };
   return { removed: true, retained: false, info };
 }
 
-export async function removeWorktreeExplicit(worktreePath: string, repoRoot?: string): Promise<WorktreeCleanupResult> {
+export async function removeWorktreeExplicit(worktreePath: string, repoRoot?: string, identity?: string): Promise<WorktreeCleanupResult> {
   let realWorktreePath: string;
   try {
-    realWorktreePath = fs.realpathSync(worktreePath);
+    identity = directoryIdentity(worktreePath, identity);
+    realWorktreePath = path.resolve(worktreePath);
   } catch (error) {
     const missing = error instanceof Error && (error as NodeJS.ErrnoException).code === "ENOENT";
     if (!missing || !repoRoot) {
@@ -440,7 +462,7 @@ export async function removeWorktreeExplicit(worktreePath: string, repoRoot?: st
   if (!registered) {
     return { removed: false, retained: true, cleanup_error: `Worktree is not registered: ${worktreePath}`, info };
   }
-  const result = await removeRegisteredWorktree(root, realWorktreePath, true);
+  const result = await removeRegisteredWorktree(root, realWorktreePath, true, identity);
   if (!result.removed) return { removed: false, retained: true, cleanup_error: result.error, info };
   return { removed: true, retained: false, info };
 }

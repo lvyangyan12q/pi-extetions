@@ -166,6 +166,7 @@ export interface BotRecord {
   cwd: string;
   worktree_path: string | null;
   child_cwd: string | null;
+  worktree_identity?: string;
   base_head: string | null;
   repo_root: string | null;
   managed: boolean;

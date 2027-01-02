@@ -181,18 +181,29 @@ function countBraces(line: string): { open: number; close: number } {
 function findBraceBlockEnd(cleaned: string[], startIndex: number): number | undefined {
   let depth = 0;
   let seenOpen = false;
+  let parens = 0;
+  let returnType = false;
   const maxSearchOpen = Math.min(cleaned.length - 1, startIndex + 5);
   for (let i = startIndex; i < cleaned.length; i++) {
     const line = cleaned[i];
     for (let j = 0; j < line.length; j++) {
       const ch = line[j];
+      if (!seenOpen) {
+        if (ch === "(") parens++;
+        if (ch === ")") parens--;
+        if (parens > 0) continue;
+      }
       if (ch === "{") {
+        if (!seenOpen) returnType = /\)\s*:\s*$/.test(line.slice(0, j));
         depth++;
         seenOpen = true;
       } else if (ch === "}") {
         if (seenOpen) {
           depth--;
-          if (depth === 0) return i + 1;
+          if (depth === 0) {
+            if (!returnType) return i + 1;
+            seenOpen = false;
+          }
         }
       } else if (!seenOpen && ch === ";" && i >= startIndex) {
         return i + 1;
@@ -255,7 +266,7 @@ function parseJava(lines: string[]): OutlineSymbol[] {
         symbols.push({ kind, name, line: i + 1, endLine, depth, detail });
         pendingAnnotations = [];
         const { open } = countBraces(cleanLine);
-        const targetDepth = braceDepth + (open > 0 ? 1 : 0);
+        const targetDepth = braceDepth + 1;
         if (open > 0 || (i + 1 < cleaned.length && cleaned[i + 1].includes("{"))) {
           typeStack.push({ name, braceDepth: Math.max(1, targetDepth) });
         }
@@ -263,13 +274,14 @@ function parseJava(lines: string[]): OutlineSymbol[] {
         // Method, Kotlin fun, or constructor at direct class body depth
         const kotlinFun = /^(?:(?:public|protected|private|internal|override|suspend|inline|open|abstract|final|operator|infix|tailrec)\s+)*fun\s+(?:<[^>]+>\s*)?([\p{L}_$][\p{L}\p{N}_$.]*)\s*\(/u.exec(cleanTrim);
         const javaMethod = !kotlinFun && !cleanTrim.startsWith("@")
-          ? /^(?:(?:public|protected|private|static|final|abstract|synchronized|native|default|strictfp)\s+)*(?:<[^>{;]+>\s+)?(?:[\p{L}\p{N}_$<>\[\].,?\s]+?\s+)?([\p{L}_$][\p{L}\p{N}_$]*)\s*\([^;]*$/u.exec(cleanTrim)
+          ? /^(?:(?:public|protected|private|static|final|abstract|synchronized|native|default|strictfp)\s+)*(?:<[^>{;]+>\s+)?(?:[\p{L}\p{N}_$<>\[\].,?\s]+?\s+)?([\p{L}_$][\p{L}\p{N}_$]*)\s*\(/u.exec(cleanTrim)
           : null;
         const matchedName = kotlinFun ? kotlinFun[1] : javaMethod ? javaMethod[1] : null;
         if (matchedName && !JAVA_CONTROL_KEYWORDS.has(matchedName)) {
           // Confirm it's a declaration (ends with `{`, `)` on this/next line leading to `{` or abstract `;`, not a plain field assignment `=`).
           const beforeParen = cleanTrim.slice(0, cleanTrim.indexOf("("));
-          const looksLikeCallOrAssign = /[=.]/.test(beforeParen) && !kotlinFun;
+          const looksLikeCallOrAssign = !kotlinFun && (beforeParen.includes("=") ||
+            (beforeParen.trim() !== typeStack[typeStack.length - 1].name && !/\s/.test(beforeParen.trim())));
           if (!looksLikeCallOrAssign) {
             const lookahead = cleaned.slice(i, Math.min(cleaned.length, i + 4)).join(" ");
             const hasBodyOrSig = /\{/.test(lookahead) || /\)\s*(?:throws\b[^;{]+)?[;{]/.test(lookahead);
@@ -292,7 +304,7 @@ function parseJava(lines: string[]): OutlineSymbol[] {
 
     const { open, close } = countBraces(cleanLine);
     braceDepth = Math.max(0, braceDepth + open - close);
-    while (typeStack.length > 0 && braceDepth < typeStack[typeStack.length - 1].braceDepth) {
+    while (open + close > 0 && typeStack.length > 0 && braceDepth < typeStack[typeStack.length - 1].braceDepth) {
       typeStack.pop();
     }
   }
@@ -337,7 +349,7 @@ function parseTypeScript(lines: string[]): OutlineSymbol[] {
       }
     } else if (classStack.length > 0 && braceDepth === classStack[classStack.length - 1].braceDepth) {
       const methodMatch = /^(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*([A-Za-z_$#][\w$]*)\s*(?:<[^>]*>)?\s*\(/.exec(cleanTrim);
-      if (methodMatch && !TS_CONTROL_KEYWORDS.has(methodMatch[1]) && !cleanTrim.includes("=")) {
+      if (methodMatch && !TS_CONTROL_KEYWORDS.has(methodMatch[1])) {
         const name = methodMatch[1];
         const endLine = findBraceBlockEnd(cleaned, i);
         symbols.push({ kind: name === "constructor" ? "constructor" : "method", name, line: i + 1, endLine, depth: classStack.length });
@@ -346,7 +358,7 @@ function parseTypeScript(lines: string[]): OutlineSymbol[] {
 
     const { open, close } = countBraces(cleanLine);
     braceDepth = Math.max(0, braceDepth + open - close);
-    while (classStack.length > 0 && braceDepth < classStack[classStack.length - 1].braceDepth) {
+    while (open + close > 0 && classStack.length > 0 && braceDepth < classStack[classStack.length - 1].braceDepth) {
       classStack.pop();
     }
   }
@@ -605,6 +617,21 @@ function parseOpenApiYaml(lines: string[]): OutlineSymbol[] {
   return symbols;
 }
 
+// Keep source line numbers, but never interpret a literal or folded value as keys.
+function withoutYamlScalars(lines: string[]): string[] {
+  let parent = -1;
+  return lines.map(line => {
+    const trim = line.trimStart();
+    const indent = line.length - trim.length;
+    if (parent >= 0 && (!trim || indent > parent)) return "";
+    parent = -1;
+    if (!trim.startsWith("#") && /(?:^|:\s+|^-\s+)(?:[!&]\S+\s+){0,2}[|>](?:[1-9][+-]?|[+-][1-9]?)?\s*(?:#.*)?$/.test(trim)) {
+      parent = indent + (/^-\s+[^:]+:/.test(trim) ? 2 : 0);
+    }
+    return line;
+  });
+}
+
 function parseYaml(lines: string[]): OutlineSymbol[] {
   const symbols: OutlineSymbol[] = [];
   const indentLevels: number[] = [];
@@ -630,7 +657,7 @@ function parseYaml(lines: string[]): OutlineSymbol[] {
 
 function parseJson(lines: string[], isOpenApi: boolean): OutlineSymbol[] {
   const symbols: OutlineSymbol[] = [];
-  const pathStack: Array<{ key: string; depth: number }> = [];
+  const pathStack: Array<{ key: string; depth: number; endpoint?: OutlineSymbol }> = [];
   let braceDepth = 0;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
@@ -639,19 +666,29 @@ function parseJson(lines: string[], isOpenApi: boolean): OutlineSymbol[] {
       const key = keyMatch[1];
       const depth = Math.max(0, braceDepth - 1);
       const maxDepth = isOpenApi ? 3 : 2;
+      const endpoint = pathStack.at(-1)?.endpoint;
+      if (endpoint && depth === 3 && (key === "operationId" || key === "summary")) {
+        const value = /^\s*"[^"]+"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(raw);
+        if (value) {
+          try {
+            endpoint.detail = [endpoint.detail, JSON.parse(value[1])].filter(Boolean).join(" · ");
+          } catch { /* Ignore incomplete JSON strings. */ }
+        }
+      }
       if (depth < maxDepth) {
         const parent = pathStack[pathStack.length - 1]?.key;
         let kind = "key";
         if (isOpenApi && parent === "paths" && key.startsWith("/")) kind = "path";
-        else if (isOpenApi && HTTP_METHODS.has(key.toLowerCase()) && depth === 2) kind = "endpoint";
+        else if (isOpenApi && parent?.startsWith("/") && HTTP_METHODS.has(key.toLowerCase()) && depth === 2) kind = "endpoint";
         else if (isOpenApi && (parent === "schemas" || parent === "definitions")) kind = "schema";
         symbols.push({ kind, name: kind === "endpoint" ? key.toUpperCase() : key, line: i + 1, depth });
       }
       if (keyMatch[2] === "{") {
-        pathStack.push({ key, depth: braceDepth });
+        const last = symbols.at(-1);
+        pathStack.push({ key, depth: braceDepth, endpoint: last?.line === i + 1 && last.kind === "endpoint" ? last : undefined });
       }
     }
-    const { open, close } = countBraces(raw);
+    const { open, close } = countBraces(raw.replace(/"(?:[^"\\]|\\.)*"/g, ""));
     braceDepth = Math.max(0, braceDepth + open - close);
     while (pathStack.length > 0 && braceDepth <= pathStack[pathStack.length - 1].depth) {
       pathStack.pop();
@@ -697,8 +734,8 @@ export function extractOutlineSymbols(content: string, language: OutlineLanguage
     case "rust": return parseRust(lines);
     case "sql": return parseSql(lines);
     case "openapi":
-      return content.trimStart().startsWith("{") ? parseJson(lines, true) : parseOpenApiYaml(lines);
-    case "yaml": return parseYaml(lines);
+      return content.trimStart().startsWith("{") ? parseJson(lines, true) : parseOpenApiYaml(withoutYamlScalars(lines));
+    case "yaml": return parseYaml(withoutYamlScalars(lines));
     case "json": return parseJson(lines, false);
     case "markdown": return parseMarkdown(lines);
     case "xml": return parseXml(lines);

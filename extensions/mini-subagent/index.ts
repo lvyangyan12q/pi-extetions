@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { formatDiagnostic, isProbe } from "../_shared/core/diagnostics.ts";
+import { formatDiagnostic, isProbe, redact } from "../_shared/core/diagnostics.ts";
 import { KNOWN_READONLY_SEARCH_TOOLS } from "../_shared/core/tool-policy.ts";
 import { registerGovernance } from "../_shared/pi/governance.ts";
 import { applyPromptSection } from "../_shared/pi/prompt-section.ts";
@@ -448,7 +448,7 @@ export default function miniSubagentExtension(pi: ExtensionAPI, options: Manager
         }
         ctx.ui.notify(AGENTS_USAGE, "warning");
       } catch (error) {
-        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+        ctx.ui.notify(redact(error instanceof Error ? error.message : String(error)), "error");
       }
     },
   });

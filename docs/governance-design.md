@@ -42,7 +42,7 @@ extensions/_shared/
 模型用同步工具“原地等待”会阻塞当前回合，且让异步唤醒无法送达。治理分三层：
 
 1. **提示词层**：`applyPromptSection` 把策略写入 `systemPromptOptions.sections`（保持前缀缓存），`forceSystemPrompt` 开启时退化为 `<section>` XML 包裹并幂等替换。策略文本只描述“不要 sleep 轮询，确认已布防唤醒后直接结束回合”。
-2. **硬拦截层**（`shell-guard`，规则 `sync-sleep`）：同步 `sleep`/`Start-Sleep`/`timeout /t` 单次或累计 >= 30s、纯等待 >= 15s、带 `sleep >= 5s` 的循环一律拦截；仅在 `shell_task` 处于激活状态时才追加“改用 shell_task”的提示（`capabilities.ts` 探测），不在提示里推荐不存在的工具。
+2. **硬拦截层**（`shell-guard`，规则 `sync-sleep`）：立即返回任务 ID 的托管后台命令豁免同步等待检查。同步 `sleep`/`Start-Sleep`/`timeout /t` 单次或累计 >= 30s、纯等待 >= 15s、带 `sleep >= 5s` 的循环一律拦截；仅在 `shell_task` 处于激活状态时才追加“改用 shell_task”的提示（`capabilities.ts` 探测），不在提示里推荐不存在的工具。
 3. **熔断层**（`PollGuard`，键为 `(工具, 目标)`）：
 
 | 事件 | 判定 |

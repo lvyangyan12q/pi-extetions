@@ -1267,13 +1267,14 @@ export function inspectShellCommand(
   command: string,
   config: ShellGuardConfig,
   initialCwd?: string,
+  immediateBackground = false,
 ): ScopeGuardDecision {
   if (config.scopeGuard.mode === "off") {
     return { action: "allow" };
   }
 
   const segments = splitShellSegments(command, shell);
-  const syncSleep = checkSyncSleep(shell, segments);
+  const syncSleep = immediateBackground ? undefined : checkSyncSleep(shell, segments);
   if (syncSleep?.action === "block") return syncSleep;
   let virtualCwd: string | null = initialCwd ? normalizePathToken(initialCwd) : null;
 

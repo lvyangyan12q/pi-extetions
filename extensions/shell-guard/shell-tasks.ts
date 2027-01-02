@@ -29,6 +29,7 @@ type Task = {
   shellKind?: "bash" | "powershell";
   child: ChildProcessWithoutNullStreams;
   started: number;
+  exited?: number;
   ended?: number;
   state: State;
   stopping?: "cancelled" | "timed_out";
@@ -48,101 +49,84 @@ type Task = {
   drain?: NodeJS.Timeout;
 };
 
+
 interface WinProcessEntry {
-  ProcessId?: number;
-  ParentProcessId?: number;
-  Ms?: number;
+  pid: number;
+  parent: number;
+  born: string; // FILETIME as decimal text (too large for a JS number).
 }
 
-function taskkillPid(pid: number): Promise<void> {
-  const exe = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
-  return new Promise<void>((resolve, reject) => {
-    execFile(exe, ["/F", "/T", "/PID", String(pid)], { windowsHide: true, timeout: 8000 },
-      (err) => err ? reject(err) : resolve());
-  });
-}
-
-/**
- * On Windows, ParentProcessId stays immutable even after the parent shell exits.
- * BFS from rootPid (guarded by CreationDate >= startedAt - 2s against PID reuse) finds
- * orphaned children and grandchildren that `taskkill /T /PID <exitedRoot>` can no longer reach.
- */
-export function findWindowsOrphanDescendants(rootPid: number, startedAt: number): Promise<number[]> {
-  if (!isWindows || !Number.isInteger(rootPid) || rootPid <= 0) return Promise.resolve([]);
-  const psExe = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const script =
-    "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId," +
-    "@{n='Ms';e={if($_.CreationDate){[int64]([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()}else{0}}} | ConvertTo-Json -Compress";
-  return new Promise<number[]>((resolve) => {
-    execFile(psExe, ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, timeout: 6000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
-      if (err || !stdout) {
-        resolve([]);
-        return;
-      }
-      try {
-        const parsed = JSON.parse(stdout) as WinProcessEntry | WinProcessEntry[];
-        const list = Array.isArray(parsed) ? parsed : [parsed];
-        const minMs = startedAt - 2000;
-        const byParent = new Map<number, number[]>();
-        for (const item of list) {
-          const pid = Number(item.ProcessId);
-          const ppid = Number(item.ParentProcessId);
-          const ms = Number(item.Ms ?? 0);
-          if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
-          if (!Number.isInteger(ppid) || ppid <= 0) continue;
-          if (ms > 0 && ms < minMs) continue;
-          let children = byParent.get(ppid);
-          if (!children) {
-            children = [];
-            byParent.set(ppid, children);
-          }
-          children.push(pid);
-        }
-        const found: number[] = [];
-        const visited = new Set<number>([rootPid]);
-        const queue = [rootPid];
-        while (queue.length > 0) {
-          const current = queue.shift()!;
-          for (const childPid of byParent.get(current) ?? []) {
-            if (visited.has(childPid)) continue;
-            visited.add(childPid);
-            found.push(childPid);
-            queue.push(childPid);
-          }
-        }
-        resolve(found);
-      } catch {
-        resolve([]);
-      }
-    });
-  });
-}
-
-async function sweepWindowsOrphans(rootPid: number, startedAt: number): Promise<number> {
-  const orphans = await findWindowsOrphanDescendants(rootPid, startedAt);
-  let killed = 0;
-  for (const pid of orphans) {
-    try {
-      await taskkillPid(pid);
-      killed++;
-    } catch {
-      // May already have been killed as a child of an earlier /T kill.
+export function windowsDescendants(entries: WinProcessEntry[], root: number, started: number, exited: number) {
+  // Called only after the original root exited. A live namesake is an unrelated process.
+  if (entries.some(entry => entry.pid === root)) return [];
+  const children = new Map<number, WinProcessEntry[]>();
+  for (const entry of entries) {
+    if (!Number.isSafeInteger(entry.pid) || entry.pid <= 0 || entry.pid === process.pid || !/^\d+$/.test(entry.born)) continue;
+    const group = children.get(entry.parent) ?? [];
+    group.push(entry);
+    children.set(entry.parent, group);
+  }
+  const selected: WinProcessEntry[] = [];
+  const visited = new Set([root]);
+  const queue = [{ pid: root, born: (BigInt(started) + 11644473600000n) * 10000n }];
+  const end = (BigInt(exited + 1) + 11644473600000n) * 10000n;
+  for (const parent of queue) {
+    for (const entry of children.get(parent.pid) ?? []) {
+      const born = BigInt(entry.born);
+      if (visited.has(entry.pid) || born < parent.born || (parent.pid === root && born >= end)) continue;
+      visited.add(entry.pid);
+      selected.push(entry);
+      queue.push({ pid: entry.pid, born });
     }
   }
-  return killed;
+  return selected;
 }
 
-async function terminateTree(pid: number, startedAt = 0): Promise<void> {
-  if (isWindows) {
-    try {
-      await taskkillPid(pid);
-      return;
-    } catch (err) {
-      // If the root shell already exited, sweep any orphaned descendants that still reference rootPid.
-      const swept = startedAt > 0 ? await sweepWindowsOrphans(pid, startedAt) : 0;
-      if (swept > 0) return;
-      throw err;
+function windowsQuery(script: string, input = ""): Promise<string> {
+  const exe = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return new Promise((resolve, reject) => {
+    const helper = execFile(exe, ["-NoProfile", "-NonInteractive", "-Command", script],
+      { windowsHide: true, timeout: 6000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => err ? reject(err) : resolve(stdout));
+    helper.stdin?.on("error", () => {}).end(input);
+  });
+}
+
+async function sweepWindowsOrphans(task: Task) {
+  if (!task.child.pid || task.exited === undefined) return;
+  const snapshot = await windowsQuery(`
+    $ErrorActionPreference = "Stop"
+    Get-CimInstance Win32_Process | Select-Object @{n='pid';e={$_.ProcessId}},@{n='parent';e={$_.ParentProcessId}},
+      @{n='born';e={if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc().ToString() }}} | ConvertTo-Json -Compress
+  `);
+  const targets = windowsDescendants(JSON.parse(snapshot), task.child.pid, task.started, task.exited);
+  if (!targets.length) return;
+  // Open the handle before comparing creation times and retain it through Kill. CIM has microsecond precision.
+  await windowsQuery(`
+    $ErrorActionPreference = "Stop"
+    foreach ($entry in ([Console]::In.ReadToEnd() | ConvertFrom-Json)) {
+      try { $p = [Diagnostics.Process]::GetProcessById($entry.pid) } catch [ArgumentException] { continue }
+      try {
+        $null = $p.Handle
+        $time = $p.StartTime.ToFileTimeUtc()
+        if (($time - ($time % 10)) -eq [long]$entry.born) { $p.Kill() }
+      } catch [InvalidOperationException] { continue }
+      finally { $p.Dispose() }
     }
+  `, JSON.stringify(targets));
+}
+
+async function terminateTree(task: Task): Promise<void> {
+  const child = task.child;
+  const pid = child.pid!;
+  if (isWindows) {
+    // ChildProcess.kill uses the original process handle, never a fresh lookup of a stale PID.
+    if (child.exitCode === null && child.signalCode === null) {
+      if (!child.kill("SIGKILL")) throw new Error("Unable to terminate shell");
+      await new Promise<void>(resolve => child.once("exit", () => resolve()));
+    }
+    await sweepWindowsOrphans(task);
+    return;
   }
   try {
     process.kill(-pid, "SIGKILL");
@@ -304,6 +288,7 @@ export class ShellTasks {
       const log = join(mkdtempSync(join(tmpdir(), "pi-shell-")), "output.log");
       logDir = dirname(log);
       let child: ChildProcessWithoutNullStreams;
+      const started = Date.now();
       try {
         fd = openSync(log, "wx", 0o600);
         child = spawn(options.shell, options.args, {
@@ -329,7 +314,7 @@ export class ShellTasks {
         shellKind: options.shellKind,
         child,
         state: "running",
-        started: Date.now(),
+        started,
         code: null,
         bytes: 0,
         tail: Buffer.alloc(0),
@@ -387,6 +372,7 @@ export class ShellTasks {
         }
       });
       child.once("exit", () => {
+        currentTask.exited = Date.now();
         if (!registered) return;
         clearTimeout(currentTask.deadline);
         currentTask.deadline = undefined;
@@ -397,7 +383,9 @@ export class ShellTasks {
             ? "Shell exited with open pipes; sweeping orphaned descendants"
             : "Shell exited with open pipes; descendant cleanup cannot be confirmed");
           void (async () => {
-            if (isWindows && child.pid) await sweepWindowsOrphans(child.pid, currentTask.started);
+            if (isWindows && !currentTask.stopping) await sweepWindowsOrphans(currentTask).catch(() => {
+              currentTask.error = "Shell exited with open pipes; descendant cleanup cannot be confirmed";
+            });
             if (currentTask.state !== "running") return;
             destroyChild(child);
           })();
@@ -581,10 +569,10 @@ export class ShellTasks {
     task.stopping = reason;
     const run = async () => {
       try {
-        await terminateTree(child.pid!, task.started);
+        await terminateTree(task);
       } catch {
         if (task.state !== "running") return;
-        // A shell may have exited normally a moment before taskkill looked it up.
+        if (isWindows) task.error = "Tree termination failed; descendant cleanup cannot be confirmed";
         if (child.exitCode === null && child.signalCode === null) {
           await new Promise((resolve) => setTimeout(resolve, 30));
         }

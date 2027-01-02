@@ -6,11 +6,11 @@
 
 ---
 
-## 一、当前有效基线（截至 2026-12-30）
+## 一、当前有效基线（截至 2027-01-02）
 
 | 维度 | 当前生效配置 / 状态 | 最近验证结果 |
 |---|---|---|
-| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2 增强）+ `extensions/mini-subagent`（4 工具 + `/agents` + Widget/`/agents view` + worktree）+ `extensions/context-trim`（微压缩 + `/context`/`/context-view` + O(1) 页脚）+ `extensions/file-outline`（只读单工具 `file_outline`，单文件行号大纲 <= 3 KB）+ `extensions/pi-bot`（Phase 1–4：4 工具 + `/bot` + `dashboard.ts` 单团队/`--all` 全局看板 + 验收/巡检/重派/预设） | `npm test` **286/286 通过**（20 个文件）；本机 12 扩展离线冷加载 0 报错 |
+| 自研扩展 | `extensions/shell-guard`（Phase 1 + Phase 2 增强）+ `extensions/mini-subagent`（4 工具 + `/agents` + Widget/`/agents view` + worktree）+ `extensions/context-trim`（微压缩 + `/context`/`/context-view` + O(1) 页脚）+ `extensions/file-outline`（只读单工具 `file_outline`，单文件行号大纲 <= 3 KB）+ `extensions/pi-bot`（Phase 1–4：4 工具 + `/bot` + `dashboard.ts` 单团队/`--all` 全局看板 + 验收/巡检/重派/预设） | `npm test` **299/299 通过**（20 个文件），包含临时 Git 仓库、Windows 后台任务及扩展离线加载测试 |
 | 启用插件 | `pi-web-access`、`pi-btw`、`cc-safety-net`、`@ff-labs/pi-fff`；5 个自研扩展（含 `file-outline`）均已挂载进本机 `settings.json` | 12 个扩展离线冷加载 0 报错；`pi-context-view`、`pi-deltabox`、`@plannotator/pi-extension` 已停用，`pi-subagents`/`orca-*` 已清理 |
 | 自动压缩（`settings.json`） | `compaction.modelOverrides` 覆盖 6 个 Magpie 1M 模型，2026-12-29 调优为 `reserveTokens=720000`（触发线 280k）、`keepRecentTokens=12000`（缓解中文 `chars/4` 低估导致的 3–5 分钟高频压缩） | `SettingsManager` 解析 0 报错；`dcom2` 实测此前 180k 线触发 30 次压缩；按压缩后约 65k–90k tokens 的实测占用，180k→280k 触发线使单轮压缩间的净余量约从 90k–115k 增至 190k–215k |
 | 搜索配置（`pi-fff.json`） | `mode: "tools-and-ui"`、`enableHomeDirScanning: false`、`enableFsRootScanning: false`；`settings.json` 保留 `defaultTools: ["+grep", "+find"]` | 原生 `grep`/`find` 与 FFF `ffgrep`/`fffind` 均通过；`$HOME` 禁扫时原生工具回退正常；`multi_grep` 按上游默认关闭 |
@@ -28,6 +28,13 @@
 ---
 
 ## 二、更新记录日志
+
+### 2027-01-02 · 五个扩展的审计修复
+
+- pi-bot 统一校验任务版本、消息与目标实例，拒绝过期派发和迟到回写。明确拒绝的待派任务可重试。看板确认绑定团队代次与终端实例，巡检修正离线属主建议。团队列表用 existing_worktrees 表示现存工作树数量。
+- mini-subagent 等待运行中的子会话真正退出，FFF 回退前释放旧会话，普通关闭可以再次尝试清理。两种代理在工作树回收前校验目录身份，拒绝跳转路径。
+- shell-guard 以句柄及创建时间核验 Windows 进程，修正后台等待、截断错误锚点及多行重试脱敏。环境测试只打印目标 PATH 条目，避免较长 PATH 导致断言内容被截断。
+- context-trim 修正压缩后统计、触发线和暂停状态。file-outline 跳过 YAML 标量正文并修正 Java、TypeScript、OpenAPI JSON 的提取。
 
 ### 2026-12-30 · Codex (`t1c`) 对 `d1a94db` 复核两项闭环（解锁派发恢复与看板单调刷新）
 

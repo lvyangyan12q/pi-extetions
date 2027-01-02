@@ -5,7 +5,7 @@ import { createBotStore, isPiBotError } from "./store.ts";
 import type { BotMessage, BotRecord, EventFile, TaskFile, TeamFile } from "./store.ts";
 import { createHcClient, HcClient } from "./hc-client.ts";
 import { createHerdrAppClient, HerdrAppClient } from "./herdr-app-client.ts";
-import { PiBotManager } from "./manager.ts";
+import { PiBotManager, type BotConfirmation } from "./manager.ts";
 import { redact, redactMultiline } from "../_shared/core/diagnostics.ts";
 import { clipDisplayWidth, displayWidth, stripControlSequences } from "../_shared/core/display.ts";
 import { resolveWorktreeRoot } from "../_shared/core/repo-scope.ts";
@@ -20,7 +20,7 @@ export interface TeamHubSummary {
   crashed_bots: number;
   open_tasks: number;
   blocked_tasks: number;
-  dirty_worktrees: number;
+  existing_worktrees: number;
 }
 
 export interface DashboardData {
@@ -140,7 +140,7 @@ export function readAllTeamsSummary(store: ReturnType<typeof createBotStore>): T
         (b) => b.status === "live" || b.status === "starting" || b.status === "cleanup_pending",
       ).length;
       const crashed_bots = bots.filter((b) => b.status === "crashed").length;
-      const dirty_worktrees = bots.filter((b) => Boolean(b.worktree_path) && fs.existsSync(b.worktree_path!)).length;
+      const existing_worktrees = bots.filter((b) => Boolean(b.worktree_path) && fs.existsSync(b.worktree_path!)).length;
       const tasks = store.listTasks(teamFile.team);
       const open_tasks = tasks.filter((t) => t.status === "pending" || t.status === "in_progress" || t.status === "blocked").length;
       const blocked_tasks = tasks.filter((t) => t.status === "blocked").length;
@@ -152,7 +152,7 @@ export function readAllTeamsSummary(store: ReturnType<typeof createBotStore>): T
         crashed_bots,
         open_tasks,
         blocked_tasks,
-        dirty_worktrees,
+        existing_worktrees,
       };
     })
     .sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.team.localeCompare(b.team));
@@ -278,7 +278,7 @@ export function renderDashboard(data: DashboardData, options: DashboardRenderOpt
           .map((t, idx) => {
             const mark = t.team === data.team ? "*" : "";
             const warn = t.crashed_bots + t.blocked_tasks > 0 ? ` ⚠${t.crashed_bots + t.blocked_tasks}` : "";
-            const wt = t.dirty_worktrees > 0 ? ` wt=${t.dirty_worktrees}` : "";
+            const wt = t.existing_worktrees > 0 ? ` wt=${t.existing_worktrees}` : "";
             return `[${idx + 1}${mark} ${t.team}(${t.status} ${t.active_bots}/${t.total_bots}b${warn}${wt})]`;
           })
           .join(" ")
@@ -419,6 +419,7 @@ export class DashboardApp {
   paneIndex: number;
   selected: { bots: number; tasks: number; events: number };
   modal: DashboardModal | null;
+  private confirmedBot?: BotConfirmation;
   confirmStop: string | null;
   confirmRestart: string | null;
   confirmRetry: RetryConfirmation | null;
@@ -534,6 +535,11 @@ export class DashboardApp {
         teams = readAllTeamsSummary(this.store);
         if (!this.team || !teams.some((t) => t.team === this.team)) {
           this.team = teams[0]?.team ?? "";
+          this.viewGeneration++;
+          this.teamGeneration++;
+          this.lastCommittedRefreshSeq = 0;
+          this.confirmStop = this.confirmRestart = this.confirmRetry = this.modal = null;
+          this.selected = { bots: 0, tasks: 0, events: 0 };
         }
       } catch (err) {
         this.notice = `Refresh error: ${err instanceof Error ? err.message : String(err)}`;
@@ -1147,28 +1153,20 @@ export class DashboardApp {
       this.writeFrame();
       return;
     }
-    if (key === "k") {
+    if (key === "k" || key === "R") {
       if (isReadonlyTeam) {
-        this.notice = "Read-only view: cannot stop bots on a closed team";
+        this.notice = "Read-only view: cannot stop or restart bots";
         this.writeFrame();
         return;
       }
       const bot = this.data.bots[this.selected.bots];
       if (bot) {
-        this.confirmStop = bot.name;
-        this.writeFrame();
-      }
-      return;
-    }
-    if (key === "R") {
-      if (isReadonlyTeam) {
-        this.notice = "Read-only view: cannot restart bots on a closed team";
-        this.writeFrame();
-        return;
-      }
-      const bot = this.data.bots[this.selected.bots];
-      if (bot) {
-        this.confirmRestart = bot.name;
+        this.confirmedBot = {
+          team: this.team, epoch: this.data.teamFile?.team_epoch ?? 1,
+          instance: bot.instance_id ?? null, terminal: bot.terminal_id ?? null,
+        };
+        if (key === "k") this.confirmStop = bot.name;
+        else this.confirmRestart = bot.name;
         this.writeFrame();
       }
       return;
@@ -1230,13 +1228,25 @@ export class DashboardApp {
     }
   }
 
+  private stillConfirmed(name: string): boolean {
+    const expected = this.confirmedBot;
+    const file = this.store.readTeam(this.team);
+    const bot = file?.bots[name];
+    if (this.isCurrentTeamWritable() && expected?.team === this.team && file?.status === "active" &&
+        (file.team_epoch ?? 1) === expected.epoch && bot &&
+        (bot.instance_id ?? null) === expected.instance && (bot.terminal_id ?? null) === expected.terminal) return true;
+    this.notice = "Cancelled: team, permission or bot instance changed";
+    return false;
+  }
+
   private async stopBotConfirmed(name: string): Promise<void> {
     try {
+      if (!this.stillConfirmed(name)) return;
       const result = await this.manager.stopBot({
         action: "stop",
         team: this.team,
         name,
-      });
+      }, this.confirmedBot);
       const retained = result.retained_worktrees ?? [];
       this.notice =
         retained.length > 0
@@ -1253,7 +1263,8 @@ export class DashboardApp {
   }
   private async restartBotConfirmed(name: string): Promise<void> {
     try {
-      const result = await this.manager.restartBot(name, { team: this.team });
+      if (!this.stillConfirmed(name)) return;
+      const result = await this.manager.restartBot(name, { team: this.team, expected: this.confirmedBot });
       this.notice = result.resumed_task_id
         ? `Restarted ${name} (resumed ${result.resumed_task_id})`
         : `Restarted ${name}`;

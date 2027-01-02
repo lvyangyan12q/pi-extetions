@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { formatDiagnostic, redact } from "../_shared/core/diagnostics.ts";
+import { formatDiagnostic, redact, redactMultiline } from "../_shared/core/diagnostics.ts";
 import { isInsideOrEqual, readActivePiBotEditScopes, workScopesOverlap } from "../_shared/core/repo-scope.ts";
 import { clipUtf8Head, clipUtf8Tail, sliceUtf8ByBytes } from "../_shared/core/utf8.ts";
 import {
@@ -219,6 +219,7 @@ interface QueuedMessage {
 
 interface WorktreeRecord {
   path: string;
+  identity?: string;
   baseHead: string;
   repoRoot: string;
   info?: WorktreeInfo | WorktreeInspection;
@@ -389,13 +390,11 @@ export class MiniSubagentManager {
   inspectTranscript(agentId: string) {
     const record = this.getRecord(agentId);
     const entries = record.child ? buildTranscript(sessionMessages(record.child.session)) : (record.archivedTranscript ?? []);
-    const info = record.worktree?.info as { diff_stat?: unknown } | undefined;
     return {
       ...this.view(record),
       activity: record.currentActivity ?? "idle",
       entries,
       log: record.log,
-      diff_stat: info?.diff_stat,
     };
   }
 
@@ -543,6 +542,7 @@ export class MiniSubagentManager {
         const created = await this.deps.createWorktree({ cwd: record.requestedCwd });
         record.worktree = {
           path: created.worktree_path,
+          identity: created.worktree_identity,
           baseHead: created.base_head,
           repoRoot: created.repo_root,
           info: created,
@@ -630,8 +630,8 @@ export class MiniSubagentManager {
     if (!record.worktree || record.worktree.removed) return;
     try {
       const result = explicit
-        ? await this.deps.removeWorktreeExplicit(record.worktree.path, record.worktree.repoRoot)
-        : await this.deps.cleanupWorktreeAuto(record.worktree.path, record.worktree.baseHead);
+        ? await this.deps.removeWorktreeExplicit(record.worktree.path, record.worktree.repoRoot, record.worktree.identity)
+        : await this.deps.cleanupWorktreeAuto(record.worktree.path, record.worktree.baseHead, record.worktree.identity);
       if (result.info) record.worktree.info = result.info;
       if (result.removed) {
         record.worktree.removed = true;
@@ -715,6 +715,7 @@ export class MiniSubagentManager {
   }
 
   private appendLog(record: AgentRecord, line: string) {
+    line = redact(line);
     record.log = record.log ? `${record.log}\n${line}` : line;
     record.log = clipUtf8Tail(record.log, MINI_SUBAGENT_LIMITS.maxLogBytes);
     record.logEvents++;
@@ -1151,8 +1152,8 @@ export class MiniSubagentManager {
     record.consumedRunTokens.add(record.lastRunToken);
     record.deferredNotifies.clear();
     if (record.status === "closed") {
-      if (removeWorktree && record.worktree && !record.worktree.removed) {
-        await this.cleanupWorktree(record, true);
+      if (record.worktree && !record.worktree.removed) {
+        await this.cleanupWorktree(record, removeWorktree);
       }
       return;
     }
@@ -1283,7 +1284,7 @@ export class MiniSubagentManager {
       queued_messages: record.queue.length,
       context_usage: record.contextUsage ?? { tokens: null, context_window: 0, percent: null, compactions: record.compactions },
     };
-    if (record.error) view.error = record.error;
+    if (record.error) view.error = redact(record.error);
     if (record.resumable) view.resumable = true;
     this.addWorktreeFields(view, record);
     return view;
@@ -1297,11 +1298,11 @@ export class MiniSubagentManager {
     if (info) {
       view.head = info.head;
       view.dirty = info.dirty;
-      view.diff_stat = info.diff_stat;
+      view.diff_stat = redactMultiline(info.diff_stat);
       view.untracked_files = info.untracked_files;
     }
     view.worktree_removed = record.worktree.removed;
-    if (record.worktree.cleanupError) view.worktree_cleanup_error = record.worktree.cleanupError;
+    if (record.worktree.cleanupError) view.worktree_cleanup_error = redact(record.worktree.cleanupError);
     if (record.worktree.retainReason) view.worktree_retained_reason = record.worktree.retainReason;
   }
 
@@ -1324,7 +1325,7 @@ export class MiniSubagentManager {
       context_usage: contextUsage,
       elapsed_seconds: Math.round(((record.endedAt ?? this.now()) - record.createdAt) / 100) / 10,
     };
-    if (record.error) view.error = record.error;
+    if (record.error) view.error = redact(record.error);
     if (record.resumable) view.resumable = true;
     this.addWorktreeFields(view, record);
     return view;

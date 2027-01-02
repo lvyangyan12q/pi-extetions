@@ -50,25 +50,23 @@ function readBranchMessages(ctx: ExtensionContext): readonly unknown[] {
   return [];
 }
 
-function resolveReserveTokens(pi: ExtensionAPI, ctx: ExtensionContext): number | undefined {
-  const settings = (typeof pi.getSettings === "function" ? pi.getSettings() : undefined) as {
-    compaction?: { reserveTokens?: number; modelOverrides?: Record<string, { reserveTokens?: number }> };
-  } | undefined;
-  const compaction = settings?.compaction;
-  if (!compaction) return undefined;
-  const model = ctx.model as { provider?: string; id?: string } | undefined;
+// Pi 1.11 getSettings() omits built-in defaults (settings-defaults.js).
+const DEFAULT_RESERVE_TOKENS = 16_384;
+
+function resolveReserveTokens(pi: ExtensionAPI, ctx: ExtensionContext): number | null {
+  const compaction = pi.getSettings?.()?.compaction;
+  if (compaction?.enabled === false) return null;
+  const model = ctx.model;
   const key = model?.provider && model?.id ? `${model.provider}/${model.id}` : undefined;
-  const override = key ? compaction.modelOverrides?.[key]?.reserveTokens : undefined;
-  if (typeof override === "number" && override > 0) return override;
-  if (typeof compaction.reserveTokens === "number" && compaction.reserveTokens > 0) return compaction.reserveTokens;
-  return undefined;
+  const override = key ? compaction?.modelOverrides?.[key]?.reserveTokens : undefined;
+  return override ?? compaction?.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
 }
 
 function readActiveToolInfos(pi: ExtensionAPI): ToolInfoLike[] {
-  const active = new Set(typeof pi.getActiveTools === "function" ? (pi.getActiveTools() ?? []) : []);
-  const all = typeof pi.getAllTools === "function" ? (pi.getAllTools() ?? []) : [];
-  if (active.size === 0) return all as ToolInfoLike[];
-  return (all as ToolInfoLike[]).filter((tool) => active.has(tool.name));
+  const all = pi.getAllTools?.() ?? [];
+  if (!pi.getActiveTools) return all;
+  const active = new Set(pi.getActiveTools());
+  return all.filter((tool) => active.has(tool.name));
 }
 
 export default function registerContextTrim(pi: ExtensionAPI, options: ContextTrimOptions = {}) {

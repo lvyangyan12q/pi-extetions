@@ -78,7 +78,10 @@ export interface ContextTrimStatus {
   manualCompactions: number;
 }
 
-export type ToolResultTrimState = "protected" | "frozen" | "ignored" | "pending" | "small";
+export type ToolResultTrimState = "protected" | "frozen" | "ignored" | "pending" | "small" | "paused";
+
+/** Viewer weight only. Images never contribute to text trimming thresholds or savings. */
+export const IMAGE_WEIGHT_BYTES = 1024;
 
 export interface InspectedToolResult {
   messageIndex: number;
@@ -250,6 +253,7 @@ export class ContextTrimmer {
     for (const key of this.pending.keys()) this.ignored.add(key);
     this.frozen.clear();
     this.pending.clear();
+    this.lastStats = { ...EMPTY_STATS };
     this.requestsSinceBatch = this.limits.minTurnsBetweenBatches;
     return count;
   }
@@ -269,6 +273,7 @@ export class ContextTrimmer {
       }
     }
     this.pending.clear();
+    this.lastStats = { ...this.lastStats, pendingCount: 0, pendingBytes: 0 };
     this.requestsSinceBatch = 0;
     return count;
   }
@@ -299,17 +304,20 @@ export class ContextTrimmer {
         state = "protected";
       } else if (text === null || rawBytes < this.limits.minBytesToTrim) {
         state = "small";
-      } else if (this.frozen.has(key)) {
-        state = "frozen";
-        if (this.enabled) {
-          effectiveBytes = composePlaceholder(message.toolName, text, rawBytes, message.isError === true, this.limits).bytes;
-        }
       } else if (this.ignored.has(key)) {
         state = "ignored";
+      } else if (!this.enabled) {
+        state = "paused";
+      } else if (this.frozen.has(key)) {
+        state = "frozen";
+        effectiveBytes = composePlaceholder(message.toolName, text, rawBytes, message.isError === true, this.limits).bytes;
       } else {
         state = "pending";
       }
       const savedBytes = Math.max(0, rawBytes - effectiveBytes);
+      const imageBytes = Array.isArray(message.content)
+        ? message.content.filter((block) => block?.type === "image").length * IMAGE_WEIGHT_BYTES
+        : 0;
       const firstLine = (text ?? "").split(/\r?\n/).find((line) => line.trim()) ?? "";
       inspected.push({
         messageIndex: index,
@@ -317,8 +325,8 @@ export class ContextTrimmer {
         key,
         toolName: String(message.toolName || "unknown"),
         isError: message.isError === true,
-        rawBytes,
-        effectiveBytes,
+        rawBytes: rawBytes + imageBytes,
+        effectiveBytes: effectiveBytes + imageBytes,
         savedBytes,
         state,
         preview: clipUtf8Head(firstLine.trim(), 120).text,

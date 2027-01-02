@@ -730,3 +730,9 @@ export interface BotInboxResult {
 5. **`index.test.ts`**：通过 `test-utils.ts` 惰性 `jiti` 加载扩展；校验 4 工具与 `/bot` 注册及序列化 JSON Schema `<= 4.5 KB`；非 `hc` 环境加载不报错但调用控制动作 fail-closed；Worker 基于 `hc get` 标签自识别与 `before_agent_start` 注入 `pi_bot_worker` 及 `<pi_bot_memory>` 段落；`/bot` 引号参数、`--readonly` 与多词 `send` 解析及错误提示；Coordinator `fs.watch` 防抖去重唤醒；`session_shutdown` 释放 watcher/定时器/状态栏且不杀 `--outlive-parent` Bot；只读 `tool_call` 守卫为默认拒绝白名单（未知工具与来源未校验的搜索工具亦拦截），身份未确认时仅放行 4 个核心只读工具，`PiBotError` 以结构化 `isError` 结果失败关闭。
 6. **`dashboard.test.ts`（Phase 2）**：Bot/任务/事件三区渲染（含 `cancelled` 状态与中文宽度安全裁剪）；`Up`/`Down`/`Tab`/`t`（任务详情）/`m`（消息详情）/`Esc`/`f` 交互；`k` 后按 `y`/`n` 确认且经 `manager.stopBot` 执行所有权与 worktree 检查；`spawnEvents` 断流退回 3 s 轮询；`q`/`SIGTERM` 恢复终端模式。
 7. **`worktree-integration.test.ts`（Phase 2）**：临时 Git 仓库实测共享 `extensions/_shared/worktree.ts` 与 `mini-subagent/worktree.ts` 兼容重导出；验证 `team.json` 持久化 `{ worktree_path, child_cwd, base_head, repo_root }` 后模拟 Coordinator 重启回收；验证 `hc kill -> await finished -> hc rm -> cleanup` 顺序；验证干净树自动删除、脏树/未跟踪/忽略产物/新提交/锁定树默认保留；验证对已 `stopped`/`crashed` Bot 再次执行 `stop --remove-worktree` 直接清理残留树，以及拒绝 `all`/`close_team` 传 `remove_worktree: true`；验证未知启动结果按 `pi_bot_instance` 探测回收、失败 kill 保留 `cleanup_pending` 与工作树、`reconcileBotsWithHc` 对确认消失的 `cleanup_pending` 仅清理干净树。
+
+## 2027-01-02 审计修订
+
+创建、改派、依赖解锁及重试共用派发检查。在任务锁内核对版本、消息 ID、目标实例和依赖，再利用邮箱的幂等写入保存消息。明确拒绝会将仍待派发的任务转为 blocked，存储异常保留重放信息。唤醒返回后重新核对任务、团队和实例，避免迟到回调覆盖新状态。创建与更新返回落盘后的快照。
+
+看板停止和重启确认绑定团队、团队代次、实例与终端。切队取消确认，管理器执行前再次核验。终端实例标签与记录必须一致，旧记录仅在双方均无实例时兼容。团队列表的 wt（existing_worktrees）表示仍存在的工作树数量，脏状态由 /bot doctor 或 /bot diff 检查。

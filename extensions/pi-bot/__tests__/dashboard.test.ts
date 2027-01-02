@@ -809,6 +809,15 @@ test("DashboardApp --all hub mode switches active/closed teams, enforces read-on
   await app.handleKey("R");
   assert.equal(app.confirmRestart, null);
   assert.match(app.notice, /Read-only view/);
+  await app.handleKey("1");
+  await app.handleKey("k");
+  assert.equal(app.confirmStop, "coder");
+  store.writeTeam("alpha", { ...store.readTeam("alpha")!, status: "closed" });
+  store.pruneTeamDir("alpha");
+  await app.refresh(false);
+  assert.equal(app.team, "beta");
+  assert.equal(app.confirmStop, null);
+
 });
 
 test("DashboardApp supports d diff modal, D doctor modal, x confirm-retry, header alert badge and one-shot bell", async (t) => {
@@ -1140,4 +1149,17 @@ test("DashboardApp commits overlapping same-team refreshes monotonically without
   resolvers[2]({ id: "t_coder", state: "live", status: "working" });
   await Promise.all([r1, r2, r3]);
   assert.equal(app.data.bot_hc_status?.coder, "done");
+});
+
+test("stop and restart confirmations reject a replaced bot even before refresh", async t => {
+  const { app, store, stopCalls } = createDashboardHarness(t);
+  app.manager.restartBot = async () => { throw new Error("unexpected restart"); };
+  for (const key of ["k", "R"]) {
+    await app.refresh(false);
+    await app.handleKey(key);
+    store.updateTeam("team1", file => ({ ...file!, bots: { ...file!.bots, coder: { ...file!.bots.coder, instance_id: key } } }));
+    await app.handleKey("y");
+    assert.match(app.notice, /Cancelled/);
+  }
+  assert.equal(stopCalls.length, 0);
 });
